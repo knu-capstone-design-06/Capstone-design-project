@@ -26,10 +26,13 @@ only; this file holds none.
                                                 wheelchair; the session has had a press, the options
                                                 dialog not open, the screen's ask gate not false
                                                 (WindowInput.can_offer); asked once per session
-  1-1    voice_order             propose  1     scene tag aid_use (any class), the session has had a     none
-                                                press, the options dialog not open, the ask gate not
-                                                false, on the menu screen; asked once per session; 1-2
-                                                first when both
+  1-1    voice_order             propose  1     scene tag aid_use with a class other than wheelchair     none
+                                                (crutch, cane, walker, or no class named), the session
+                                                has had a press, the options dialog not open, the ask
+                                                gate not false, on the menu screen; asked once per
+                                                session; 1-2 first when both (seated height with a
+                                                stick class); a session in which a wheelchair was read
+                                                (SessionState.wheelchair_seen) gets 1-2 only
   3-2    wait_hold_timer         wait     2     tag consulting_companion, or the scene tag phone_use     none
                                                 (the phone path; alone it opens or keeps the wait in a
                                                 window that is not measurable, where no other row runs)
@@ -194,12 +197,13 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     # nor behind what else keeps the screen from showing an ask (its own gate; not known: as without the block)
     offerable = dialog_closed and inp.can_offer is not False
     if pressed and offerable:                                    # 1-2, then 1-1 (equal rank: the first listed opens)
-        seated, wheelchair = scene_tag(inp, SEATED), aid_class(inp) == WHEELCHAIR   # a wheelchair: 1-2 too
+        seated, wheelchair = scene_tag(inp, SEATED), aid_class(inp) == WHEELCHAIR   # a wheelchair: 1-2, never 1-1
         if (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE):
             rows.append(Row(LOWER, "1-2", "propose", 1, False, None, False,
                             cues={SEATED: seated, "aid_class": aid_class(inp)}, scope=SESSION_SCOPE))
-        # voice ordering exists on the menu screen only
-        if scene_tag(inp, AID_USE) is True and inp.screen == "menu" and free(VOICE, SESSION_SCOPE):
+        # voice ordering exists on the menu screen only; a session in which a wheelchair was read gets 1-2 only
+        if (scene_tag(inp, AID_USE) is True and not wheelchair and not state.wheelchair_seen and inp.screen == "menu"
+                and free(VOICE, SESSION_SCOPE)):
             rows.append(Row(VOICE, "1-1", "propose", 1, False, None, False, cues={AID_USE: True}, scope=SESSION_SCOPE))
     phone = phone_path(inp)
     if (tag == BUSY or phone) and WAIT not in excluded:          # 3-2: a session action, re-opened at every trigger
@@ -380,6 +384,8 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             return Decision("none", meta, reason="window not measurable")
         rows = phone_rows
     else:
+        if aid_class(inp) == WHEELCHAIR:                    # a judged window read a wheelchair: no 1-1 in this session
+            meta["wheelchair_seen"] = True
         if held is not None and _withdraw_met(held.withdraw_on, inp):
             return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
                             decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
@@ -440,7 +446,8 @@ def _end(state: SessionState, decision_id: str) -> None:
 
 def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decision]:
     """(new state, decision with its id): store the transition (JP 0-1 transition table), the session's first press
-    (meta pressed) and the use of a pending new-customer event (meta user_changed_used)."""
+    (meta pressed), a wheelchair read in a judged window (meta wheelchair_seen) and the use of a pending new-customer
+    event (meta user_changed_used)."""
     s = copy.deepcopy(state)
     m = decision.meta
     s.tag_last, s.tag_since, s.screen_last, s.screen_since = m["tag"], m["tag_since"], m["screen"], m["screen_since"]
@@ -448,6 +455,8 @@ def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decisi
         if not s.first_press:
             s.first_press_t = m["t"]                                # the end of the window with the first press
         s.first_press = True
+    if m.get("wheelchair_seen"):
+        s.wheelchair_seen = True
     if m.get("user_changed_used"):                                  # those ids are used; ids received since stay
         s.user_changed_pending = [e for e in s.user_changed_pending if e not in m["user_changed_used"]]
     if decision.transition in ("open", "replace"):

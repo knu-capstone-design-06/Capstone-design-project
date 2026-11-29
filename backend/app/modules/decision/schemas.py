@@ -41,8 +41,8 @@ class ChangeNote:
     ids: tuple
     reason: str | None
 # The class behind aid_use: the vision chain's head-centre reading puts items of its event aid_head into the tag's
-# evidence, obs aid_class with the class name as value (crutch, cane, walker, wheelchair, or null). A wheelchair also
-# opens 1-2; the older reading (event aid_score) sends no class.
+# evidence, obs aid_class with the class name as value (crutch, cane, walker, wheelchair, or null). A wheelchair opens
+# 1-2 and never 1-1 (voice ordering is asked of the other classes); the older reading (event aid_score) sends no class.
 AID_CLASS_EVENT, AID_CLASS_OBS, WHEELCHAIR = "aid_head", "aid_class", "wheelchair"
 
 # Supports (JP scene table); DEFER is an option of the 3-1 choice, not a row.
@@ -245,6 +245,9 @@ class SessionState:
     # the order they came; the first press after them uses them (rule_table.decide).
     user_changed_seen: list = field(default_factory=list)
     user_changed_pending: list = field(default_factory=list)
+    # 1-1: a judged window of the session read aid_use true with the class wheelchair; from then on the session gets
+    # 1-2 only, whatever class a later window names (rule_table.candidate_rows).
+    wheelchair_seen: bool = False
 
     def snapshot(self) -> dict:
         held = None if self.held is None else {

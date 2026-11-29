@@ -406,16 +406,63 @@ class StartAskTests(unittest.TestCase):
         self.assertEqual([(w["support"], w["reason"], tuple(w["scope"])) for w in state.withdrawn],
                          [(LOWER, "no_response", ("session",))])
 
-    def test_a_wheelchair_behind_aid_use_also_opens_1_2_and_1_1_comes_after_its_ask(self):
-        for seated, read in ((False, False), (UNKNOWN, None)):
+    def test_a_wheelchair_behind_aid_use_opens_1_2_and_never_1_1(self):
+        for seated, read in ((False, False), (UNKNOWN, None), (True, True)):
             with self.subTest(seated=seated):
                 _, (asked,) = play(SessionState(), line(10, tags={SEATED: seated, AID_USE: True}, aid_class="wheelchair"))
                 self.assertEqual((opened(asked), asked.cues), (LOWER, {SEATED: read, "aid_class": "wheelchair"}))
         lapse = 10 + P.no_response_s
         both = {SEATED: True, AID_USE: True}
         _, decisions = play(SessionState(), line(10, tags=both, aid_class="wheelchair"),
-                            line(lapse, tags=both, aid_class="wheelchair"))
-        self.assertEqual([opened(d) for d in decisions], [LOWER, VOICE], "the low screen first, voice after its ask")
+                            line(12, tags=both, aid_class="wheelchair"),
+                            line(lapse, tags=both, aid_class="wheelchair"),
+                            line(lapse + 2, tags=both, aid_class="wheelchair"))
+        self.assertEqual([opened(d) for d in decisions], [LOWER, None, None, None],
+                         "1-2 lapsed unanswered; no voice ask after it in later windows with a press")
+        self.assertNotIn(VOICE, [d.support for d in decisions])
+
+    def test_a_wheelchair_gets_no_1_1_after_1_2_is_answered(self):
+        tags = {SEATED: False, AID_USE: True}
+        for reaction in ("accept", "refuse"):
+            with self.subTest(reaction):
+                state, (asked,) = play(SessionState(), line(10, tags=tags, aid_class="wheelchair"))
+                self.assertEqual(opened(asked), LOWER)
+                state = react(state, reaction, decision_id=asked.decision_id)
+                _, decisions = play(state, line(12, tags=tags, aid_class="wheelchair"),
+                                    line(14, tags=tags, aid_class="wheelchair"))
+                self.assertEqual([opened(d) for d in decisions], [None, None])
+
+    def test_a_session_that_read_a_wheelchair_gets_no_1_1_when_a_later_window_names_a_stick_class(self):
+        tags = {SEATED: False, AID_USE: True}
+        lapse = 10 + P.no_response_s
+        for end in ("accept", "refuse", "lapse"):
+            with self.subTest(end):
+                state, (asked,) = play(SessionState(), line(10, tags=tags, aid_class="wheelchair"))
+                self.assertEqual((opened(asked), state.wheelchair_seen), (LOWER, True))
+                if end == "lapse":
+                    later = (line(lapse, tags=tags, aid_class="crutch"), line(lapse + 2, tags=tags, aid_class="cane"))
+                else:
+                    state = react(state, end, decision_id=asked.decision_id)
+                    later = (line(12, tags=tags, aid_class="crutch"), line(14, tags=tags, aid_class="walker"))
+                _, decisions = play(state, *later)
+                self.assertEqual([opened(d) for d in decisions], [None, None])
+        _, (fresh,) = play(SessionState(), line(30, tags=tags, aid_class="crutch"))
+        self.assertEqual(opened(fresh), VOICE, "a new session starts without the wheelchair record")
+
+    def test_only_stick_classes_leave_the_session_without_the_wheelchair_record(self):
+        tags = {SEATED: False, AID_USE: True}
+        state, decisions = play(SessionState(), line(10, tags=tags, aid_class="crutch"),
+                                line(12, tags=tags, aid_class="cane"), line(14, tags=tags, aid_class=None))
+        self.assertEqual(([opened(d) for d in decisions], state.wheelchair_seen), ([VOICE, None, None], False))
+
+    def test_seated_height_with_a_stick_class_asks_1_2_first_and_1_1_after_it(self):
+        lapse = 10 + P.no_response_s
+        both = {SEATED: True, AID_USE: True}
+        for cls in ("crutch", "cane", "walker"):
+            with self.subTest(cls=cls):
+                _, decisions = play(SessionState(), line(10, tags=both, aid_class=cls),
+                                    line(lapse, tags=both, aid_class=cls))
+                self.assertEqual([opened(d) for d in decisions], [LOWER, VOICE])
 
     def test_another_class_or_none_opens_1_1_and_not_1_2(self):
         lapse = 10 + P.no_response_s
