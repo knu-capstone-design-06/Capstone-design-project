@@ -11,7 +11,7 @@
 ## 1. 호스트 준비
 
 1. 서울 리전의 EC2 콘솔에서 시연 인스턴스 한 대를 확인한다. 초기 사양은 `t3.small`과 암호화한 `gp3` 루트 디스크 30 GiB다. 보안 그룹은 인바운드 규칙 0개로 두고 SSM과 패키지 저장소에 연결할 수 있는 아웃바운드 경로를 사용한다. 공인 IPv4를 할당하는 구성에서는 인터넷 게이트웨이로 나가는 경로가 있는 서브넷을 사용한다. [EC2 콘솔 생성 안내](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-launch-instance-wizard.html)
-2. 인스턴스에 `AmazonSSMManagedInstanceCore` 권한을 가진 EC2용 인스턴스 프로파일을 연결한다. 시연 인스턴스가 `Running`이고 상태 검사를 통과하면 EC2 콘솔에서 **연결 → Session Manager**로 셸을 연다. 시연 PC에서 터널을 여는 사용자의 AWS 권한은 대상 인스턴스와 포트 포워딩 세션 문서에 대해 별도로 필요하다. [SSM 인스턴스 권한](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html) · [세션 시작 안내](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
+2. 인스턴스에 `AmazonSSMManagedInstanceCore` 권한을 가진 EC2용 인스턴스 프로파일을 연결한다. 시연 인스턴스가 `Running`이고 상태 검사를 통과하면 EC2 콘솔에서 **연결 → Session Manager**로 셸을 연다. 시연 PC의 AWS 사용자에게는 대상 인스턴스와 `AWS-StartPortForwardingSession` 문서에 대한 `ssm:StartSession` 권한을 부여한다. 시연 PC에서 `Online`을 직접 조회하려면 사용자 정책에 `ssm:DescribeInstanceInformation`도 별도로 허용한다. 이 조회 작업의 정책 문에는 `Resource: "*"`를 사용한다. [SSM 인스턴스 권한](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html) · [Session Manager 사용자 정책 예시](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-quickstart.html)
 3. 시연 PC에 AWS CLI v2와 Session Manager 플러그인을 준비한다. 시연 인스턴스가 속한 개인 계정용 프로파일을 사용한다. 예를 들어 브라우저 인증을 사용하는 경우 `aws login --profile capstone-personal --region ap-northeast-2`로 연결한다. [AWS CLI 로그인 안내](https://docs.aws.amazon.com/cli/latest/reference/login/) · [Session Manager 플러그인 설치](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
 
 콘솔에서 수동 생성한 Amazon Linux 2023 호스트에서는 SSM 셸에서 다음 명령으로 Docker Engine과 Git을 설치한다. Docker가 이미 설치된 호스트에서는 서비스와 버전을 확인한다. [Amazon Linux Docker 설치](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-docker.html)
@@ -109,7 +109,9 @@ aws ssm describe-instance-information --profile $awsProfile --region ap-northeas
   --filters "Key=InstanceIds,Values=$instanceId" --query 'InstanceInformationList[0].PingStatus' --output text
 ```
 
-같은 PowerShell에서 아래 명령을 실행하고 터널이 열린 동안 브라우저에서 `http://127.0.0.1:18080/`을 사용한다.
+상태 조회 권한이 없어 `AccessDenied`가 나오면, 조회 권한이 있는 운영자가 같은 계정의 서울 리전 **Systems Manager → Fleet Manager → Managed nodes**에서 해당 인스턴스 ID가 `Online`인지 확인한다. `Online`이 확인되면 포트 포워딩 권한이 있는 시연 PC에서 다음 명령을 실행한다. [Fleet Manager 상태 확인](https://docs.aws.amazon.com/systems-manager/latest/userguide/fleet-manager-troubleshooting-managed-nodes.html)
+
+터널을 연 PowerShell 창을 유지하고 브라우저에서 `http://127.0.0.1:18080/`을 사용한다.
 
 ```powershell
 aws ssm start-session --profile $awsProfile --region ap-northeast-2 `
