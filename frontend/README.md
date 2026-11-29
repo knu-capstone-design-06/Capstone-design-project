@@ -81,9 +81,9 @@ node --test frontend/src/shared/api/client.test.mjs
 
 2026-10-14 PR #43 병합 직후 `main`(`3cb8529`)의 Docker 환경에서 프론트 → Nginx `/backend/` 프록시 → 백엔드로 상품 조회·세션 및 Cart 생성·상품 추가·모의 주문 확정·새 주문 시작을 확인했습니다. 서버는 주문을 처리하고 첫 응답만 유실시킨 경우에도 ‘주문 반영 확인’이 같은 키·본문으로 재요청해 원래 주문번호를 표시했습니다.
 
-상세 근거는 [기존 검증 기록](../backend/README.md#docker-compose)에 있습니다. 고정 응답을 주입한 화면 검사와 별도의 과거 검증 기록이며, 실제 음성 주문·자동 지원 연결이나 G10 실기기 검증을 뜻하지 않습니다.
+상세 근거는 [기존 검증 기록](../backend/README.md#docker-compose)에 있습니다. 고정 응답을 주입한 화면 검사와 별도의 과거 검증 기록이며, 실제 음성 주문·자동 지원 연결이나 시험 기기 검증을 뜻하지 않습니다.
 
-이후 2026-11-16에는 기존 화면과 개발 PC에서 실제 마이크 → OpenAI(`interpret_v3`, `VOICE_EXECUTE_TOOLS=true`) → Cart → 화면에서 모의 주문 → Supabase 저장 1건을 검증했습니다. backend 프로세스 재시작 후 같은 `Idempotency-Key`·본문으로 기존 성공 응답이 재생되고 주문이 1건인 것도 확인했습니다. [DB 모드 음성 주문 통합 검증](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)을 근거로 하며, #70 개편 화면·#79 자동 TTS 조합과 G10 실기기 검증은 별도로 남아 있습니다.
+이후 2026-11-16에는 기존 화면과 개발 PC에서 실제 마이크 → OpenAI(`interpret_v3`, `VOICE_EXECUTE_TOOLS=true`) → Cart → 화면에서 모의 주문 → Supabase 저장 1건을 검증했습니다. backend 프로세스 재시작 후 같은 `Idempotency-Key`·본문으로 기존 성공 응답이 재생되고 주문이 1건인 것도 확인했습니다. [DB 모드 음성 주문 통합 검증](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)을 근거로 하며, #70 개편 화면·#79 자동 TTS 조합의 시험 기기 실연동 검증은 남아 있습니다.
 
 ## 상품·장바구니·주문 화면 실행
 
