@@ -4885,7 +4885,7 @@ class AidConfirmTests(unittest.TestCase):
             def source():
                 for f in timed_frames(n):
                     k = f.index
-                    if 1 <= k // 10 <= 7 and k % 10 == 0:
+                    if 1 <= k // 10 <= 8 and k % 10 == 0:   # s1 reports every second up to the change
                         svc.receive(window_body(k / 10 - 1.0, k / 10, session_id="s1"))
                     if k > 90 and k % 10 == 0:
                         svc.receive(window_body(k / 10 - 1.0, k / 10, session_id="s2"))
