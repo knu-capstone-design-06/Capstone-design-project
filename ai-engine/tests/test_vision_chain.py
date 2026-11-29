@@ -3917,6 +3917,43 @@ class LiveTests(unittest.TestCase):
         with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
             self.assertEqual(sum(1 for _ in f), meta["windows"])
 
+    def test_the_window_draws_a_side_panel_from_the_latest_record(self):
+        """_draw with a view: the picture keeps its size and a panel of PANEL_W pixels is added on its right with the
+        window's situation, its true tags (aid_use with its class), the start stage and the rule table's support;
+        without a view the picture is drawn as before (scene_runner's snapshots)."""
+        import numpy as np
+        from types import SimpleNamespace
+        from app.modules.vision.live import PANEL_W, _draw, panel_lines, start_view
+        img = np.zeros((240, 320, 3), np.uint8)
+        row = {"primary_box": (0.2, 0.2, 0.4, 0.5), "companion_box": (0.6, 0.2, 0.8, 0.5)}
+        rec = {"t": 3.0, "situation": {"name": "looking_around", "display_text": "무언가를 찾는 듯함", "tags": [
+            {"name": "seated_height", "display_text": "앉은 높이", "status": True, "evidence": []},
+            {"name": "aid_use", "display_text": "보조기구 사용 중", "status": True,
+             "evidence": [{"obs": "aid_class", "value": "wheelchair"}]},
+            {"name": "face_approach", "display_text": "얼굴 접근", "status": "unknown", "evidence": []}]},
+            "decision": {"support": "large_text", "intervention": "ask"}}
+        confirm = SimpleNamespace(start_only=True, off=(1, "s1", 0.0), stretch=1, stick=[object()], stick_key={1: 0},
+                                  stick_reads=40, stick_times=[1.0, 1.1], stick_counts={0: 2}, stick_min=8,
+                                  stick_answered=set())
+        start = start_view(confirm)
+        self.assertEqual(start, {"detector_on": False, "stick_reads": 40, "stick_frames": 2, "stick_user": 2,
+                                 "stick_min": 8, "stick_answered": False})
+        self.assertIsNone(start_view(None))
+        view = {"fps": 9.5, "rec": rec, "start": start, "aids": True, "local": True}
+        text = [t for t, _ in panel_lines(view)]
+        self.assertIn("situation: looking_around", text)
+        self.assertIn("  aid_use (wheelchair)", text)
+        self.assertIn("  seated_height", text)
+        self.assertNotIn("  face_approach", text)                  # unknown is not shown as true
+        self.assertIn("  aid detector: OFF for this customer", text)
+        self.assertIn("  large_text (ask)", text)
+        out = _draw(img, row, "t=3.0s", view)
+        self.assertEqual(out.shape, (240, 320 + PANEL_W, 3))
+        self.assertGreater(int((out[60:, 320:] > 60).sum()), 0)    # the record part of the panel has text
+        self.assertTrue((out[:, :320][120, 0] == 0).all())          # the picture itself stays as it was
+        self.assertEqual(_draw(img, row, "t=3.0s").shape, img.shape)
+        self.assertIn(("window: none yet", "head"), panel_lines({"rec": None, "aids": False}))
+
     def test_the_aid_reading_options_override_the_bundle_and_say_so(self):
         """--aid-rule / --aid-head-min next to --aid-model (both runners): unset, the bundle as it is (the owner_box
         reading, no cut); given, they override it with origin 'option'. Without --aid-model, or with a value the chain

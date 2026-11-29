@@ -7,7 +7,10 @@ From ai-engine/:
                                                                   [--backend-url URL]]
 
 - --no-window: nothing appears on the screen (tests, headless use). Without it a window shows the frame with the main
-  user's head box (green) and the companion's (blue) and the frame time; q or closing it stops.
+  user's head box (green) and the companion's (orange) and, in a panel on its right, the frame time and frame rate,
+  the latest window's situation and its true scene tags (aid_use with its class), the start stage (whether the
+  walking-aid detector runs for this customer, the stick reads and frames) and the local rule table's support (_draw);
+  q or closing it stops.
 - --blendshapes turns the Face Landmarker's blendshapes on (default off, decision list 2026-10-10 §16); while off,
   mouth_motion stays blank.
 - Stop: --seconds, q in the window, or Ctrl+C. Without a window the run needs --seconds or Ctrl+C.
@@ -226,19 +229,147 @@ class UnloggedJev(ShadowJev):
         return entry
 
 
-def _draw(img, row: dict, text: str):
+FPS_FRAMES = 30                       # the window's frame rate: frames over the last this many frames' wall time
+PANEL_W = 320                         # the live window's side panel in pixels (about 34 characters of the panel text)
+GREEN, BLUE, ORANGE = (0, 200, 0), (200, 120, 0), (0, 140, 255)   # BGR: main user, companion (snapshot), companion
+PANEL_TAGS = ("seated_height", "face_approach", "user_changed", "aid_use", "phone_use")   # shown when true
+KOREAN_FONTS = (os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "malgun.ttf"),
+                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf")   # the panel's Korean text; none found: ASCII only
+_panel_cache = {}                     # the panel's record part: one image per content (it changes once a window)
+
+
+def _draw(img, row: dict, text: str, view: dict | None = None):
+    """The frame with the main user's head box (green) and the companion's. view = None: the boxes and text on the
+    picture (the companion blue; scene_runner's snapshots, as before). view = a dict of run_live's window (fps, rec =
+    the latest window record, start = start_view(), aids = the walking-aid detector loaded, local = the tags go to a
+    backend): the boxes only on the picture (the companion orange) and a panel of PANEL_W pixels on the right with
+    text (the frame time) and the frame rate, the latest window's situation and its true scene tags (aid_use with its
+    class), the start stage and the local rule table's support. Drawing only: nothing here is computed for the chain;
+    the record part of the panel is drawn once per content (_panel_cache)."""
     import cv2
+    import numpy as np
     out = img.copy()
     H, W = out.shape[:2]
-    boxes = [("primary_box", (0, 200, 0))]
+    boxes = [("primary_box", GREEN)]
     if row.get("companion_box") is not None:
-        boxes.append(("companion_box", (200, 120, 0)))
+        boxes.append(("companion_box", BLUE if view is None else ORANGE))
     for key, col in boxes:
         b = row.get(key)
         if b is not None:
             cv2.rectangle(out, (int(b[0] * W), int(b[1] * H)), (int(b[2] * W), int(b[3] * H)), col, 2)
-    cv2.putText(out, text[:90], (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-    return out
+    if view is None:
+        cv2.putText(out, text[:90], (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        return out
+    panel = np.full((H, PANEL_W, 3), 32, np.uint8)
+    fps = "-" if view.get("fps") is None else format(view["fps"], ".1f")
+    cv2.putText(panel, f"{text}   fps {fps}", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1,
+                cv2.LINE_AA)
+    for i, (label, col) in enumerate((("main user", GREEN), ("companion", ORANGE))):
+        x = 10 + i * 140
+        cv2.rectangle(panel, (x, 34), (x + 14, 46), col, 2)
+        cv2.putText(panel, label, (x + 20, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
+    lines = panel_lines(view)
+    key = (H, tuple(lines))
+    part = _panel_cache.get(key)
+    if part is None:
+        _panel_cache.clear()
+        part = _text_block(lines, PANEL_W, max(H - 56, 1))
+        _panel_cache[key] = part
+    panel[56:56 + part.shape[0]] = part
+    return np.hstack([out, panel])
+
+
+def panel_lines(view: dict) -> list:
+    """[(text, kind)] of the panel's record part; kind = 'head' | 'on' | 'off' | 'text' (the colour)."""
+    rec, start = view.get("rec"), view.get("start")
+    lines = []
+    if rec is None:
+        lines.append(("window: none yet", "head"))
+    else:
+        sit = rec.get("situation") or {}
+        lines.append((f"window at {rec['t']:.1f} s", "head"))
+        lines.append((f"situation: {sit.get('name')}", "on" if sit.get("name") not in ("unknown", "none") else "text"))
+        if sit.get("display_text"):
+            lines.append((f"  {sit['display_text']}", "text"))
+        tags = {t["name"]: t for t in sit.get("tags") or ()}
+        true = [n for n in PANEL_TAGS if tags.get(n, {}).get("status") is True]
+        lines.append(("scene tags (true):", "head"))
+        for n in true:
+            cls = next((e["value"] for e in tags[n].get("evidence") or () if e.get("obs") == "aid_class"), None)
+            lines.append((f"  {n}{f' ({cls})' if cls else ''}", "on"))
+            if tags[n].get("display_text"):
+                lines.append((f"    {tags[n]['display_text']}", "text"))
+        if not true:
+            lines.append(("  none", "text"))
+    lines.append(("start stage:", "head"))
+    if not view.get("aids"):
+        lines.append(("  aid detector: not loaded", "text"))
+    elif start is None:
+        lines.append(("  aid detector: on (no start judgment)", "on"))
+    else:
+        on = start["detector_on"]
+        lines.append((f"  aid detector: {'ON' if on else 'OFF'} for this customer", "on" if on else "off"))
+        if "stick_reads" in start:
+            lines.append((f"  stick reads {start['stick_reads']}, stick frames {start['stick_frames']}", "text"))
+            lines.append((f"  this customer: {start['stick_user']} of {start['stick_min']} needed"
+                          f"{', cane' if start['stick_answered'] else ''}", "on" if start["stick_answered"] else "text"))
+    if rec is not None:
+        d = rec.get("decision") or {}
+        support = d.get("support")
+        lines.append((f"rule table{' (local)' if view.get('local') else ''}:", "head"))
+        lines.append((f"  {support} ({d.get('intervention')})" if support else "  -", "on" if support else "text"))
+    return lines
+
+
+def _korean_font(size: int):
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        return None
+    for path in KOREAN_FONTS:
+        if os.path.isfile(path):
+            return ImageFont.truetype(path, size)
+    return None
+
+
+def _text_block(lines: list, width: int, height: int):
+    """The lines drawn on a dark block (BGR uint8, height x width): with PIL and a Korean font every line as written,
+    otherwise OpenCV's ASCII text with the other characters left out."""
+    import numpy as np
+    colours = {"head": (255, 255, 255), "on": (90, 230, 90), "off": (90, 160, 255), "text": (200, 200, 200)}
+    block = np.full((height, width, 3), 32, np.uint8)
+    font = _korean_font(15)
+    if font is not None:
+        from PIL import Image, ImageDraw
+        im = Image.fromarray(block[:, :, ::-1].copy())
+        draw = ImageDraw.Draw(im)
+        for i, (text, kind) in enumerate(lines):
+            b, g, r = colours[kind]
+            draw.text((10, 4 + 20 * i), text, font=font, fill=(r, g, b))
+        return np.ascontiguousarray(np.asarray(im)[:, :, ::-1])
+    import cv2
+    for i, (text, kind) in enumerate(lines):
+        ascii_text = "".join(c for c in text if ord(c) < 128).rstrip()
+        cv2.putText(block, ascii_text, (10, 18 + 20 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.45, colours[kind], 1,
+                    cv2.LINE_AA)
+    return block
+
+
+def start_view(aid_confirm) -> dict | None:
+    """The start stage for the panel, read from the confirm step without its lock (a display only): whether the
+    walking-aid detector runs for the current customer (the stretch aid_confirm.py switched off), and with the stick
+    readers the reads, the stick frames and the current customer's count against --aid-stick-frames. None without
+    --aid-start-only."""
+    if aid_confirm is None or not aid_confirm.start_only:
+        return None
+    off, stretch = aid_confirm.off, aid_confirm.stretch
+    view = {"detector_on": not (off is not None and off[0] == stretch)}
+    if aid_confirm.stick is not None:
+        user = aid_confirm.stick_key.get(stretch, stretch)
+        view.update(stick_reads=aid_confirm.stick_reads, stick_frames=len(aid_confirm.stick_times),
+                    stick_user=aid_confirm.stick_counts.get(user, 0), stick_min=aid_confirm.stick_min,
+                    stick_answered=user in aid_confirm.stick_answered)
+    return view
 
 
 def run_live(source, bundle, *, models, detector=None, direction=None, show_window: bool = False,
@@ -268,6 +399,8 @@ def run_live(source, bundle, *, models, detector=None, direction=None, show_wind
     frame_counts = {"with_face": 0, "with_heads": 0, "with_direction": 0}
     out = open(os.path.join(out_dir, "windows.jsonl"), "w", encoding="utf-8") if out_dir else None
     next_t, stop_reason, last_t, partial_s = None, "input ended", None, None
+    shown = {"rec": None}                 # the window: the latest window record (emit), frame times for the rate
+    frame_wall = deque(maxlen=FPS_FRAMES)
     if show_window:
         import cv2
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -305,6 +438,8 @@ def run_live(source, bundle, *, models, detector=None, direction=None, show_wind
             rec["evaluated"].update(release_delay_s=None if delay is None else round(delay, 4),
                                     reader_calls_total=aid_confirm.reads)
         timing.window(rec)
+        if show_window:
+            shown["rec"] = rec
         print_fn(window_line(rec, ms_frame, local=sender is not None))
         if out:
             out.write(json.dumps(jsonable(rec), ensure_ascii=False) + "\n")
@@ -422,7 +557,12 @@ def run_live(source, bundle, *, models, detector=None, direction=None, show_wind
                         late_line(oldest[0], time.perf_counter() - oldest[1], False)
                 if show_window:
                     import cv2
-                    cv2.imshow(WINDOW, _draw(frame.image, row, f"t={t:.1f}s"))
+                    frame_wall.append(time.perf_counter())
+                    fps = ((len(frame_wall) - 1) / (frame_wall[-1] - frame_wall[0])
+                           if len(frame_wall) > 1 and frame_wall[-1] > frame_wall[0] else None)
+                    view = {"fps": fps, "rec": shown["rec"], "start": start_view(aid_confirm),
+                            "aids": aids is not None, "local": sender is not None}
+                    cv2.imshow(WINDOW, _draw(frame.image, row, f"t={t:.1f}s", view))
                     if (cv2.waitKey(1) & 0xFF) == ord("q"):
                         stop_reason = "q in the window"
                         break
