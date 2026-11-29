@@ -6,7 +6,8 @@ from the tracks' cues, and the main user's P1 direction (columns.py HeadPeople; 
 FrameChain and starts again when the touch log's sessionId changes - with the live runner's touch entry also when
 its first session arrives, since the runner was tracking before any order session - as does the Observer's session-start reference
 of iod_ratio_start / dyaw_start_deg / dpitch_start_deg) -> the face values blanked where the tracked face
-is someone else's (columns.FACE_VALUE_COLUMNS, face_in_primary False) -> shoulders, mouth_motion -> the main user's
+is someone else's (columns.FACE_VALUE_COLUMNS, face_in_primary False) -> shoulders, mouth_motion (its face run starts
+again on a row that starts a new user, events.starts_new_user) -> the main user's
 face size against the running reference (iod_ratio_user, columns.FaceSizeRef; it starts again with a new main-user
 track and a new touch-log session) -> the main user's head pitch against that user's first face after the same
 anchors (dpitch_user_deg, columns.PitchRef; the gate of face_approach reads it) -> touch counts since the previous row (touch.py). Each part that is not
@@ -29,7 +30,7 @@ import time
 
 from . import columns as C
 from .contract_view import to_contract
-from .events import HEAD_CENTRE, HEAD_CENTRE_CARRY, SEEN, new_user_rows, observe_window
+from .events import HEAD_CENTRE, HEAD_CENTRE_CARRY, SEEN, new_user_rows, observe_window, starts_new_user
 from .judgment import rule_table_v0 as R
 from .judgment.jev_stub import ShadowJev
 from .situation import RULES, TAGS, UNKNOWN, assess
@@ -135,6 +136,8 @@ class FrameChain:
                     if col in row:
                         row[col] = None
             row.update(self.change.update(row))
+            if starts_new_user(row):            # a new user's mouth baseline is its own: the face run starts again
+                self.mouth.reset()
             row["ms_heads"] = sum(heads.ms.values())
         row.update(C.shoulder_columns(inf.pose if inf is not None else None))
         if self.aids is not None:
