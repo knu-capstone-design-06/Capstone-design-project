@@ -251,7 +251,8 @@ class WheelchairOnTests(SwitchOn, SceneCase):
                 response, record = self.window(0, 2)
                 self.assertEqual(response.json()["support"], asked(name))
                 aid = next(t for t in record.inputs["situation"]["tags"] if t["name"] == "aid_use")
-                self.assertEqual(aid, {"name": "aid_use", "status": True, "t": at(1).timestamp(), "aid_class": cls})
+                self.assertEqual(aid, {"name": "aid_use", "status": True, "t": at(1).timestamp(), "aid_class": cls,
+                                       "wheelchair_seen": cls == "wheelchair"})
 
     def test_a_wheelchair_with_no_face_and_no_press_still_shuts_voice_ordering_for_the_session(self):
         # Review of #107 on 444138b: a wheelchair read in (0, 1] with no face and no press, then a cane and the first
@@ -265,6 +266,29 @@ class WheelchairOnTests(SwitchOn, SceneCase):
         self.session_id = self.new_session()
         self.aid_window(3, "cane", False)
         response, _ = self.window(2, 3)
+        self.assertEqual(response.json()["support"], asked("voice_order"))
+
+    def test_a_late_wheelchair_and_cane_read_by_one_first_press_shut_voice_ordering_for_the_session(self):
+        # Review of #107 on 653d140: a touch-less (0, 1] first, then a wheelchair ending at 1 s and a cane ending at 2 s
+        # with no face, both read by the first press in (1, 2]: no voice ask, then or later in the session; the order
+        # reversed: the low screen (the freshest class); a new session's cane alone: the voice ask.
+        def first_press(*classes):
+            self.session_id = self.new_session()
+            self.window(0, 1, taps=0)
+            for end_s, cls in classes:
+                self.aid_window(end_s, cls, False, face_seen=False)
+            return self.window(1, 2)
+
+        response, record = first_press((1, "wheelchair"), (2, "cane"))
+        self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT)
+        aid = next(t for t in record.inputs["situation"]["tags"] if t["name"] == "aid_use")
+        self.assertEqual((aid["aid_class"], aid["wheelchair_seen"]), ("cane", True))
+        self.aid_window(3, "cane", False)
+        response, _ = self.window(2, 3)
+        self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT, "the same session's next cane and press")
+        response, _ = first_press((1, "cane"), (2, "wheelchair"))
+        self.assertEqual(response.json()["support"], asked("lower_screen"))
+        response, _ = first_press((2, "cane"))
         self.assertEqual(response.json()["support"], asked("voice_order"))
 
 

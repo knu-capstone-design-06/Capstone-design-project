@@ -32,7 +32,8 @@ only; this file holds none.
                                                 gate not false, on the menu screen; asked once per
                                                 session; 1-2 first when both (seated height with a
                                                 stick class); a session in which a wheelchair was read
-                                                (SessionState.wheelchair_seen) gets 1-2 only
+                                                (in any engine window of a bound, this window's
+                                                included; SessionState.wheelchair_seen) gets 1-2 only
   3-2    wait_hold_timer         wait     2     tag consulting_companion, or the scene tag phone_use     none
                                                 (the phone path; alone it opens or keeps the wait in a
                                                 window that is not measurable, where no other row runs)
@@ -168,6 +169,16 @@ def aid_class(inp: WindowInput) -> str | None:
     return None
 
 
+def wheelchair_seen(inp: WindowInput) -> bool:
+    """Whether a window in the bound read aid_use true with the class wheelchair (the aid_use item's wheelchair_seen,
+    PairedVision.scene_tag_states), whatever class aid_class gives; an item without that key counts its own class.
+    It shuts 1-1 and is kept for the session (meta wheelchair_seen); 1-2 reads aid_class only."""
+    for t in (inp.situation or {}).get("tags") or ():
+        if t.get("name") == AID_USE and t.get("status") is True:
+            return t.get("wheelchair_seen") is True or t.get("aid_class") == WHEELCHAIR
+    return False
+
+
 def phone_path(inp: WindowInput) -> bool:
     """3-2's path besides the companion, as the vision rule table's phone_path: the scene tag phone_use is true. decide
     lets it open or keep the 3-2 wait in a window that is not measurable, and nothing else there."""
@@ -201,9 +212,10 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
         if (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE):
             rows.append(Row(LOWER, "1-2", "propose", 1, False, None, False,
                             cues={SEATED: seated, "aid_class": aid_class(inp)}, scope=SESSION_SCOPE))
-        # voice ordering exists on the menu screen only; a session in which a wheelchair was read gets 1-2 only
-        if (scene_tag(inp, AID_USE) is True and not wheelchair and not state.wheelchair_seen and inp.screen == "menu"
-                and free(VOICE, SESSION_SCOPE)):
+        # voice ordering exists on the menu screen only; a wheelchair read in any window of this bound, whatever class
+        # the freshest one names, or earlier in the session: 1-2 only
+        if (scene_tag(inp, AID_USE) is True and not wheelchair_seen(inp) and not state.wheelchair_seen
+                and inp.screen == "menu" and free(VOICE, SESSION_SCOPE)):
             rows.append(Row(VOICE, "1-1", "propose", 1, False, None, False, cues={AID_USE: True}, scope=SESSION_SCOPE))
     phone = phone_path(inp)
     if (tag == BUSY or phone) and WAIT not in excluded:          # 3-2: a session action, re-opened at every trigger
@@ -368,8 +380,9 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
         asking = state.held is not None and state.held.action == "propose"
         if state.user_changed_pending and not asking:
             meta["user_changed_used"] = list(state.user_changed_pending)
-    # A wheelchair read in a placed window, measurable or not (no face, no press): no 1-1 in this session.
-    if aid_class(inp) == WHEELCHAIR:
+    # A wheelchair read in a placed window, measurable or not (no face, no press), in any engine window of its bound:
+    # no 1-1 in this session.
+    if wheelchair_seen(inp):
         meta["wheelchair_seen"] = True
     held = state.held
     if not inp.measurable:

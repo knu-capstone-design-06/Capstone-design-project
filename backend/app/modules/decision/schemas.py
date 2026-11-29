@@ -245,8 +245,9 @@ class SessionState:
     # the order they came; the first press after them uses them (rule_table.decide).
     user_changed_seen: list = field(default_factory=list)
     user_changed_pending: list = field(default_factory=list)
-    # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair; from then
-    # on the session gets 1-2 only, whatever class a later window names (rule_table.candidate_rows).
+    # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair in any engine
+    # window of its bound; from then on the session gets 1-2 only, whatever class a later window names
+    # (rule_table.candidate_rows).
     wheelchair_seen: bool = False
 
     def snapshot(self) -> dict:
@@ -336,13 +337,21 @@ class PairedVision:
         (rule_table.scene_tag): status true when ANY window in the bound says true, with t the end (epoch seconds) of
         the freshest such window; otherwise false when the latest window says false; otherwise "unknown". One item per
         name that some window in the bound carries. The aid_use item also carries aid_class: the class in the evidence
-        of the window that gave it its true status (AID_CLASS_EVENT, AID_CLASS_OBS), None without one.
+        of the window that gave it its true status (AID_CLASS_EVENT, AID_CLASS_OBS), None without one; and, apart from
+        it, wheelchair_seen: whether any window in the bound that says true names the class wheelchair, so an earlier
+        wheelchair is not lost behind a later stick class (1-1).
 
         A tag may hold in one 1 s segment only, and one touch window reads two segments: a true in the earlier one must
         not be lost behind the later one. No number: the bound is the pairing's own. (user_changed holds in about three
         windows in a row for one change; 2-2 counts its events by id when the engine window arrives, not from here.)
         """
         windows = self.windows or (self.latest,)
+
+        def named_class(tag: dict) -> str | None:   # the class in the tag's aid_head evidence, None without one
+            return next((e.get("value") for e in tag.get("evidence") or ()
+                         if str(e.get("event_id", "")).startswith(AID_CLASS_EVENT + "@")
+                         and e.get("obs") == AID_CLASS_OBS), None)
+
         states = []
         for name in names:
             carried = [(w, tag) for w in windows for tag in w.scene_tags if tag.get("name") == name]
@@ -354,10 +363,8 @@ class PairedVision:
             freshest = max(trues, key=lambda item: item[0]) if trues else None
             state = {"name": name, "status": status, "t": freshest[0].timestamp() if freshest else None}
             if name == AID_USE:
-                state["aid_class"] = None if freshest is None else next(
-                    (e.get("value") for e in freshest[1].get("evidence") or ()
-                     if str(e.get("event_id", "")).startswith(AID_CLASS_EVENT + "@") and e.get("obs") == AID_CLASS_OBS),
-                    None)
+                state["aid_class"] = None if freshest is None else named_class(freshest[1])
+                state["wheelchair_seen"] = any(named_class(tag) == WHEELCHAIR for _, tag in trues)
             states.append(state)
         return states
 

@@ -460,6 +460,28 @@ class StartAskTests(unittest.TestCase):
         _, (fresh,) = play(SessionState(), line(3, tags=tags, aid_class="cane"))
         self.assertEqual(opened(fresh), VOICE, "a new session's cane and first press: the voice ask")
 
+    def test_a_wheelchair_in_the_earlier_engine_window_of_the_bound_shuts_1_1_behind_a_later_cane(self):
+        # Review of #107 on 653d140: the engine windows ending at 1 s (wheelchair) and 2 s (cane), both in the bound of
+        # the first-press window (1, 2]; the class of aid_use stays the freshest one's (cane).
+        def aid(end_s, cls):
+            window = engine(end_s, aid_use=True)
+            window.scene_tags[0]["evidence"] = [
+                {"event_id": f"aid_head@{end_s}", "obs": "aid_class", "value": cls, "t": float(end_s)}]
+            return window
+
+        def first_press(*windows):
+            situation = {"name": "none", "evidence": [], "confidence": "unknown",
+                         "tags": paired(*windows).scene_tag_states()}
+            return WindowInput(t=2, measurable=True, situation=situation, screen="menu", steps_left=STEPS["menu"],
+                               taps_segment=1)
+
+        state, (none,) = play(SessionState(), first_press(aid(1, "wheelchair"), aid(2, "cane")))
+        self.assertEqual((opened(none), state.wheelchair_seen), (None, True), "no voice ask, and none in the session")
+        _, (lower,) = play(SessionState(), first_press(aid(1, "cane"), aid(2, "wheelchair")))
+        self.assertEqual(opened(lower), LOWER, "the order reversed: the freshest class is the wheelchair")
+        _, (voice,) = play(SessionState(), first_press(aid(2, "cane")))
+        self.assertEqual(opened(voice), VOICE, "a new session's cane alone: the voice ask")
+
     def test_only_stick_classes_leave_the_session_without_the_wheelchair_record(self):
         tags = {SEATED: False, AID_USE: True}
         state, decisions = play(SessionState(), line(10, tags=tags, aid_class="crutch"),
