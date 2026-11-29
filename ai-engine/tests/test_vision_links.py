@@ -230,16 +230,16 @@ class LiveTouchTests(unittest.TestCase):
         self.assertEqual((tl.session_at(1.0), tl.session_since(1.0)), ("a", 0.0))   # the first session is cut too
         self.assertEqual((tl.last_press(3.9), tl.last_press(4.0)), (None, 4.0))      # the window's end
         tl.report(2.0, 4.0, zero, "a")                             # a repeated window replaces its report
-        self.assertEqual((len(tl.snapshot()), tl.presses, tl.last_press(5.0)), (2, [], None))   # and its press
+        self.assertEqual((len(tl.snapshot()), tl.presses, tl.last_press(5.0)), (2, {}, None))   # and its press
         tl.report(6.0, 8.0, zero, "b")
         self.assertEqual((tl.session_at(6.0), tl.session_at(6.1), tl.session_since(7.0)), ("a", "b", 6.0))
         self.assertEqual(tl.session_since(6.0), 0.0)               # (6, 8] holds the times after 6.0: still a's
         tl.report(8.0, 10.0, {**zero, "tap_count": 2}, "b")
         tl.prune(9.0)
         self.assertEqual([(r.t0, r.t1) for r in tl.snapshot()], [(8.0, 10.0)])
-        self.assertEqual((tl.presses, tl.sessions), ([10.0], [("b", 6.0)]))   # a ended before the kept rows
+        self.assertEqual((tl.presses, tl.sessions), ({"b": [10.0]}, [("b", 6.0)]))   # a ended before the kept rows
         tl.prune(11.0)
-        self.assertEqual((tl.snapshot(), tl.presses), ([], [10.0]))   # the last press stays as the anchor
+        self.assertEqual((tl.snapshot(), tl.presses), ([], {"b": [10.0]}))   # the last press stays as b's anchor
 
     def test_a_replaced_report_takes_its_press_with_it(self):
         from app.modules.vision.touch_entry import LiveTouch
@@ -248,35 +248,92 @@ class LiveTouchTests(unittest.TestCase):
                                                                              "back_count": 0}
         tl.report(0.0, 2.0, one, "a")
         tl.report(0.0, 2.0, one, "a")                              # the same window again: no second anchor
-        self.assertEqual(tl.presses, [2.0])
+        self.assertEqual(tl.presses, {"a": [2.0]})
         tl.report(0.0, 2.0, zero, "a")                             # corrected to no press: no stale anchor
-        self.assertEqual((tl.presses, tl.last_press(9.0)), ([], None))
+        self.assertEqual((tl.presses, tl.last_press(9.0)), ({}, None))
         tl.report(2.0, 4.0, one, "a")
         tl.prune(5.0)                                              # its rows left: the press stays as the anchor
-        self.assertEqual((tl.presses, tl.last_press(9.0), tl.snapshot()), ([4.0], 4.0, []))
+        self.assertEqual((tl.presses, tl.last_press(9.0), tl.snapshot()), ({"a": [4.0]}, 4.0, []))
         tl.report(6.0, 8.0, one, "a")
-        self.assertEqual(tl.presses, [4.0, 8.0])
+        self.assertEqual(tl.presses, {"a": [4.0, 8.0]})
 
     def test_a_day_of_orders_keeps_the_session_lists_bounded(self):
-        """One session per 10 s, two 2 s windows each, the kept rows 7.5 s back (the test bundle's keep_s): the
-        lists keep the session at the earliest kept time and the later ones, and the lookups stay right."""
+        """One session per 10 s, two 2 s windows each (a press in the second), the kept rows 7.5 s back (the test
+        bundle's keep_s): the lists keep the session at the earliest kept time and the later ones with their anchors,
+        and the lookups stay right."""
         from app.modules.vision.touch_entry import LiveTouch
         tl = LiveTouch()
         zero = {"tap_count": 0, "miss_tap_count": 0, "back_count": 0}
         sizes = []
         for i in range(200):
             tl.report(10.0 * i, 10.0 * i + 2.0, zero, f"s{i}")
-            tl.report(10.0 * i + 2.0, 10.0 * i + 4.0, zero, f"s{i}")
+            tl.report(10.0 * i + 2.0, 10.0 * i + 4.0, {**zero, "tap_count": 1}, f"s{i}")
             tl.prune(10.0 * i + 4.0 - 7.5)
-            sizes.append((len(tl.sessions), len(tl.until)))
-            self.assertEqual((tl.session_at(10.0 * i + 3.0), tl.session_since(10.0 * i + 3.0), tl.touch_until(f"s{i}")),
-                             (f"s{i}", 10.0 * i, 10.0 * i + 4.0))
-        self.assertLessEqual(max(sizes), (2, 2))
+            sizes.append((len(tl.sessions), len(tl.anchors), len(tl.presses)))
+            self.assertEqual((tl.session_at(10.0 * i + 3.0), tl.session_since(10.0 * i + 3.0),
+                              tl.touch_until(f"s{i}", 10.0 * i), tl.last_press(10.0 * i + 3.0), tl.last_press(10.0 * i + 4.0)),
+                             (f"s{i}", 10.0 * i, 10.0 * i + 4.0, None, 10.0 * i + 4.0))
+        self.assertEqual([max(s[k] for s in sizes) for k in range(3)], [2, 1, 2])
         tl.report(1993.0, 1995.0, zero, "s198")                    # a late window of the previous order
         tl.prune(1990.0)
         self.assertIn("s198", dict(tl.sessions))                   # kept while a kept report names it
         tl.prune(2000.0)
         self.assertEqual([s for s, _ in tl.sessions], ["s199"])
+
+    def test_a_late_first_window_of_a_new_session_moves_its_start(self):
+        """Session a's windows end at 2.0; b's first two 1 s windows arrive in reverse order. Once both are in, b holds
+        the times after 2.0 (the start of its earliest window), so the end of b's first window is b's."""
+        from app.modules.vision.touch_entry import LiveTouch
+        tl = LiveTouch()
+        zero = {"tap_count": 0, "miss_tap_count": 0, "back_count": 0}
+        for t0 in (-1.0, 0.0, 1.0):
+            tl.report(t0, t0 + 1.0, zero, "a")
+        tl.report(3.0, 4.0, zero, "b")
+        self.assertEqual((tl.session_at(3.0), tl.session_since(3.5)), ("a", 3.0))   # b's first window not in yet
+        tl.report(2.0, 3.0, {**zero, "tap_count": 1}, "b")
+        self.assertEqual([tl.session_at(t) for t in (2.0, 2.1, 3.0, 3.5)], ["a", "b", "b", "b"])
+        self.assertEqual((tl.session_since(3.0), tl.session_since(2.0)), (2.0, -1.0))
+        self.assertEqual(tl.last_press(3.0), 3.0)                  # b's own press
+
+    def test_the_touch_a_segment_waits_for_has_no_gap(self):
+        """touch_until(session, t): the end of the session's touch received without a gap from t on. The windows of a
+        run follow one another on the order screen's clock as sent, so a shared boundary that the camera-axis mapping
+        moves slightly is no gap; a window not received is one, and another session's windows do not count."""
+        from app.modules.vision.touch_entry import LiveTouch
+        tl = LiveTouch()
+        zero = {"tap_count": 0, "miss_tap_count": 0, "back_count": 0}
+        tl.report(0.0, 1.0, zero, "a", wall=(100.0, 101.0))
+        tl.report(1.0001, 2.0, zero, "a", wall=(101.0, 102.0))      # mapped with a later frame's offset
+        tl.report(3.0, 4.0, zero, "a", wall=(103.0, 104.0))         # (2, 3] not received
+        tl.report(2.0, 3.0, zero, "b", wall=(102.0, 103.0))         # another session's window
+        st = tl.state()
+        self.assertEqual([st.touch_until("a", t) for t in (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 3.5, 4.0)],
+                         [2.0, 2.0, 2.0, 2.0, None, 4.0, 4.0, None])
+        self.assertIsNone(st.touch_until("c", 0.0))
+        tl.report(2.0, 3.0, zero, "a", wall=(102.0, 103.0))         # the missing window arrives late
+        self.assertEqual(tl.state().touch_until("a", 0.0), 4.0)
+
+    def test_a_press_counts_for_its_own_session_also_after_pruning(self):
+        """Session a's window (0, 1] has a press and ends where b's first window (1, 2], with none, starts: b has had
+        no press, also once a's report has left with its rows. A pruned press stays with its own session."""
+        from app.modules.vision.touch_entry import LiveTouch
+        one, zero = {"tap_count": 1, "miss_tap_count": 0, "back_count": 0}, {"tap_count": 0, "miss_tap_count": 0,
+                                                                             "back_count": 0}
+        tl = LiveTouch()
+        tl.report(0.0, 1.0, one, "a")
+        tl.report(1.0, 2.0, zero, "b")
+        self.assertEqual([(tl.session_at(t), tl.last_press(t)) for t in (1.0, 1.5, 2.0)],
+                         [("a", 1.0), ("b", None), ("b", None)])
+        tl.prune(1.5)                                               # a's report and session leave
+        self.assertEqual(([r.session for r in tl.snapshot()], tl.last_press(1.5), tl.last_press(9.0)), (["b"], None, None))
+        tl.report(2.0, 3.0, one, "b")
+        self.assertEqual(tl.last_press(3.0), 3.0)
+        tl = LiveTouch()                                            # a's session still kept when its report leaves
+        tl.report(0.0, 1.0, one, "a")
+        tl.report(1.0, 2.0, zero, "a")
+        tl.report(2.0, 3.0, zero, "b")
+        tl.prune(1.5)
+        self.assertEqual((tl.last_press(1.8), tl.last_press(2.5)), (1.0, None))   # a's frames keep a's anchor
 
 
 @unittest.skipUnless(HAS_NUMPY, SKIP)
@@ -342,16 +399,33 @@ class PlaceTouchTests(unittest.TestCase):
 
     def test_the_entry_places_the_windows_it_receives(self):
         """The bodies the order screen sends become the same reports the tests above place (fake clock: camera
-        time = wall time - EPOCH0)."""
+        time = wall time - EPOCH0), with their times as sent."""
         rows = rows_of(facing(60), extra=LIVE)
         svc = entry(rows)
         for body in (window_body(0.0, 2.0), window_body(2.0, 4.0, tap=2, miss=1, session_id="s1")):
             self.assertEqual(svc.receive(body), (202, {"status": "accepted"}))
-        self.assertEqual(svc.touch.snapshot(), [self.R(0.0, 2.0, 0, 0, 0, None, "menu"),
-                                                self.R(2.0, 4.0, 2, 1, 0, "s1", "menu")])
+        self.assertEqual(svc.touch.snapshot(), [self.R(0.0, 2.0, 0, 0, 0, None, "menu", EPOCH0, EPOCH0 + 2.0),
+                                                self.R(2.0, 4.0, 2, 1, 0, "s1", "menu", EPOCH0 + 2.0, EPOCH0 + 4.0)])
         got = self.place(svc.touch.snapshot())
         self.assertEqual(got[4.0], (2, 1))
         self.assertTrue(all(got[t] == (0, 0) for t in got if 1.0 <= t <= 2.0))
+
+    def test_a_press_in_a_window_without_camera_frames_stays_in_the_judgment(self):
+        """(1, 2] has one press and no camera frame: its count goes on the first row after it, the row whose time
+        since the previous row holds the window (as FrameChain counts a touch log per row), so the window still sees
+        the press; with no row after it in the situation window, on the last row before it."""
+        from app.modules.vision.events import window_any_tap
+        from app.modules.vision.touch_entry import place_touch
+        reports = [self.R(0.0, 1.0, 0, 0, 0, None), self.R(1.0, 2.0, 1, 1, 0, None), self.R(2.0, 3.0, 0, 0, 0, None)]
+        full = rows_of(facing(31), extra=LIVE)                     # 0.0 .. 3.0 s
+        gap = [r for r in full if not 1.0 < r["t_s"] <= 2.0]       # no camera frame in (1, 2]
+        for rows in (full, gap):
+            self.assertIs(window_any_tap(place_touch(rows, reports, 0.0, 3.0), (0.0, 3.0)), True)
+        got = {round(r["t_s"], 1): (r["tap_count"], r["miss_tap_count"]) for r in place_touch(gap, reports, 0.0, 3.0)}
+        self.assertEqual((got[1.0], got[2.1], got[2.2]), ((0, 0), (1, 1), (0, 0)))
+        end = [r for r in gap if r["t_s"] <= 2.0]                   # the window ends with (1, 2]: no row after it
+        got = {round(r["t_s"], 1): r["tap_count"] for r in place_touch(end, reports[:2], 0.0, 2.0)}
+        self.assertEqual((got[0.9], got[1.0]), (0, 1))
 
 
 @unittest.skipUnless(HAS_NUMPY, SKIP)
@@ -450,6 +524,38 @@ class TouchEntryTests(unittest.TestCase):
         self.assertNotEqual(WindowJudge(bundle()).evaluate(read, 5.0)["situation"]["name"], "looking_around")
         self.assertIsNone(svc.touch.session_since(3.0))              # (3, 5] holds the times after 3.0
 
+    def test_a_new_sessions_window_reads_its_own_rows_and_touch_when_its_first_windows_come_reversed(self):
+        """Session a's 1 s windows end at 2.0; b's (3, 4] comes before (2, 3], which has b's press, and a late window
+        of a overlaps b's first second with a press of a's. The window at 3.0 is b's and reads b's rows (after 2.0)
+        and b's reports only: b's press, and nothing of a's."""
+        rows = rows_of(facing(40), extra=LIVE)                       # 0.0 .. 3.9 s
+        svc = entry(rows)
+        for t0 in (-1.0, 0.0, 1.0):
+            svc.receive(window_body(t0, t0 + 1.0, session_id="a"))
+        svc.receive(window_body(3.0, 4.0, session_id="b"))
+        svc.receive(window_body(2.0, 3.0, tap=1, session_id="b"))
+        svc.receive(window_body(1.5, 2.5, tap=1, session_id="a"))   # a's late window, across b's start
+        state = svc.touch.state()
+        self.assertEqual((state.session_at(3.0), state.session_since(3.0)), ("b", 2.0))
+        read = svc.window_rows(rows, 3.0, state)
+        self.assertEqual(min(r["t_s"] for r in read), 2.1)
+        taps = {round(r["t_s"], 1): r["tap_count"] for r in read}
+        self.assertEqual(taps[3.0], 1)                                # b's press, on the last row of (2, 3]
+        self.assertTrue(all(taps[t] is None for t in taps if t < 3.0))   # where in (2, 3] it was is not known
+        self.assertEqual({round(r["t_s"], 1): r["miss_tap_count"] for r in read}, {t: 0 for t in taps})
+
+    def test_a_press_in_a_second_without_camera_frames_reaches_the_window(self):
+        """0 to 3 s with one press, only in (1, 2], and the windows around it zero, all accepted: the window at 3.0
+        sees the press with the camera frames of (1, 2] and without them."""
+        from app.modules.vision.events import window_any_tap
+        w = bundle().situation.window_s
+        for drop in (False, True):
+            rows = [r for r in rows_of(facing(31), extra=LIVE) if not (drop and 1.0 < r["t_s"] <= 2.0)]
+            svc = entry(rows)
+            for t0, tap in ((0.0, 0), (1.0, 1), (2.0, 0)):
+                self.assertEqual(svc.receive(window_body(t0, t0 + 1.0, tap=tap, session_id="s1"))[0], 202)
+            self.assertIs(window_any_tap(svc.window_rows(rows, 3.0), (3.0 - w, 3.0)), True, drop)
+
     def test_no_answer_carries_a_vision_value(self):
         svc = entry()
         answers = [svc.receive(window_body(0.0, 2.0))[1], svc.status()]          # before the first frame
@@ -474,7 +580,7 @@ class TouchEntryTests(unittest.TestCase):
         state = svc.touch.state()
         self.assertEqual(state.accepted, 3)
         self.assertEqual(svc.due(0.9, state), ())                       # none has ended by 0.9 s
-        before = TouchState(state.reports, state.sessions, state.until, 2)   # a copy taken before window 3
+        before = TouchState(state.reports, state.sessions, 2)          # a copy taken before window 3
         self.assertEqual(svc.due(2.9, before), (2,))
         self.assertEqual(svc.waiting, {1: 5.0, 3: 2.0})                 # 1 has not ended: it does not go with 2
         self.assertEqual(svc.due(2.9, state), (3,))
@@ -512,6 +618,33 @@ class LiveEntryTests(unittest.TestCase):
         self.assertTrue(all(r is None for r in ratios[20:]))        # the new session waits for its own press
         plain = FrameChain(FakeModels([fake_inference() for _ in frames_]), bundle().chain)
         self.assertIsNotNone([plain.process(f)["iod_ratio_user"] for f in frames_[:2]][1])   # without it: as before
+
+    def test_the_previous_sessions_press_does_not_start_the_new_sessions_reference(self):
+        """Session a has a press in (0, 1]; session b's first window (1, 2] has none, in the normal order, so a's
+        window ends where b's starts. b's face-size reference waits for b's own press, also after a's report has been
+        pruned, and its frames read as when a had no press at all."""
+        from app.modules.vision.chain import FrameChain
+        frames_ = timed_frames(40)
+
+        def ratios(tap_a):
+            svc = entry()
+            chain = FrameChain(FakeModels([fake_inference() for _ in frames_]), bundle().chain, timeline=svc.touch)
+            out = []
+            for frame in frames_:
+                if frame.index == 10:
+                    svc.receive(window_body(0.0, 1.0, tap=tap_a, session_id="a"))
+                if frame.index == 20:
+                    svc.receive(window_body(1.0, 2.0, session_id="b"))
+                if frame.index == 30:
+                    svc.touch.prune(1.5)                              # a's report leaves
+                row = chain.process(frame)
+                svc.add_row(row, frame)
+                out.append(row["iod_ratio_user"])
+            return out
+        pressed, plain = ratios(1), ratios(0)
+        self.assertTrue(all(r is not None for r in pressed[11:20]))    # a's frames after a's press
+        self.assertTrue(all(r is None for r in pressed[20:]))           # b: no press of its own
+        self.assertEqual(pressed[20:], plain[20:])
 
     def test_the_first_session_resets_the_tracking_from_before_it(self):
         """The head tracker chose a main user before any order session; when the first session arrives the live
@@ -835,16 +968,20 @@ class HttpTests(unittest.TestCase):
 
 # --- the tag sender -----------------------------------------------------------------------------------------------
 PAYLOAD_KEYS = {"session_id", "window_start", "window_end", "situation", "observations", "model_version"}
+# the backend's answers that end a session's sending (contract/ai-backend.openapi.json, vision-windows 404 and 410)
+CONTRACT_ENDED = {404: {"detail": "session not found"}, 410: {"detail": "session_expired"}}
 
 
 class StubBackend:
-    """A backend stand-in on 127.0.0.1 that records every POST as (path, JSON body). code = the status it answers;
+    """A backend stand-in on 127.0.0.1 that records every POST as (path, JSON body). code = the status it answers and
+    body = its answer, a JSON value or raw bytes (both read at each request, so a test can change them between requests);
     hold = an Event the first request waits on before it is answered (a slow backend); delay = seconds every request
     takes before its answer (a slow backend that still answers within the sender's timeout)."""
 
-    def __init__(self, code=201, hold=None, delay=0.0):
+    def __init__(self, code=201, hold=None, delay=0.0, body=None):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         self.received, self.arrived = [], threading.Event()
+        self.code, self.body = code, {} if body is None else body
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -858,12 +995,13 @@ class StubBackend:
                 if hold is not None and len(stub.received) == 1:
                     hold.wait(10)
                 time.sleep(delay)
+                data = stub.body if isinstance(stub.body, bytes) else json.dumps(stub.body).encode("utf-8")
                 try:
-                    self.send_response(code)
+                    self.send_response(stub.code)
                     self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", "2")
+                    self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(b"{}")
+                    self.wfile.write(data)
                 except OSError:                 # the sender gave up waiting (its timeout) and closed
                     pass
 
@@ -1015,7 +1153,7 @@ class TagSenderTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertTrue(check())
         for code in (410, 404):
-            stub = self.stub(code=code)
+            stub = self.stub(code=code, body=CONTRACT_ENDED[code])
             lines = []
             sender = TagSender(stub.url, 1.0, log=lines.append)
             sender.offer(payload(1.0, "s1"))
@@ -1029,6 +1167,27 @@ class TagSenderTests(unittest.TestCase):
                              {"offered": 3, "sent": 0, "failed": 0, "skipped_ended": 1, f"ended_{code}": 2})
             self.assertEqual(len(lines), 1)                          # the first answer of its kind, printed once
             self.assertIn(f"({code})", lines[0])
+
+    def test_a_plain_404_is_a_failed_send_and_the_open_session_is_sent_again(self):
+        """A backend without the vision-windows route answers a plain 404 (FastAPI's {"detail": "Not Found"}), or one
+        that is not JSON: that window is a failed send, not an ended session. Once the route is there, the open
+        session's next window goes out; only the contract's 404 (session not found) stops the session's sending."""
+        from app.modules.vision.tag_sender import TagSender
+        for body in ({"detail": "Not Found"}, b"<html>not found</html>"):
+            stub = self.stub(code=404, body=body)
+            lines = []
+            sender = TagSender(stub.url, 1.0, log=lines.append)
+            sender.offer(payload(1.0, "s1"))
+            self.assertTrue(wait_until(lambda: sender.stats()["failed"] == 1), body)
+            stub.code, stub.body = 202, {"status": "accepted"}          # the route is deployed
+            sender.offer(payload(2.0, "s1"))
+            self.assertTrue(wait_until(lambda: sender.stats()["sent"] == 1), body)
+            stats = sender.close()
+            self.assertEqual({k: stats[k] for k in ("offered", "sent", "failed", "ended_404", "skipped_ended")},
+                             {"offered": 2, "sent": 1, "failed": 1, "ended_404": 0, "skipped_ended": 0})
+            self.assertIn("404", stats["last_error"])
+            self.assertEqual([p.split("/")[4] for p, _ in stub.received], ["s1", "s1"])
+            self.assertEqual(len(lines), 1)                              # the first failure, printed once
 
     def test_the_base_address_is_checked(self):
         from app.modules.vision.tag_sender import check_base_url
@@ -1331,6 +1490,74 @@ class TouchPacedEvaluationTests(unittest.TestCase):
         self.assertEqual([settled[float(k)] for k in range(1, 6)], [2, 3, 4, 5, 6])   # window (k-1, k] is number k+1
         self.assertEqual(svc.settled, 6)
 
+    ONE_S = {1: [window_body(-1.0, 0.0, session_id="s1")],
+             **{10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 6)}}   # 1 s windows
+
+    def test_a_later_window_arriving_first_waits_for_the_earlier_one(self):
+        """1 s windows with no press; (3, 4] comes before (2, 3], which comes 0.1 s later: segments 3.0 and 4.0 wait
+        for it and read complete touch, the same situation as in the normal order (looking_around), instead of going
+        out at 4.0 with (2, 3] blank (unknown, column:tap_count)."""
+        late = {**self.ONE_S, 30: [], 40: [window_body(3.0, 4.0, session_id="s1")],
+                41: [window_body(2.0, 3.0, session_id="s1")]}
+        _, _, plain, _ = paced_run(self.ONE_S)
+        _, _, recs, _ = paced_run(late)
+        for t in (3.0, 4.0):
+            self.assertEqual(plain[t]["situation"]["name"], "looking_around")
+            self.assertEqual(recs[t]["situation"], plain[t]["situation"])
+            self.assertEqual((recs[t]["evaluated"]["how"], recs[t]["evaluated"]["at"],
+                              recs[t]["evaluated"]["touch_until"]), ("touch", 4.1, 4.0))
+            self.assertNotIn("column:tap_count", missing(recs[t]))
+        self.assertEqual(recs[5.0]["evaluated"]["at"], 5.0)
+
+    def test_a_window_that_never_comes_holds_its_segment_to_the_kept_history_bound(self):
+        """(2, 3] is never sent: segment 3.0 waits to the existing bound (its start about to leave the kept history:
+        keep_s - segment_s after its end) and goes out as it is; the segments behind it, whose touch has come, go out
+        with it, and the next ones on their touch again."""
+        from app.modules.vision.chain import history_s
+        keep_s, seg = history_s(bundle()) + bundle().chain.segment_s, bundle().chain.segment_s
+        at = {1: [window_body(-1.0, 0.0, session_id="s1")]}
+        at.update({10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 15) if k != 3})
+        _, _, recs, _ = paced_run(at, sched=[fake_inference()] * 150)
+        e = {t: (r["evaluated"]["how"], r["evaluated"]["at"]) for t, r in recs.items()}
+        bound = round(3.0 - seg + keep_s, 4)
+        self.assertEqual(e[3.0], ("kept_history", bound))
+        self.assertFalse(recs[3.0]["evaluated"]["touch_complete"])   # (2, 3] blank
+        self.assertEqual({t: e[t] for t in (4.0, 5.0, 9.0)}, {t: ("touch", bound) for t in (4.0, 5.0, 9.0)})
+        self.assertEqual(e[10.0], ("touch", 10.0))
+
+    def test_a_new_sessions_first_two_windows_in_reverse_order_are_judged_under_it(self):
+        """Session a's 1 s windows end at 2.0; b's (3, 4] comes before (2, 3] (0.1 s later), which has b's press: the
+        segment of (2, 3] waits, and goes out under b with b's touch (the press), as does 4.0."""
+        at = {1: [window_body(-1.0, 0.0, session_id="a")], 10: [window_body(0.0, 1.0, session_id="a")],
+              20: [window_body(1.0, 2.0, session_id="a")], 40: [window_body(3.0, 4.0, session_id="b")],
+              41: [window_body(2.0, 3.0, tap=1, session_id="b")], 50: [window_body(4.0, 5.0, session_id="b")]}
+        _, _, recs, _ = paced_run(at)
+        e = {t: (r["evaluated"]["how"], r["evaluated"]["at"], r["evaluated"]["session_id"]) for t, r in recs.items()}
+        self.assertEqual({t: e[t] for t in (2.0, 3.0, 4.0, 5.0)},
+                         {2.0: ("touch", 2.0, "a"), 3.0: ("touch", 4.1, "b"), 4.0: ("touch", 4.1, "b"),
+                          5.0: ("touch", 5.0, "b")})
+        self.assertIs(recs[3.0]["evaluated"]["touch_complete"], True)   # b's press read on b's window
+
+    def test_an_old_sessions_unsent_last_stretch_holds_the_new_session_for_one_segment_only(self):
+        """Session a's last full window ends at 2.0 and its partial last window (2, 3.5] is never sent (the order
+        screen drops it at a session change); b starts at 3.5. Segment 3.0 stays a's and is released as it is
+        (later_ready) one segment_s after b's first window came, and b's first segment 4.0 goes with it, not
+        keep_s - segment_s after 3.0 (the kept-history bound)."""
+        from app.modules.vision.chain import history_s
+        keep_s, seg = history_s(bundle()) + bundle().chain.segment_s, bundle().chain.segment_s
+        at = {1: [window_body(-1.0, 0.0, session_id="a")], 10: [window_body(0.0, 1.0, session_id="a")],
+              20: [window_body(1.0, 2.0, session_id="a")]}
+        at.update({10 * k + 5: [window_body(k - 0.5, k + 0.5, session_id="b")] for k in range(4, 10)})   # (3.5, 4.5] ...
+        _, svc, recs, _ = paced_run(at, sched=[fake_inference()] * 100)
+        e = {t: (r["evaluated"]["how"], r["evaluated"]["at"], r["evaluated"]["session_id"]) for t, r in recs.items()}
+        arrived = dict(svc.touch.state().arrived)["b"]                # the latest frame when (3.5, 4.5] came
+        self.assertEqual(arrived, 4.4)
+        self.assertEqual({t: e[t] for t in (2.0, 3.0, 4.0, 5.0)},
+                         {2.0: ("touch", 2.0, "a"), 3.0: ("later_ready", round(arrived + seg, 4), "a"),
+                          4.0: ("touch", round(arrived + seg, 4), "b"), 5.0: ("touch", 5.5, "b")})
+        self.assertLess(e[4.0][1], 3.0 - seg + keep_s)
+        self.assertFalse(recs[3.0]["evaluated"]["touch_complete"])   # (2, 3] blank: the touch-missing path
+
 
 @unittest.skipUnless(HAS_CV2, SKIP)
 class SettlingTests(unittest.TestCase):
@@ -1349,9 +1576,9 @@ class SettlingTests(unittest.TestCase):
         return self.stubs[-1]
 
     def test_a_window_settles_at_the_first_flush_at_or_after_its_end_with_no_segment_pending(self):
-        """(1.0, 1.5] comes while the latest frame is 1.1 s: it releases segment 1.0 at 1.2 s, before its own end, and
+        """(0.0, 1.5] comes while the latest frame is 1.1 s: it releases segment 1.0 at 1.2 s, before its own end, and
         is settled only by the flush of the frame at 1.5 s, where no segment is pending. Without a sender at once."""
-        at = {1: [window_body(-1.0, 0.0, session_id="s1")], 12: [window_body(1.0, 1.5, session_id="s1")]}
+        at = {1: [window_body(-1.0, 0.0, session_id="s1")], 12: [window_body(0.0, 1.5, session_id="s1")]}
         seen = []
         _, svc, recs, _ = paced_run(at, watch=lambda s: seen.append((s.latest_t, s.settled)))
         settled = dict(seen[1:])
@@ -1399,7 +1626,7 @@ class SettlingTests(unittest.TestCase):
         self.assertEqual(svc.settled, 2)
 
     def test_a_window_whose_segment_went_out_before_its_end_settles_after_that_release(self):
-        """(1.0, 1.5] comes while the latest frame is 1.1 s (a camera behind the order screen's clock): segment 1.0
+        """(0.0, 1.5] comes while the latest frame is 1.1 s (a camera behind the order screen's clock): segment 1.0
         goes out at 1.2 s, before the window's end, and the backend holds its answer. The flush at 1.5 s releases
         nothing, so it settles once the release before it is finished, not at once."""
         from app.modules.vision.tag_sender import TagSender
@@ -1413,7 +1640,7 @@ class SettlingTests(unittest.TestCase):
                 checks["held"] = svc.settled
                 hold.set()
                 checks["after"] = wait_until(lambda: svc.settled >= 2)
-        at = {1: [window_body(-1.0, 0.0, session_id="s1")], 12: [window_body(1.0, 1.5, session_id="s1")]}
+        at = {1: [window_body(-1.0, 0.0, session_id="s1")], 12: [window_body(0.0, 1.5, session_id="s1")]}
         try:
             _, _, recs, _ = paced_run(at, sender=TagSender(stub.url, 10.0), watch=watch)   # test value: the hold
         finally:                                                                         # decides, not the timeout

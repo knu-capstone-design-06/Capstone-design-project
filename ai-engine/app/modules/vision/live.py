@@ -18,25 +18,37 @@ From ai-engine/:
   printed at the start). The order screen POSTs each touch window to /touch-windows and gets an acknowledgement only
   (no vision value goes back), written once the tag sender has finished with the windows that touch window released,
   at most segment_s after it came (touch_entry.py, 'Acknowledgement'). The reported counts are placed on the rows of
-  every window this runner evaluates (touch_entry.place_touch) and anchor the face-size reference's first press; the
-  session of a window is the one its touch windows name. The rule table of the console line reads no touch counts (its
+  every window this runner evaluates (touch_entry.place_touch, the window's own session's counts only) and anchor
+  the face-size reference's first press of their own session; the session of a window is the one its touch windows
+  name. The rule table of the console line reads no touch counts (its
   touch rows stay closed; the backend judges the support). --allow-origin names an order screen origin, exactly as in
   its address bar (for example http://127.0.0.1:5173, where frontend/package.json's dev script serves the order screen;
   http://localhost:5173 is another origin), whose page may post the windows; give it once per origin, as often as
   needed. Each touch window adds one line.
 - When a window is evaluated. Without --serve, or while no touch window has named a session for the window's end,
-  every segment_s on the runner's own cadence, as before. Once a session is known, a segment waits until a touch
-  window of that session whose end is at or after the segment's end has arrived (LiveTouch.touch_until), so its
-  'no touch' cues read complete touch; a touch window of the order screen's own length (1 s since 2026-11-26) thus
-  releases the one segment that ends inside it, at the first frame after the touch window came, and after a late or
-  skipped touch window one window releases several at once. A segment still waiting when its own start is about to
-  leave the kept history (the ring buffer's keep_s, counted from the latest frame) is evaluated as it is (touch
-  missing: the rules' missing-cue path). A waiting segment is also evaluated as it is when a later one is ready (only
-  after a change of session: the older session's windows no longer come), and at the end of the input. Segments are
-  evaluated in time order. While a segment waits, the buffer keeps the rows its window needs (keep_s before its end),
-  so a late window reads the same rows as an immediate one; the buffer thus spans at most keep_s + (keep_s -
-  segment_s).
-  Each record says how it was released (record 'evaluated': how, at, session_id, touch_until, touch_complete;
+  every segment_s on the runner's own cadence, as before. Once a session is known, a segment waits until the touch
+  windows of that session cover it without a gap, from its start (the session's start, when later) to its end
+  (TouchState.touch_until: the windows follow one another on the order screen's clock, as sent), so its 'no touch'
+  cues read complete touch; a touch window of the order screen's own length (1 s since 2026-11-26) thus releases the
+  one segment that ends inside it, at the first frame after the touch window came, and after a late touch window one
+  window releases several at once. A later window that arrives before an earlier one does not release the segment of
+  the earlier stretch: that segment waits for the earlier window, and so does every later segment, ready or not
+  (segments are evaluated in time order), so an earlier window that arrives late is read. Inside a session the wait
+  has the existing bound only: a segment still waiting when its own start is about to leave the kept history (the
+  ring buffer's keep_s, counted from the latest frame) is evaluated as it is (touch missing: the rules' missing-cue
+  path), and the segments behind it that are ready go with it; so a touch window that never comes (skipped) holds
+  the segments after it by at most keep_s - segment_s. An older session's waiting segment that no window of a newer
+  session holds is evaluated as it is (later_ready) once segment_s has passed on the runner's clock since the first
+  window of the newer session was received (TouchState.newer_arrived), and the ready segments behind it go with it
+  ([설계 제안]: the order screen sends one window at a time, in order, one per window length, and never sends an
+  ended session's partial last window, frontend touchFeatureTransport.ts; so a new session's first window that comes
+  late - which moves the session's start back over that segment, touch_entry.py 'Sessions' - comes within about one
+  window interval, and an old session's last stretch is never covered). At the end of the input every segment is
+  evaluated. While a segment waits, the buffer keeps the rows its window needs (keep_s before its end), so a late
+  window reads the same rows as an immediate one; the buffer thus spans at most keep_s + (keep_s - segment_s).
+  Each record says how it was released (record 'evaluated': how = touch | cadence | later_ready | kept_history |
+  input_end, at,
+  session_id, touch_until = the end of the session's touch received without a gap from the segment's start,
   touch_complete = the rules' touch cue of the situation window is settled, events.window_any_tap is not None: a
   press on a row of it, or a count on every row).
 - --backend-url URL (needs --serve): every evaluated window whose end lies in a session the touch windows named goes
@@ -44,7 +56,9 @@ From ai-engine/:
   situation in the decision layer's keys, the observations block, the version mark). One sender thread with a
   one-slot mailbox of releases: the windows one evaluation releases together (the segments one touch window
   released) are one item and are posted in order; the camera loop never waits, a newer release replaces an unsent
-  one as a whole, a failed send is counted and dropped; the timeout is segment_s. The counts go into meta.json
+  one as a whole, a failed send is counted and dropped; the timeout is segment_s. Turn it on once the backend has the
+  receiving route (its /docs or /openapi.json lists POST /api/v1/sessions/{session_id}/vision-windows): a backend
+  without it answers a plain 404, which counts as a failed send of that window only. The counts go into meta.json
   (tag_sender) and the last console line. The console's decision column is then labelled "로컬 규칙표": it is this runner's own table, while the backend's judgment
   is the one that reaches the screen.
 - The ring buffer keeps the rows a window needs (chain.history_s: window_s + 2 x gap_s of the value bundle).
@@ -204,13 +218,14 @@ def run_live(source, bundle, *, models, detector=None, direction=None, show_wind
         import cv2
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
 
-    def readiness(t_end, state):
-        """('cadence' | 'touch' | None = waits, session, touch_until) of the segment ending at t_end, read from the
-        release's copy of the touch state."""
+    def readiness(t_end, seg_len, state):
+        """('cadence' | 'touch' | None = waits, session, touch_until) of the segment (t_end - seg_len, t_end], read
+        from the release's copy of the touch state: with a session, ready once that session's touch has come without a
+        gap from the segment's start (the session's start, when later) to its end (TouchState.touch_until)."""
         session = None if state is None else state.session_at(t_end)
         if session is None:
             return "cadence", None, None
-        until = state.touch_until(session)
+        until = state.touch_until(session, max(t_end - (seg_len or seg_s), state.session_since(t_end)))
         return ("touch" if until is not None and until >= t_end else None), session, until
 
     def emit(t_end, ms_frame, seg_len, how, at, session, until, state):
@@ -240,14 +255,15 @@ def run_live(source, bundle, *, models, detector=None, direction=None, show_wind
         windows in that copy that end at or before t (TouchEntry.due) are settled once the sender has finished this
         release and the ones before it (the release's done), at once without a sender (TouchEntry.settle)."""
         state = None if entry is None else entry.touch.state()
-        states = [readiness(t_end, state) for t_end, _ in pending]
-        last_ready = max((i for i, s in enumerate(states) if s[0] is not None), default=-1)
         release = []
-        for i, (how, session, until) in enumerate(states):
+        while pending:
             t_end, seg_len = pending[0]
-            if how is None:
-                if i < last_ready:
-                    how = "later_ready"                # an older session's segment: its windows no longer come
+            how, session, until = readiness(t_end, seg_len, state)
+            if how is None:                            # a later segment that is ready waits behind it (time order)
+                newer = None if state is None else state.newer_arrived(session)
+                if newer is not None and t >= round(newer + seg_s, 4):
+                    how = "later_ready"                # [설계 제안] an older session's segment that no window of the
+                    # newer session holds, one segment_s after that session's first window came (module docstring)
                 elif final:
                     how = "input_end"
                 elif t - keep_s >= t_end - (seg_len or seg_s):

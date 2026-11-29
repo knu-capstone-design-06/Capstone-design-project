@@ -70,25 +70,32 @@ or stamped with the new offset (a known limit, vision README).
 Touch. The reported counts (the order screen's window, frontend interactionFeatures.ts FEATURE_WINDOW_MS, 1 s since
 2026-11-26; the entry reads each window's own times) are the only touch input; every reported window is kept as long
 as the rows. They reach the chain in two ways:
-- the press anchor of the face-size reference (columns.FaceSizeRef, '첫 누름'): a window with tap_count > 0 says the
-  session had a press by its end, so from the next frame on the reference collects with the press anchor; before the
-  session's first reported press nothing is collected, as in a replay with a touch log;
-- the per-row touch columns of the situation window [t1 - window_s, t1] of each window the runner evaluates. The
-  rules count per row and a report is a total over its window, so the counts are placed on copies of the rows
-  ([설계 제안]; press times in the request would make this exact): a row inside one reported window with zero counts
-  gets 0; a reported
-  window with counts that lies wholly inside the situation window puts its count on its last row there and leaves its
-  other rows blank; a reported window across the situation window's start leaves its rows blank (where its presses
-  were is not known); a row in no reported window, or in two, is blank. Blank means 'not measured', so the
-  three-valued rules say 'cannot tell' where the counts do not settle a cue: rows after the latest reported window
-  (the order screen sends a window when it ends) are blank, so while a session is known live.run_live evaluates a
-  window only once that session's reported windows reach its end (LiveTouch.touch_until). A repeated request for
-  the same window replaces its report.
+- the press anchor of the face-size reference (columns.FaceSizeRef, '첫 누름'): a window with tap_count > 0 says its
+  session had a press by its end, so from the next frame on that session's reference collects with the press anchor;
+  before the session's first reported press nothing is collected, as in a replay with a touch log. A press stays with
+  the session of its window, also once its report has been pruned (LiveTouch.last_press): an earlier session's press
+  never starts a later session's reference, also when its window ends where the later session starts;
+- the per-row touch columns of the situation window [t1 - window_s, t1] of each window the runner evaluates, from the
+  reported windows of that window's session only. The rules count per row and a report is a total over its window,
+  so the counts are placed on copies of the rows ([설계 제안]; press times in the request would make this exact): a
+  row inside one reported window with zero counts gets 0; a reported window with counts that lies wholly inside the
+  situation window puts its count on its last row there and leaves its other rows blank, and one with no row of its
+  own there (no camera frame in it) puts its count on the first row after it, the row whose time since the row before
+  holds the window (FrameChain counts a touch log per row that way), or, when the situation window has no row after
+  it, on the last row before it, so its count stays in the judgment; a reported window across the situation window's
+  start leaves its rows blank (where its presses were is not known); a row in no reported window, or in two, is
+  blank. Blank means 'not measured', so the three-valued rules say 'cannot tell' where the counts do not settle a
+  cue: rows after the latest reported window (the order screen sends a window when it ends) and rows of a window not
+  received yet are blank, so while a session is known live.run_live evaluates a window only once that session's
+  touch has come without a gap from the window's segment start to its end (TouchState.touch_until). A repeated
+  request for the same window replaces its report.
 Sessions. A new session_id starts the chain's per-session state again at the next frame (FrameChain via session_at,
 as with a touch log), and the windows of every session, the first one after the runner starts included, read only
-the rows after the start of its first reported window (a window (t0, t1] holds the times after t0). The rows between
-that start and the request were processed with the previous session's state (for the first session: the state the
-runner had built before it).
+the rows after the start of its earliest reported window (a window (t0, t1] holds the times after t0). An earlier
+window of a session that arrives after a later one moves the session's start back to its own start, so the times it
+holds are that session's for every reader (session_at, session_since, the runner's windows and their session ids).
+The rows between that start and the request were processed with the previous session's state (for the first
+session: the state the runner had built before it).
 """
 from __future__ import annotations
 
@@ -110,8 +117,9 @@ HOST = "127.0.0.1"
 TOUCH_PATH = "/touch-windows"
 TOUCH_KEYS = ("tap_count", "miss_tap_count", "back_count")   # contract TouchFeatures fields the entry reads
 
-# one reported window on the camera axis, (t0, t1]; screen = the body's screen_id when it carries one
-Report = namedtuple("Report", "t0 t1 tap miss back session screen", defaults=(None,))
+# one reported window on the camera axis, (t0, t1]; screen = the body's screen_id when it carries one; w0, w1 = its
+# times as sent, on the order screen's clock (TouchState.touch_until; None: t0, t1 stand for them)
+Report = namedtuple("Report", "t0 t1 tap miss back session screen w0 w1", defaults=(None, None, None))
 Request = namedtuple("Request", "start end start_text end_text touch session screen")
 
 
@@ -162,15 +170,29 @@ def parse_request(body) -> Request:
                    found["session_id"], found["screen_id"])
 
 
+def _sent(report: Report) -> tuple:
+    """(start, end) of a report on the order screen's clock, as sent; its camera-axis times when it has none."""
+    return (report.t0 if report.w0 is None else report.w0, report.t1 if report.w1 is None else report.w1)
+
+
 @dataclass(frozen=True)
 class TouchState:
-    """One immutable copy of the touch state (LiveTouch.state): the reports, the session boundaries and each
-    session's completion bound. A release of the runner reads its readiness, its rows and its session ids from one
-    copy, so an HTTP thread that adds a window meanwhile cannot change what that release reads."""
+    """One immutable copy of the touch state (LiveTouch.state): the reports with their sessions and the session
+    boundaries. A release of the runner reads its readiness, its rows and its session ids from one copy, so an HTTP
+    thread that adds a window meanwhile cannot change what that release reads."""
     reports: tuple = ()        # Report, sorted by (t0, t1)
-    sessions: tuple = ()       # ((session_id, since), ...) sorted by since
-    until: tuple = ()          # ((session_id, latest end of its reported windows), ...)
+    sessions: tuple = ()       # ((session_id, since), ...) sorted by since = the start of its earliest reported window
     accepted: int = 0          # the number of the latest touch window stored before this copy (LiveTouch.report)
+    arrived: tuple = ()        # ((session_id, runner's camera time when its first window was received), ...)
+
+    def newer_arrived(self, session: str | None) -> float | None:
+        """The runner's camera time at which the first window of a session newer than this one (one that starts
+        after it) was received, the earliest of them; None when there is none (live.py, 'later_ready')."""
+        known = dict(self.sessions)
+        if session not in known:
+            return None
+        times = [at for s, at in self.arrived if s in known and known[s] > known[session]]
+        return min(times) if times else None
 
     def _index(self, t: float) -> int:
         """Number of sessions that started before t (a reported window (t0, t1] holds the times after t0)."""
@@ -181,16 +203,30 @@ class TouchState:
         return self.sessions[k - 1][0] if k else None
 
     def session_since(self, t: float) -> float | None:
-        """Start of the session at t (its first reported window's start); None before any. Unlike
+        """Start of the session at t (the start of its earliest reported window); None before any. Unlike
         touch.TouchTimeline.session_since, the first session has one too: a touch log starts with its first session,
         while the live runner has been running before it, and those rows belong to no session."""
         k = self._index(t)
         return self.sessions[k - 1][1] if k else None
 
-    def touch_until(self, session: str) -> float | None:
-        """The latest end of the reported windows of this session (camera axis), None before its first one. Only the
-        session's own windows count: an older session's windows say nothing about a newer one's touch."""
-        return dict(self.until).get(session)
+    def touch_until(self, session: str | None, after: float) -> float | None:
+        """The end (camera axis) of this session's touch received without a gap from `after` on: the latest end of the
+        run of its reported windows that holds the times just after `after`; None when none does (a window not
+        received yet, or none of the session). A run is a chain of windows each starting at or before the latest end
+        before it on the order screen's clock, as sent (Report.w0, w1): there one window's end and the next one's
+        start are the same instant, while the camera-axis mapping of two requests, each with the offset of its own
+        latest frame, can set them slightly apart. Only the session's own windows count: another session's windows
+        say nothing about this one's touch."""
+        run = None                                   # [t0, t1, sent end] of the run being followed
+        for r in sorted((r for r in self.reports if r.session == session), key=_sent):
+            w0, w1 = _sent(r)
+            if run is not None and w0 <= run[2]:
+                run = [min(run[0], r.t0), max(run[1], r.t1), max(run[2], w1)]
+                continue
+            if run is not None and run[0] <= after < run[1]:
+                return run[1]
+            run = [r.t0, r.t1, w1]
+        return run[1] if run is not None and run[0] <= after < run[1] else None
 
 
 class LiveTouch:
@@ -205,34 +241,49 @@ class LiveTouch:
     def __init__(self):
         self.lock = threading.Lock()
         self.reports = []      # Report, sorted by (t0, t1); one per window
-        self.sessions = []     # [(session_id, since)] sorted by since: a session holds the times after its first
-                               # reported window's start
-        self.presses = []      # sorted, no repeats: the anchor and the ends of the kept reports with a press (the
-                               # latest time a window's presses can have); rebuilt with every change of the reports
-        self.anchor = None     # the latest press of the reports already dropped: the session's first-press anchor
-        self.until = {}        # session_id -> the latest end of its reported windows (its touch is known up to there)
+        self.sessions = []     # [(session_id, since)] sorted by since: a session holds the times after the start of
+                               # its earliest reported window (an earlier window arriving late moves it)
+        self.presses = {}      # session_id -> its press times, sorted: its anchor and the ends of its kept reports
+                               # with a press (the latest time a window's presses can have); rebuilt with every change
+        self.anchors = {}      # session_id -> the latest press of its reports already dropped: its first-press anchor
+        self.arrived = {}      # session_id -> the runner's camera time when its first window was received
         self.accepted = 0      # touch windows stored so far = the number of the latest one (LiveTouch.report)
 
     def _rebuild_presses(self):
-        """With the lock held: the presses follow the reports, so a replaced report takes its press with it."""
-        ends = sorted({r.t1 for r in self.reports if r.tap > 0})
-        if self.anchor is not None and (not ends or self.anchor < ends[0]):
-            ends.insert(0, self.anchor)
-        self.presses = ends
+        """With the lock held: the presses follow the reports, so a replaced report takes its press with it; each
+        press stays with the session of its report."""
+        presses = {}
+        for r in self.reports:
+            if r.tap > 0:
+                presses.setdefault(r.session, set()).add(r.t1)
+        for session, anchor in self.anchors.items():
+            presses.setdefault(session, set()).add(anchor)
+        self.presses = {session: sorted(times) for session, times in presses.items()}
 
-    def report(self, t0: float, t1: float, touch: dict, session: str | None, screen: str | None = None) -> int:
+    def _session_at(self, t: float) -> str | None:
+        """With the lock held: TouchState.session_at on the current sessions."""
+        k = sum(1 for _, since in self.sessions if since < t)
+        return self.sessions[k - 1][0] if k else None
+
+    def report(self, t0: float, t1: float, touch: dict, session: str | None, screen: str | None = None,
+               wall: tuple | None = None, arrived: float | None = None) -> int:
         """Stores one reported window and returns its number: 1, 2, ... in the order the windows are stored, given
-        under the lock that stores it, so a copy (state) holds exactly the windows numbered up to its accepted."""
+        under the lock that stores it, so a copy (state) holds exactly the windows numbered up to its accepted.
+        wall = (start, end) as sent, on the order screen's clock (TouchState.touch_until); None: t0, t1. arrived =
+        the runner's camera time when it was received (the latest frame's, TouchEntry.accept), kept for a session's
+        first window (TouchState.newer_arrived); None: t1 (the order screen sends a window once it has ended)."""
+        w0, w1 = (t0, t1) if wall is None else wall
         with self.lock:
             self.reports = [r for r in self.reports if (r.t0, r.t1) != (t0, t1)]   # a repeated window replaces
             self.reports.append(Report(t0, t1, touch["tap_count"], touch["miss_tap_count"], touch["back_count"],
-                                       session, screen))
+                                       session, screen, w0, w1))
             self.reports.sort(key=lambda r: (r.t0, r.t1))
-            if session is not None and all(s != session for s, _ in self.sessions):
-                self.sessions.append((session, t0))
-                self.sessions.sort(key=lambda s: s[1])
-            if session is not None:
-                self.until[session] = max(t1, self.until.get(session, t1))
+            since = dict(self.sessions).get(session)
+            if session is not None and (since is None or t0 < since):   # a new session, or an earlier window of it
+                self.sessions = sorted([s for s in self.sessions if s[0] != session] + [(session, t0)],
+                                       key=lambda s: s[1])
+            if session is not None and session not in self.arrived:
+                self.arrived[session] = t1 if arrived is None else arrived
             self._rebuild_presses()
             self.accepted += 1
             return self.accepted
@@ -240,26 +291,28 @@ class LiveTouch:
     def state(self) -> TouchState:
         """One immutable copy, taken under the lock (the lock is not held while the copy is read)."""
         with self.lock:
-            return TouchState(tuple(self.reports), tuple(self.sessions), tuple(self.until.items()), self.accepted)
+            return TouchState(tuple(self.reports), tuple(self.sessions), self.accepted, tuple(self.arrived.items()))
 
-    def touch_until(self, session: str) -> float | None:
-        return self.state().touch_until(session)
+    def touch_until(self, session: str | None, after: float) -> float | None:
+        return self.state().touch_until(session, after)
 
     def prune(self, kept_from: float):
-        """Drops what the kept rows (from kept_from on) no longer need: the reports that end before them (their last
-        press stays as the anchor), and the sessions that ended before them. Kept: the session at kept_from (the
-        boundary before the earliest kept time), every later one, and the session of every kept report; the
-        pending segments of the runner end after kept_from, so their sessions are among these."""
+        """Drops what the kept rows (from kept_from on) no longer need: the reports that end before them (the last
+        press of each session stays as that session's anchor), and the sessions that ended before them with their
+        anchors. Kept: the session at kept_from (the boundary before the earliest kept time), every later one, and
+        the session of every kept report; the pending segments of the runner end after kept_from, so their sessions
+        are among these."""
         with self.lock:
-            dropped = [r.t1 for r in self.reports if r.t1 < kept_from and r.tap > 0]
-            if dropped:
-                self.anchor = max(dropped + ([] if self.anchor is None else [self.anchor]))
+            for r in self.reports:
+                if r.t1 < kept_from and r.tap > 0:
+                    self.anchors[r.session] = max(r.t1, self.anchors.get(r.session, r.t1))
             self.reports = [r for r in self.reports if r.t1 >= kept_from]
             k = sum(1 for _, since in self.sessions if since < kept_from)
             needed = {r.session for r in self.reports}
             self.sessions = [s for i, s in enumerate(self.sessions) if i >= k - 1 or s[0] in needed]
             names = {s for s, _ in self.sessions}
-            self.until = {s: u for s, u in self.until.items() if s in names}
+            self.anchors = {s: a for s, a in self.anchors.items() if s is None or s in names}
+            self.arrived = {s: a for s, a in self.arrived.items() if s in names}
             self._rebuild_presses()
 
     def snapshot(self) -> list:
@@ -273,9 +326,12 @@ class LiveTouch:
         return self.state().session_since(t)
 
     def last_press(self, t: float) -> float | None:
+        """The latest press at or before t of the session at t (session_at), kept or pruned (its anchor); None when
+        that session has had none. Only the current session's presses start its face-size reference ('Touch')."""
         with self.lock:
-            k = bisect.bisect_right(self.presses, t)
-            return self.presses[k - 1] if k else None
+            times = self.presses.get(self._session_at(t), ())
+            k = bisect.bisect_right(times, t)
+            return times[k - 1] if k else None
 
     def counts(self, t0, t1):
         """Per-row counts are not known when a frame is processed; each window places them (place_touch)."""
@@ -296,12 +352,21 @@ def place_touch(rows: list, reports: list, w0: float, w1: float) -> list:
                 if n == 0:
                     values[i][key] = 0
     for rep in reports:
+        if rep.t0 < w0 or rep.t1 > w1:
+            continue
         own = [i for i in inside if owners[i] == [rep]]
-        if not own or rep.t0 < w0 or rep.t1 > w1:
+        if own:
+            at = max(own, key=times.__getitem__)
+        else:   # no row of its own (no camera frame in it): the first row after it, whose time since the row before
+                # holds the window (FrameChain counts a touch log per row that way), else the last row before it
+            at = min((i for i in inside if times[i] > rep.t1), key=times.__getitem__, default=None)
+            if at is None:
+                at = max((i for i in inside if times[i] <= rep.t0), key=times.__getitem__, default=None)
+        if at is None:
             continue
         for key, n in (("tap_count", rep.tap), ("miss_tap_count", rep.miss)):
             if n > 0:
-                values[own[-1]][key] = n
+                values[at][key] = (values[at][key] or 0) + n
     out = list(rows)
     for i in inside:
         out[i] = {**rows[i], **values[i]}
@@ -397,15 +462,16 @@ class TouchEntry:
 
     def window_rows(self, rows: list, t_end: float, state: TouchState | None = None) -> list:
         """The rows the runner's window at t_end reads: nothing after t_end, nothing before the session at t_end
-        (its first reported window's start), and the reported touch placed on the situation window (place_touch).
-        state = the release's copy of the touch state (LiveTouch.state); without it, a fresh copy."""
+        (the start of its earliest reported window), and that session's reported touch placed on the situation window
+        (place_touch; a report without a session goes with the windows of no session). state = the release's copy of
+        the touch state (LiveTouch.state); without it, a fresh copy."""
         state = self.touch.state() if state is None else state
-        since = state.session_since(t_end)
+        session, since = state.session_at(t_end), state.session_since(t_end)
         rows = [r for r in rows if float(r["t_s"]) <= t_end and (since is None or float(r["t_s"]) > since)]
         sp = self.bundle.situation
         if sp is None:
             return rows
-        return place_touch(rows, list(state.reports), t_end - sp.window_s, t_end)
+        return place_touch(rows, [r for r in state.reports if r.session == session], t_end - sp.window_s, t_end)
 
     # --- answers ----------------------------------------------------------------------------------------------
     def status(self) -> dict:
@@ -435,7 +501,7 @@ class TouchEntry:
         except ValueError as e:
             return 400, {"status": "refused", "reason": str(e)}, None
         with self.lock:
-            offset, stopped = self.offset, self.stopped
+            offset, stopped, latest_t = self.offset, self.stopped, self.latest_t
         if stopped is not None:
             return 503, {"status": "refused", "reason": f"the camera loop has stopped ({stopped})"}, None
         if offset is None:
@@ -443,7 +509,8 @@ class TouchEntry:
                          "reason": "no camera frame yet: the window cannot be placed on the camera's time axis"}, None
         t0, t1 = round(req.start - offset, 4), round(req.end - offset, 4)
         with self.acks:                        # stored, numbered and waiting before a flush can look for it (due)
-            number = self.touch.report(t0, t1, req.touch, req.session, req.screen)
+            number = self.touch.report(t0, t1, req.touch, req.session, req.screen, wall=(req.start, req.end),
+                                       arrived=latest_t)
             self.waiting[number] = t1
         with self.lock:
             self.last = {"window_start": req.start_text, "window_end": req.end_text, "session_id": req.session,

@@ -109,7 +109,7 @@ class FakeCamera:
 
 
 HOW = {"touch": "터치 창이 온 뒤", "cadence": "실행기 간격", "kept_history": "기억 구간 끝에서",
-       "later_ready": "다음 창이 먼저 준비됨", "input_end": "입력 끝에서"}   # live.run_live record['evaluated']['how']
+       "later_ready": "새 세션의 첫 창 뒤 한 구간", "input_end": "입력 끝에서"}   # live.run_live record['evaluated']['how']
 
 
 def window_line(body: dict, delay_ms: float, evaluated: dict | None) -> str:
