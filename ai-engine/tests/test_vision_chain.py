@@ -2113,6 +2113,51 @@ class WindowJudgeTests(unittest.TestCase):
             self.assertEqual((backs, name, decision), ([2.0, 3.2], "looking_back_with_people_behind",
                                                        ("open", "remaining_steps_notice")), flags)
 
+    def before_window(self, **change):
+        """The reviewers' input (PR #98, 35f7037 and 55181d8, events.py:569): as boundary_window, but the change is
+        confirmed at 1.9 s, the last context row before the judgment window [2.0, 8.0]. The earlier user (track 1)
+        faces the screen until 1.8 s, where its head box drops while the face toward the screen stays; the change row
+        at 1.9 s sees the new user's head box only (no face, no body); the new user turns off the screen at 2.0 s and
+        looks back once more at 3.2 s. change = the change row's flags. Returns what boundary_window returns."""
+        from app.modules.vision.chain import WindowJudge
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, [(-1000, "session_start", "menu", None),
+                                              (-900, "screen_enter", "menu", None)], video), video)
+        box = (0.38, 0.22, 0.62, 0.58)
+        user = {"primary_box": box, "face_in_primary": True, "head_count": 2, "people_behind_count": 1,
+                **dict.fromkeys(("main_user_prev_track", "main_user_prev_settled", "main_user_reacquired",
+                                 "main_user_stitched"))}
+        earlier, new = {**user, "primary_track": 1}, {**user, "primary_track": 2}
+        dropped = {**earlier, "primary_box": None, "face_in_primary": None}     # 1.8 s: the box gone, the face kept
+        unseen = {"face_state": NOT_SEEN, "body_state": NOT_SEEN, "yaw_deg": NAN, "face_cx": NAN}
+        flags = {"main_user_prev_track": 1, "main_user_prev_settled": True, "main_user_reacquired": False,
+                 "main_user_stitched": False, **change}
+        turn = [(n, {**new, **over}) for n, over in look_back()]
+        rows = rows_of([(18, earlier)], [(1, dropped)], [(1, {**new, **unseen, **flags})], turn, [(4, new)], turn,
+                       [(41, new)])
+        rec = WindowJudge(bundle(), tl).evaluate(rows, 8.0)
+        backs = [e for e in rec["turns"] if e["kind"] == "look_back"]
+        return [e["t_start"] for e in backs], rec["situation"]["name"], (rec["decision"]["transition"],
+                                                                        rec["decision"]["support"])
+
+    def test_a_change_just_before_the_window_drops_the_earlier_users_context(self):
+        """The change is confirmed on the context row just before the window: the head turns read the rows from that
+        change on, so the earlier user's face at 1.8 s gives the new user's turn at 2.0 s no facing frame to start
+        from. One look-back (3.2 s), not two, and 3-1 opens nothing - as with the change on the window's first row."""
+        backs, name, decision = self.before_window()
+        self.assertEqual((backs, decision), ([3.2], ("none", None)))
+        self.assertNotEqual(name, "looking_back_with_people_behind")
+
+    def test_a_reacquired_or_stitched_track_just_before_the_window_keeps_the_context(self):
+        """The same boundary with the same user found again or stitched back, or a swap before the earlier user
+        settled: no new user, the context rows are kept as before, the turn at 2.0 s counts and 3-1 opens."""
+        for flags in ({"main_user_reacquired": True}, {"main_user_stitched": True}, {"main_user_prev_settled": False}):
+            backs, name, decision = self.before_window(**flags)
+            self.assertEqual((backs, name, decision), ([2.0, 3.2], "looking_back_with_people_behind",
+                                                       ("open", "remaining_steps_notice")), flags)
+
     def test_a_change_on_the_first_row_of_the_segment_or_window_for_the_gate_and_a_scene_measure(self):
         """The gaze gate with the change on the segment's first row reads that segment only (the new user seen as a head
         box only: None); face_height with the change on the window's first row reads the window's rows, all the new
@@ -2949,6 +2994,36 @@ class FrameChainTests(unittest.TestCase):
         rows, changed = run()                                              # no stitch values: a change
         self.assertIsNone(rows[31]["main_user_stitched"])
         self.assertEqual(changed, (True, None))
+
+    def test_a_new_user_starts_the_mouth_baseline_again(self):
+        """The face stays seen while the main user's head box is gone (a face in no box: face_in_primary None, so the
+        face run goes on) until the track ends; then a smaller box around the face starts a new main-user track that
+        is no reacquisition (IoU below track_iou_min) after the earlier user had settled: a new user. Its mouth_motion
+        is measured against its own run (blank for mouth_baseline_s), not against the earlier user's dials. The same
+        place found again (reacquired) keeps the run and its baseline."""
+        from app.modules.vision.chain import FrameChain
+        from app.modules.vision.params import PilotParams
+        box, small = [0.38, 0.22, 0.62, 0.58], [0.45, 0.30, 0.55, 0.50]   # IoU 0.23; the fake face centre (0.5, 0.4)
+        names = PilotParams().mouth_dials
+        earlier, new = dict.fromkeys(names, 0.1), dict.fromkeys(names, 0.5)
+        sched = [fake_inference(blend=earlier if k < 36 else new) for k in range(46)]
+
+        def run(after):
+            chain = FrameChain(FakeModels(sched), PilotParams(mouth_baseline_s=0.5),
+                               ScheduledHeads([[box]] * 21 + [[]] * 15 + [[after]] * 10), blendshapes=True)
+            return [chain.process(f) for f in frames(46)]
+        rows = run(small)
+        self.assertEqual((rows[35]["primary_track"], rows[36]["primary_track"], rows[36]["main_user_prev_track"]),
+                         (None, 2, 1))
+        self.assertEqual((rows[35]["face_in_primary"], rows[36]["face_in_primary"]), (None, True))
+        self.assertIs(rows[36]["main_user_reacquired"], False)
+        self.assertIs(rows[36]["main_user_prev_settled"], True)
+        self.assertEqual(rows[35]["mouth_motion"], 0.0)                 # the earlier user's run up to the change
+        self.assertTrue(all(r["mouth_motion"] is None for r in rows[36:41]), [r["mouth_motion"] for r in rows[36:41]])
+        self.assertEqual([r["mouth_motion"] for r in rows[42:]], [0.0] * 4)   # the new user's own baseline (0.6 s on)
+        rows = run(box)                                                 # the same place: the same user found again
+        self.assertIs(rows[36]["main_user_reacquired"], True)
+        self.assertAlmostEqual(rows[36]["mouth_motion"], 0.4)           # the run and its baseline go on
 
     def test_a_face_outside_the_main_user_box_is_missing(self):
         """The main user's track is a head box left of the face (chosen while it was the only box); a box around the

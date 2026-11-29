@@ -870,6 +870,24 @@ class UserChangeCueTests(unittest.TestCase):
         for flags in self.KEPT:
             self.assertEqual(run(window(**flags))[0]["name"], COMPANION, flags)
 
+    def test_a_change_just_before_the_window_keeps_the_earlier_users_side_of_the_companion_out(self):
+        """The change on the context row just before the window [2.0, 3.9] (1.9 s): the companion box is missed from
+        1.9 to 2.2 s while the new user, right of the box (side left), turns right. The window's first frame takes its
+        side only from the new user's rows, so the earlier user's frame at 1.8 s (left of the box: side right) does not
+        make that turn a yaw toward the companion. A reacquired or stitched track, or a swap before the earlier user
+        settled, keeps the context: the 2.0 s frame takes the side from 1.8 s and counts."""
+        from app.modules.vision.events import observe_window
+
+        def toward(**flags):
+            rows = rows_of(face(40), extra={**OPTIONAL, "companion_box": RIGHT_BOX})   # box centre x 0.85
+            put(rows, 19, 39, face_cx=0.97)                              # the new user, right of the box
+            put(rows, 19, 22, companion_box=None, yaw_deg=20.0)          # the box missed while the new user turns
+            c = observe_window(self.change_at(rows, 19, **flags), (2.0, 3.9), P, landmarker_num_faces=1)
+            return [e["t_start"] for e in c.of("yaw_toward_companion")]
+        self.assertEqual(toward(), [])
+        for flags in self.KEPT:
+            self.assertEqual(toward(**flags), [2.0], flags)
+
     def test_after_a_change_of_user_the_body_and_presence_checks_read_the_new_user_only(self):
         """body_still (also phone_use's body condition), track_conf, face_visible_ratio and the dwell after a change:
         the earlier user's moving shoulders do not make the new user move; the ratios count the new user's rows over
