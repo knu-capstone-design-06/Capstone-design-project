@@ -1,14 +1,16 @@
-"""The rows of scenes 1-1, 1-2, 2-1 and 2-2 and the scene tags they read (rule table, decision service)."""
+"""The rows of scenes 1-1, 1-2, 2-1 and 2-2, 3-2's phone path and the scene tags they read (rule table, decision
+service)."""
 
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from app.modules.decision.repository import RETENTION, DecisionRepository
-from app.modules.decision.rule_table import apply, decide, scene_tag, tick
+from app.modules.decision.rule_table import apply, decide, react, scene_tag, tick
 from app.modules.decision.schemas import (
-    AID_USE, APPROACH, BIG, CHANGED, HIGHLIGHT, LARGE_TEXT, LARGE_VIEW, LOWER, NO_FIRST_PRESS, NO_PREVIOUS_WINDOW,
-    NOT_AFTER_PREVIOUS, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, SEATED, SWAP, UNKNOWN, VOICE, ChangeNote, PairedVision,
-    SessionState, VisionWindow, WindowInput,
+    AID_USE, APPROACH, BIG, BUSY, CHANGED, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW, LOWER, NO_FIRST_PRESS,
+    NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS, PHONE, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, QUEUE, SEATED, SWAP, UNKNOWN,
+    VOICE, WAIT, ChangeNote, PairedVision, SessionState, VisionWindow, WindowInput,
 )
 from app.modules.decision.service import DecisionService, recent_signals
 from app.modules.sessions.schemas import FeatureWindowRequest, VisionWindowRequest
@@ -83,8 +85,8 @@ class SceneTagStatesTests(unittest.TestCase):
         self.assertEqual(states(engine(3, aid_use=False), engine(4))[AID_USE], (UNKNOWN, None),
                          "the latest window does not carry it")
 
-    def test_only_the_four_names_the_table_reads_and_only_those_carried(self):
-        self.assertEqual(set(states(engine(4, face_approach=True, phone_use=True))), {APPROACH})
+    def test_only_the_names_the_table_reads_and_only_those_carried(self):
+        self.assertEqual(set(states(engine(4, face_approach=True, phone_use=True, none_seen=True))), {APPROACH, PHONE})
 
     def test_the_aid_class_comes_from_the_window_that_gave_aid_use_its_true_status(self):
         def aid(end_s, status, cls=None):
@@ -659,6 +661,70 @@ class NextActionRowTests(unittest.TestCase):
                 with self.subTest(options_open=options_open, opening=opening):
                     _, (shown,) = play(SessionState(), line(10, screen="review", options_open=options_open, **opening))
                     self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "cart:*:decrease"))
+
+
+def phone_line(t, measurable=True, name="none", status=True, tag=PHONE, taps=0, **fields):
+    """A window with one scene tag (phone_use unless tag says otherwise) and the situation name; no press by default
+    (the engine's phone_use holds only in a window without touches)."""
+    inp = line(t, taps=taps, tags={tag: status}, **fields)
+    return replace(inp, measurable=measurable, situation={**inp.situation, "name": name})
+
+
+class PhonePathTests(unittest.TestCase):
+    """3-2's phone path as the vision rule table has it (#98, rule_table_v0.phone_path and decide 0''): the scene tag
+    phone_use true opens the same rank-2 wait as the companion tag and, alone, opens or keeps that wait in a window
+    that is not measurable, where no other row runs (review of PR #107 on 3971d64)."""
+
+    def test_phone_use_alone_opens_the_wait_with_the_hold_timer(self):
+        _, (d,) = play(SessionState(), phone_line(10.0))
+        self.assertEqual((d.transition, d.support, d.scene, d.cues, d.session_signal),
+                         ("open", WAIT, "3-2", {"path": PHONE}, {"name": HOLD_TIMER}))
+        self.assertEqual(d.form(), ("none", False))
+
+    def test_the_cues_name_the_paths_that_hold(self):
+        for name, status, cues in ((QUEUE, True, {"path": PHONE}), (UNKNOWN, True, {"path": PHONE}),
+                                   (BUSY, True, {"tag": BUSY, "path": PHONE}), (BUSY, UNKNOWN, {"tag": BUSY})):
+            with self.subTest(name=name, status=status):
+                _, (d,) = play(SessionState(), phone_line(10.0, name=name, status=status))
+                self.assertEqual((d.transition, d.scene, d.cues), ("open", "3-2", cues))
+        for status in (False, UNKNOWN):
+            with self.subTest(status=status):
+                _, (d,) = play(SessionState(), phone_line(10.0, status=status))
+                self.assertEqual(d.transition, "none", "no path without a true phone_use")
+
+    def test_the_phone_wait_ranks_with_the_other_rows(self):
+        lost = {"backs_recent": 1}
+        _, decisions = play(SessionState(), phone_line(10.0, status=False, **lost), phone_line(11.0, **lost),
+                            phone_line(12.0, status=False, taps=1, **lost), phone_line(13.0, status=False, **lost))
+        self.assertEqual([(d.transition, d.scene) for d in decisions],
+                         [("open", "4-2"), ("replace", "3-2"), ("withdraw", None), ("open", "4-2")])
+        ask = {"gaze": True, "fixes_recent": P.tremor_miss_min, "misses_recent": 0}
+        state, decisions = play(SessionState(), phone_line(10.0, status=False, **ask), phone_line(11.0, **ask))
+        self.assertEqual([(d.transition, d.scene) for d in decisions], [("open", "4-1"), ("replace", "3-2")])
+        self.assertEqual(state.held.support, WAIT)
+
+    def test_a_window_that_is_not_measurable_lets_only_the_phone_wait_through(self):
+        state, (d1, d2) = play(SessionState(), phone_line(5.0, measurable=False), phone_line(6.0, measurable=False))
+        self.assertEqual((d1.transition, d1.support, d1.session_signal), ("open", WAIT, {"name": HOLD_TIMER}))
+        self.assertEqual((d2.transition, d2.decision_id, d2.session_signal),
+                         ("keep", d1.decision_id, {"name": HOLD_TIMER}))
+        state = react(state, "refuse", decision_id=d1.decision_id)
+        pause = {"pause_s": P.lost_pause_s + 1.0}
+        _, (d3,) = play(state, phone_line(20.0, measurable=False, **pause))
+        self.assertEqual((d3.transition, d3.support), ("none", None), "no 4-2 in a phone-only window")
+        _, (d4, d5) = play(state, phone_line(20.0, **pause), phone_line(21.0, measurable=False, **pause))
+        self.assertEqual((d4.transition, d4.scene), ("open", "4-2"), "measurable: the 4-2 row runs")
+        self.assertEqual((d5.transition, d5.decision_id, d5.session_signal), ("keep", d4.decision_id, None),
+                         "the wait refused: the 4-2 stays")
+        _, (q, w) = play(SessionState(), phone_line(5.0, status=False, backs_recent=1),
+                         phone_line(6.0, measurable=False))
+        self.assertEqual([(d.transition, d.scene) for d in (q, w)], [("open", "4-2"), ("replace", "3-2")])
+
+    def test_another_true_scene_tag_does_not_pass_a_window_that_is_not_measurable(self):
+        _, (h, k) = play(SessionState(), phone_line(5.0), phone_line(6.0, measurable=False, tag=AID_USE))
+        self.assertEqual((h.support, k.transition, k.session_signal), (WAIT, "keep", None))
+        _, (d,) = play(SessionState(), phone_line(5.0, measurable=False, tag=AID_USE, pause_s=P.lost_pause_s + 1.0))
+        self.assertEqual(d.transition, "none")
 
 
 if __name__ == "__main__":

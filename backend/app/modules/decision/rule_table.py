@@ -30,7 +30,9 @@ only; this file holds none.
                                                 press, the options dialog not open, the ask gate not
                                                 false, on the menu screen; asked once per session; 1-2
                                                 first when both
-  3-2    wait_hold_timer         wait     2     tag consulting_companion                                none
+  3-2    wait_hold_timer         wait     2     tag consulting_companion, or the scene tag phone_use     none
+                                                (the phone path; alone it opens or keeps the wait in a
+                                                window that is not measurable, where no other row runs)
   3-1    remaining_steps_notice  apply    3     tag looking_back_with_people_behind, steps left/unknown  fit, or choice
          (delay_responsibility_notice with the switch on:                                               with DEFER
           an encouragement line since the vision table's change of 2026-11-17, the code name kept)
@@ -52,7 +54,8 @@ voice ordering) counts as active, so no row asks for it. Withdraw: 3-2 touch_res
 no_response_s and is not asked again in its scope: the session for 1-1 and 1-2, the event for 2-2, the screen visit
 otherwise). An unknown tag opens no tag row; the touch rows still run. A scene tag that is unknown, absent or not
 judged opens no scene row. The 3-2 wait is a session action: the withdrawn filter skips it and it carries
-session_signal {name: hold_timer} when opened and in every measurable window that keeps it.
+session_signal {name: hold_timer} when opened and in every measurable window that keeps it, and in a window that is not
+measurable when the phone path keeps it.
 """
 
 from __future__ import annotations
@@ -62,8 +65,8 @@ from dataclasses import replace
 
 from app.modules.decision.schemas import (
     AID_USE, APPROACH, AROUND, BIG, BIG_VIEW, BUSY, CHANGED, DEFER, DELAY, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW,
-    LOWER, NOTICE, QUEUE, QUIET_APPLY, SEATED, SWAP, TAGS, UNKNOWN, VOICE, WAIT, WHEELCHAIR, Decision, DecisionParams,
-    Held, Row, SessionState, WindowInput,
+    LOWER, NOTICE, PHONE, QUEUE, QUIET_APPLY, SEATED, SWAP, TAGS, UNKNOWN, VOICE, WAIT, WHEELCHAIR, Decision,
+    DecisionParams, Held, Row, SessionState, WindowInput,
 )
 
 SESSION_SCOPE = ("session",)   # the scope of an ask made at most once per session (1-1, 1-2)
@@ -162,6 +165,12 @@ def aid_class(inp: WindowInput) -> str | None:
     return None
 
 
+def phone_path(inp: WindowInput) -> bool:
+    """3-2's path besides the companion, as the vision rule table's phone_path: the scene tag phone_use is true. decide
+    lets it open or keep the 3-2 wait in a window that is not measurable, and nothing else there."""
+    return scene_tag(inp, PHONE) is True
+
+
 def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag: str | None, tag_scope: tuple,
                    screen_scope: tuple) -> list[Row]:
     """The rows this window opens after the JP 0-2 filter (active, refused, the held support, the same scope's
@@ -192,8 +201,11 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
         # voice ordering exists on the menu screen only
         if scene_tag(inp, AID_USE) is True and inp.screen == "menu" and free(VOICE, SESSION_SCOPE):
             rows.append(Row(VOICE, "1-1", "propose", 1, False, None, False, cues={AID_USE: True}, scope=SESSION_SCOPE))
-    if tag == BUSY and WAIT not in excluded:                     # 3-2: a session action, re-opened at every trigger
-        rows.append(Row(WAIT, "3-2", "wait", 2, True, "touch_resumed", False, cues={"tag": tag}))
+    phone = phone_path(inp)
+    if (tag == BUSY or phone) and WAIT not in excluded:          # 3-2: a session action, re-opened at every trigger
+        # the cues name the paths that hold: the companion tag on the companion path, the phone path as path
+        cues = ({"tag": tag} if tag == BUSY else {}) | ({"path": PHONE} if phone else {})
+        rows.append(Row(WAIT, "3-2", "wait", 2, True, "touch_resumed", False, cues=cues))
 
     steps_open = inp.steps_left is None or inp.steps_left > 0
     tremor = None                                                                    # 4-1 (steps left)
@@ -339,7 +351,8 @@ def _transition(held: Held | None, row: Row) -> str:
 
 
 def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Decision:
-    """One decision for one window (JP 0-3 order: not measurable -> keep / none; withdraw; no row -> keep / none;
+    """One decision for one window (JP 0-3 order: not measurable -> keep / none, except that the phone path may open or
+    keep the 3-2 wait there; withdraw; no row -> keep / none;
     nothing held -> open; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks
     ahead or a shown quiet notice meets an ask; else keep)."""
     known, name, tag_scope, screen_scope, meta = _window_scopes(inp, state)
@@ -353,16 +366,27 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             meta["user_changed_used"] = list(state.user_changed_pending)
     held = state.held
     if not inp.measurable:
-        if held is not None and held.status == "shown":
-            return _keep(held, meta, "window not measurable", measurable=False)
-        return Decision("none", meta, reason="window not measurable")
-    if held is not None and _withdraw_met(held.withdraw_on, inp):
-        return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
-                        decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
-    rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
-    if not rows:
-        return _keep(held, meta, "no candidate row", measurable=True) if held is not None else Decision(
-            "none", meta, reason="no candidate row")
+        # The phone path (phone_use true) is a camera observation of the main user, often with the face lost: it counts
+        # for the 3-2 row and its hold only, never for the other rows (the vision rule table's decide 0'').
+        phone_rows = []
+        if phone_path(inp):
+            if held is not None and held.support == WAIT:
+                return _keep(held, meta, "window not measurable; the phone path keeps the 3-2 wait", measurable=True)
+            phone_rows = [r for r in candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope,
+                                                    screen_scope) if r.support == WAIT]
+        if not phone_rows:
+            if held is not None and held.status == "shown":
+                return _keep(held, meta, "window not measurable", measurable=False)
+            return Decision("none", meta, reason="window not measurable")
+        rows = phone_rows
+    else:
+        if held is not None and _withdraw_met(held.withdraw_on, inp):
+            return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
+                            decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
+        rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
+        if not rows:
+            return _keep(held, meta, "no candidate row", measurable=True) if held is not None else Decision(
+                "none", meta, reason="no candidate row")
     row = min(rows, key=lambda r: r.rank)
     transition = _transition(held, row)
     if transition == "keep":

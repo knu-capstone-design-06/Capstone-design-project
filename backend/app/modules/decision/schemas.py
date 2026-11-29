@@ -16,9 +16,10 @@ QUEUE, BUSY, AROUND = "looking_back_with_people_behind", "consulting_companion",
 UNKNOWN = "unknown"
 TAGS = frozenset({QUEUE, BUSY, AROUND})
 # Scene tags the vision situation layer sends in observations.scene_tags (vision situation.py SCENE_TAGS) that the rule
-# table reads: 1-2 seated height, 1-1 walking aid, 2-1 face approach, 2-2 new customer.
-SEATED, AID_USE, APPROACH, CHANGED = "seated_height", "aid_use", "face_approach", "user_changed"
-SCENE_TAGS = (SEATED, AID_USE, APPROACH, CHANGED)
+# table reads: 1-2 seated height, 1-1 walking aid, 2-1 face approach, 2-2 new customer, 3-2's phone path (the vision
+# rule table's phone_path: the main user uses a phone, no touch in the window, the body still).
+SEATED, AID_USE, APPROACH, CHANGED, PHONE = "seated_height", "aid_use", "face_approach", "user_changed", "phone_use"
+SCENE_TAGS = (SEATED, AID_USE, APPROACH, CHANGED, PHONE)
 # The event behind a true user_changed: the vision chain puts items of its event main_user_changed into the tag's
 # evidence, event_id "main_user_changed@<frame of the row that starts the new main-user track>". One change of customer
 # stays true through the overlapping engine windows (the situation window_s 3 s with a 1 s step) with the same id, so 2-2

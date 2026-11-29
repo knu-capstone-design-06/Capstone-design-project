@@ -90,12 +90,16 @@ export type SupportAction =
 export type SupportDecisionRead = { name: string; decisionId: string; action: SupportAction | null };
 
 function supportAction(support: SupportDecision): SupportAction | null {
+  // 2-2 처음부터 주문 창은 그 자체가 고객에게 묻는 창이라 확인 필드와 관계없이 엽니다.
+  if (support.name === supportDecisionNames.restart) return { kind: 'restart' };
+  // 묻지 않고 실행하는 결정(강조·기다림·남은 단계 안내)은 고객 확인이 필요 없는 응답(requires_confirmation false)만 실행합니다.
+  // 확인이 필요하면 실행하지 않고, 프리셋이 있으면 안내 바가 그 프리셋으로 묻습니다(readOfferedSupport).
+  if (support.requires_confirmation) return null;
   // 2-1 얼굴 접근의 화면 도움 강조도 4-2 강조와 같은 고리로 응답의 target_id를 가리킵니다.
   if (support.name === supportDecisionNames.highlight || support.name === supportDecisionNames.largeViewHelp) {
     return typeof support.target_id === 'string' && support.target_id ? { kind: 'highlight', targetId: support.target_id } : null;
   }
   if (support.name === supportDecisionNames.wait) return { kind: 'wait' };
-  if (support.name === supportDecisionNames.restart) return { kind: 'restart' };
   // 남은 단계 안내는 문구 ID로 고릅니다. 규칙표는 남은 화면이 1개 이상일 때만 이 안내를 엽니다(rule_table.py의 steps_open).
   const stepsLeft = support.steps_left;
   if (support.message_id === stepsLeftMessageId && typeof stepsLeft === 'number' && Number.isInteger(stepsLeft) && stepsLeft >= 1) {
@@ -107,6 +111,7 @@ function supportAction(support: SupportDecision): SupportAction | null {
 /**
  * support의 선택 필드(name·decision_id·steps_left·target_id·message_id)를 읽습니다.
  * 이름이나 결정 ID가 없으면(시연 스위치 꺼짐) null입니다. 화면이 모르는 이름은 action이 null이라 아무것도 실행하지 않습니다.
+ * 강조·기다림·남은 단계 안내도 고객 확인이 필요한 응답(requires_confirmation true)이면 action이 null입니다(묻는 경로: readOfferedSupport).
  * ai_available은 보지 않습니다. 스위치를 켠 backend는 ai-engine 분석이 답하지 않은 창(ai_available false)에도 판단 층의 결정을
  * 싣기 때문입니다. 팀의 프리셋 읽기(readBackendSupport)는 지금처럼 ai_available true만 읽습니다.
  */
@@ -121,6 +126,8 @@ export function readSupportDecision(response: unknown, sessionId: string): Suppo
 /**
  * 안내 바가 먼저 물을 프리셋입니다. 한 결정에는 한 동작만 합니다. 화면이 묻지 않고 실행하는 결정(readSupportDecision의 action이
  * 있는 응답: 강조·남은 단계 안내·기다림)은 그 경로가 맡으므로 묻지 않습니다. 예: 3-1 안내의 계약 형식인 step_guide.
+ * 같은 결정이라도 requires_confirmation true로 오면 실행 경로를 타지 않으므로, 프리셋이 있으면 여기서 그 프리셋으로 묻습니다
+ * (step_guide: "주문 순서를 안내해 드릴까요?"). 맞는 프리셋이 없는 강조·기다림(preset none)은 묻지도 실행하지도 않습니다.
  * 이름이 없는 응답(시연 스위치 꺼짐)은 readBackendSupport 그대로 묻습니다(ai_available true만 읽음).
  * 결정 ID가 있는 응답은 실행 경로(readSupportDecision)처럼 ai_available과 관계없이 읽습니다. 스위치를 켠 backend는 ai-engine 분석이
  * 답하지 않은 창에도 판단 층의 결정을 싣기 때문입니다. 그 가운데 preset large_text·large_button은 크게 보기 하나(enlarge)로 묻고,

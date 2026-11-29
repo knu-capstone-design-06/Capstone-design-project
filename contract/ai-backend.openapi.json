@@ -148,7 +148,7 @@
           "scene_tags": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/SceneTag" },
-            "description": "장면 태그. backend는 창 기록에 남기기만 하고 규칙표 v0는 읽지 않습니다"
+            "description": "장면 태그. backend는 창 기록에 남기고, 시연 스위치(DECISION_SEND_SUPPORT)를 켰을 때만 규칙표가 seated_height · aid_use · face_approach · user_changed(장면 행)와 phone_use(3-2 휴대폰 길)를 읽습니다"
           }
         }
       },

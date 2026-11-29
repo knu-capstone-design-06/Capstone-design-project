@@ -41,6 +41,31 @@ test('시연 스위치 응답의 이름·결정 ID와 강조·남은 단계 안�
   assert.equal(readBackendSupport(wait, 'session', initialSettings), null);
 });
 
+test('고객 확인이 필요한 응답(requires_confirmation true)은 실행 경로를 타지 않고, 남은 단계 안내는 안내 바의 step_guide 묻기로 간다', () => {
+  // PR #107 리뷰(3971d64): preset step_guide · message_id steps_left_notice · steps_left 2 · requires_confirmation true
+  const confirm = support => switched({ ...support, requires_confirmation: true });
+  const notice = confirm(stepsNotice.support);
+  assert.deepEqual(readSupportDecision(notice, 'session'), { name: 'remaining_steps_notice', decisionId: 'd0001', action: null });
+  assert.equal(readOfferedSupport(notice, 'session', initialSettings), 'step_guide');
+  assert.equal(readOfferedSupport(notice, 'session', { ...initialSettings, stepGuide: true }), null, '이미 켠 설정');
+  const read = createDecisionReader();
+  assert.deepEqual([read(notice, 'session').action, read(notice, 'session').notice], [null, null], '남은 단계 안내를 띄우지 않음');
+  assert.deepEqual(offeredCard(notice, { sessionId: 'session', settings: initialSettings, voiceOrder: false, context: 'c', gate: true }, () => false),
+    { ask: 'step_guide', context: 'c', decisionId: 'd0001' });
+  // 맞는 프리셋이 없는 강조·기다림은 실행하지도 묻지도 않습니다.
+  for (const value of [confirm(highlight.support), confirm(wait.support),
+    confirm({ name: 'highlight_large_view_help', decision_id: 'd0004', target_id: 'support-toggle' })]) {
+    assert.equal(readSupportDecision(value, 'session').action, null, value.support.name);
+    assert.equal(readOfferedSupport(value, 'session', initialSettings), null, value.support.name);
+    assert.equal(read(value, 'session').highlight, null, value.support.name);
+  }
+  // 2-2 처음부터 주문 창은 그 자체가 묻는 창이라 requires_confirmation true로 엽니다(바뀌지 않음).
+  const swap = switched({ preset: 'none', requires_confirmation: true, name: 'continue_or_new_order', decision_id: 'd0005' });
+  assert.deepEqual(readSupportDecision(swap, 'session').action, { kind: 'restart' });
+  // 확인이 필요 없는 응답은 지금처럼 바로 실행합니다.
+  assert.deepEqual(readSupportDecision(stepsNotice, 'session').action, { kind: 'steps_left', stepsLeft: 2 });
+});
+
 test('시연 스위치를 끈 응답·잘못된 응답에서는 결정을 읽지 않고, 모르는 이름은 실행하지 않는다', () => {
   // 스위치를 끈 backend의 응답(선택 필드 없음)은 지금과 같이 프리셋만 읽습니다.
   for (const preset of ['none', 'large_text']) assert.equal(readSupportDecision(switched({ preset }), 'session'), null);

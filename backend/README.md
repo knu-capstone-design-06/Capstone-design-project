@@ -153,7 +153,7 @@ python -m unittest discover -s app/modules -p 'test_*.py' -v
 기존 AI 클라이언트 테스트는 정상 요청·응답, vision 생략/null, 판단 불가, HTTP 오류,
 연결 실패, 전체 타임아웃, 잘못된 응답·세션 불일치, 호출 취소, health 응답과 연결 종료를 확인합니다.
 모듈 테스트는 세션 생성·격리, 입력 검증, AI 점수 검증, 연결 장애와 측정 불가의 구분,
-주문 API와 POST CORS를 확인합니다. AI 엔진 창 테스트(`app/modules/sessions/tests/test_vision_windows.py`)는 입구의 검증·거절·보관 기간, 짝 짓기 구간의 경계, 엔진 창을 읽은 장면 3-1·3-2·4-2, 시연 스위치를 켜고 끈 응답, 시험 블록 `touch.interaction`의 시연 대응을 확인합니다. 장면 행 테스트(`app/modules/decision/tests/test_scene_rows.py`, `app/modules/sessions/tests/test_scene_rows_features.py`)는 1-1·1-2·2-1·2-2 행과 4-1의 입력을 규칙표 입력과 실제 `/features`·엔진 창 본문으로 확인합니다. 위 Docker 검증은 고정 HTTP 응답을 쓰는 프론트 단위·브라우저 검사와 별도로 실제 서버 응답을 사용했습니다.
+주문 API와 POST CORS를 확인합니다. AI 엔진 창 테스트(`app/modules/sessions/tests/test_vision_windows.py`)는 입구의 검증·거절·보관 기간, 짝 짓기 구간의 경계, 엔진 창을 읽은 장면 3-1·3-2·4-2, 시연 스위치를 켜고 끈 응답, 시험 블록 `touch.interaction`의 시연 대응을 확인합니다. 장면 행 테스트(`app/modules/decision/tests/test_scene_rows.py`, `app/modules/sessions/tests/test_scene_rows_features.py`)는 1-1·1-2·2-1·2-2 행, 3-2의 휴대폰 길과 4-1의 입력을 규칙표 입력과 실제 `/features`·엔진 창 본문으로 확인합니다. 위 Docker 검증은 고정 HTTP 응답을 쓰는 프론트 단위·브라우저 검사와 별도로 실제 서버 응답을 사용했습니다.
 
 ## 연결 API (0.1.0 형식 유지)
 
@@ -240,6 +240,7 @@ AI 엔진의 실시간 실행기(`ai-engine/app/modules/vision/tag_sender.py`)�
 | 2-2 새 손님 | `continue_or_new_order` | 묻기 | 0 | 이 창에 누름이 있고, 세션 장바구니에 메뉴가 있고, 아직 쓰이지 않은 이용자 바뀜(`user_changed`) 사건이 있음(아래 '이용자 바뀜 사건') | 그 사건 |
 | 1-2 앉은 높이 | `lower_screen` | 묻기 | 1 | `seated_height`가 참이거나, `aid_use`가 참이고 근거의 보조기구가 휠체어(`aid_class` `wheelchair`)임. 세션에 누름이 있었고 옵션 창이 닫혀 있으며, 주문 화면이 묻기를 띄울 수 있음(`can_offer`가 거짓이 아님) | 세션 |
 | 1-1 보조기구 | `voice_order` | 묻기 | 1 | `aid_use`가 참(보조기구 종류와 관계없음). 세션에 누름이 있었고 옵션 창이 닫혀 있으며, 주문 화면이 묻기를 띄울 수 있고(`can_offer`가 거짓이 아님) 메뉴 화면임. 1-2와 함께 열릴 수 있으면 1-2를 먼저 묻고, 그 묻기가 끝난 뒤 물음 | 세션 |
+| 3-2 휴대폰 | `wait_hold_timer` | 기다림 | 2 | 장면 태그 `phone_use`가 참(#98 비전 규칙표의 휴대폰 길). 일행 태그 `consulting_companion`으로 여는 기존 3-2 행과 같은 행이라 두 길 가운데 하나면 엽니다. 측정할 수 없는 창(누름·뒤로가기가 없고 얼굴도 보이지 않음)에서도 이 길만은 기다림을 열거나 유지하고, 그 창에서 다른 행은 열지 않습니다 | 없음(세션 동작: 다음 누름에 거두고, 신호가 다시 오면 다시 엶) |
 | 4-1 손 떨림 | `large_button` | 묻기 | 4 | 조건은 그대로이고 `fixes_recent`가 시험 블록에서 옴. 2-1의 크게 보기 묻기와 서로 막음 | 화면 방문 |
 | 2-1 저시력 | `large_text` | 묻기 | 6 | 최근 `touch_span_s` 안에 확대 시도가 있고 남은 단계가 있음. 4-1의 크게 보기 묻기와 서로 막음 | 화면 방문 |
 | 4-2 헤맴 | `highlight_next_action` | 바로 적용(조용히) | 7 | 메뉴 화면에서 옵션 창이 닫힌 것을 알면(`options_open` false) 열지 않음. 아직 고른 것이 없어 가리킬 대상이 없기 때문이며, 비전 규칙표와 다른 점으로 담당자 확인 전임. 뒤로가기는 옵션 창이 닫힌 메뉴 화면에 닿으므로, 뒤로가기가 든 창도 메뉴 화면에서 끝나고 옵션 창이 닫힌 것을 알면 열지 않음(옵션 창이 열린 채 끝나면 `cart-add`를 가리키며 열림). 메뉴 화면이 아닌 화면에서 끝난 창과 옵션 창 상태를 모르는 창에서는 비전 규칙표처럼 열림 | 화면 방문 |

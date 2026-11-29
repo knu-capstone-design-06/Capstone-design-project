@@ -672,3 +672,31 @@ test('음성 인식을 지원하지 않는 브라우저에서는 마이크 버�
     fixture.verify();
   } finally { await browser.close(); }
 });
+
+test('3-1 남은 단계 안내 중 말로 주문이 말이 없어 꺼지면 꺼진 알림을 먼저 보이고, 다음 터치에 그 알림이 닫히면 남은 단계 안내를 되살린다', async () => {
+  // PR #107 리뷰(3971d64): 3-1 안내가 떠 있는 동안 모의 마이크가 no-speech를 두 번 돌려주면 꺼진 알림이 안내에 가려졌습니다.
+  const session = 'voice-steps-notice';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    // 시연 스위치를 켠 backend의 3-1 응답: 유지되는 동안 매 응답에 같은 결정 ID를 싣습니다.
+    await page.route('**/api/v1/sessions/*/features', route => route.fulfill({ status: 200, contentType: 'application/json',
+      body: JSON.stringify({ session_id: session, ai_available: true, states: null, model_version: null, support: {
+        preset: 'step_guide', requires_confirmation: false, decided_by: 'rule_placeholder', name: 'remaining_steps_notice',
+        decision_id: 'd0001', steps_left: 2, target_id: 'cart_progress', message_id: 'steps_left_notice' } }) }));
+    const notice = page.locator('.popup-place .cart-notice:not([hidden])');
+    const stepsLeft = notice.filter({ hasText: '앞으로 2단계 남았어요' });
+    await stepsLeft.waitFor({ timeout: 15000 });
+    await page.getByRole('switch', { name: '말로 주문하기', exact: true }).click();
+    await page.evaluate(() => window.voiceFakes.at(-1).fail('no-speech'));
+    await page.locator('[data-log-target="voice-listen"]').click();
+    await page.evaluate(() => window.voiceFakes.at(-1).fail('no-speech'));
+    await page.locator('[data-log-target="voice-mode-toggle"][aria-checked="false"]').waitFor();
+    await notice.filter({ hasText: '한동안 말씀이 없어 말로 주문을 껐어요' }).waitFor({ timeout: 5000 });
+    assert.equal(await stepsLeft.count(), 0, '꺼진 알림이 보이는 동안 남은 단계 안내는 그 아래에 남음');
+    // 다음 터치(누름을 받는 조작이 없는 매장 이름 줄)로 꺼진 알림이 닫히면, 같은 결정이 이어지는 남은 단계 안내가 다시 보입니다.
+    await page.locator('.header .store-name').click();
+    await stepsLeft.waitFor({ timeout: 5000 });
+    assert.equal(await notice.filter({ hasText: '말씀이 없어' }).count(), 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

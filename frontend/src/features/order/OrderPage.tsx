@@ -300,8 +300,9 @@ export function OrderPage() {
   const autoOffShown = !voice.enabled && voice.autoOff !== null && !autoOffClosed;
   const appliedNotice = enlargementPreview.applied ? supportCopy.enlarge.applied : '';
   const hintLine = hint && !(hint === 'option-add' && selected) ? hintCopy[hint] : '';
-  // 시연 스위치의 남은 단계 안내는 상태가 끝날 때까지 남는 안내입니다. 고객이 한 일의 짧은 알림이 뜨면 그동안 그 아래에 남았다가 다시 보입니다.
-  const notice = screen === 'complete' ? '' : appliedNotice || hintLine || state.notice || supportDecision.notice || (autoOffShown ? voiceAutoOffNotice : '');
+  // 시연 스위치의 남은 단계 안내는 상태가 끝날 때까지 남는 안내입니다. 고객이 한 일의 짧은 알림이나 말로 주문이 꺼진 알림이 뜨면
+  // 그동안 그 아래에 남았다가, 그 알림이 닫힌 뒤(다음 터치) 아직 유효하면 다시 보입니다.
+  const notice = screen === 'complete' ? '' : appliedNotice || hintLine || state.notice || (autoOffShown ? voiceAutoOffNotice : '') || supportDecision.notice;
   const noticeIcon = appliedNotice ? 'check_circle' : hintLine ? 'pan_tool_alt' : null;
   useNextTouch((appliedNotice !== '' || state.notice !== '' || autoOffShown) && !feedback, touchLog.root, () => {
     controller.clearNotice(); setAutoOffClosed(true); enlargementPreview.closeApplied();

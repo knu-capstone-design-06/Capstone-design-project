@@ -94,6 +94,38 @@ class SceneTagsOffTests(SceneCase):
         _, record = self.window(2, 4)
         self.assertNotIn("tags", record.inputs["situation"])
 
+    def test_with_the_switch_off_phone_use_opens_no_wait(self):
+        _, record = self.step(0, 2, taps=0, tags={"phone_use": True})
+        self.assertEqual((record.decision["transition"], record.decision["support"]), ("none", None))
+
+
+class PhonePathOnTests(SwitchOn, SceneCase):
+    """3-2's phone path over HTTP (review of PR #107 on 3971d64): phone_use true in an engine window opens the 3-2 wait
+    in a /features window without touches, with the situation none, whether the engine saw a face (measurable) or not
+    (the phone path's exception for a window that is not measurable); the companion tag is the control."""
+
+    def test_phone_use_alone_opens_the_wait_without_a_touch(self):
+        wait = {"preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
+                "name": "wait_hold_timer", "decision_id": "d0001", "steps_left": 2}
+        for tags, measurable in (({"phone_use": True}, True), ({"phone_use": True, "face_seen": False}, False),
+                                 ({"name": "consulting_companion"}, True)):
+            with self.subTest(**tags):
+                session_id = self.new_session()
+                response, record = self.step(0, 2, session_id=session_id, taps=0, tags=tags)
+                self.assertEqual(record.inputs["measurable"], measurable)
+                self.assertEqual(response.json()["support"], wait)
+                self.assertEqual(record.decision["scene"], "3-2")
+                if "phone_use" in tags:
+                    self.assertEqual(record.inputs["situation"]["tags"],
+                                     [{"name": "phone_use", "status": True, "t": at(1).timestamp()}])
+
+    def test_without_phone_use_true_the_window_opens_nothing(self):
+        for status in (False, "unknown"):
+            with self.subTest(status=status):
+                session_id = self.new_session()
+                response, _ = self.step(0, 2, session_id=session_id, taps=0, tags={"phone_use": status})
+                self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT)
+
 
 class StartAsksOnTests(SwitchOn, SceneCase):
     """1-2 and 1-1 over HTTP: asked by name, preset none, after the session's first press."""
