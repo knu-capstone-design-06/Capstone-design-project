@@ -17,6 +17,9 @@ export function withoutAutomatic(automatic: AutomaticSettings, keys: (keyof Sett
   for (const key of keys) delete values[key];
   return { ...automatic, values };
 }
+/** [원래대로]를 세울지: 이 세션에서 키오스크가 켠 설정 중 고객이 직접 켜지 않은 것이 있으면 true입니다(OrderPage의 automaticOn). */
+export const kioskTurnedOn = (automatic: AutomaticSettings, manual: Settings, sessionId: string | null) => automatic.sessionId === sessionId
+  && (Object.keys(automatic.values) as (keyof Settings)[]).some(key => automatic.values[key] && !manual[key]);
 export const MAX_QUANTITY = 20;
 /**
  * 개발 샘플을 포함해 주문번호의 접두사를 보존합니다. 실제 주문번호로 오인하지 않도록 원래 값을 그대로 보입니다.

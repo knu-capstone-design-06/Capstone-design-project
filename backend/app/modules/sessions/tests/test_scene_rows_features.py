@@ -231,8 +231,8 @@ class PressSpanOffTests(SceneCase):
 class WheelchairOnTests(SwitchOn, SceneCase):
     """A wheelchair behind aid_use also opens 1-2; any other class opens 1-1 (the engine's head-centre reading)."""
 
-    def aid_window(self, end_s, cls, seated):
-        body = engine_body(self.session_id, end_s, "none")
+    def aid_window(self, end_s, cls, seated, face_seen=True):
+        body = engine_body(self.session_id, end_s, "none", face_seen=face_seen)
         body["observations"]["scene_tags"] = [
             {"name": "seated_height", "status": seated, "unknown_reason": None, "evidence": []},
             {"name": "aid_use", "status": True, "unknown_reason": None, "evidence": [
@@ -252,6 +252,20 @@ class WheelchairOnTests(SwitchOn, SceneCase):
                 self.assertEqual(response.json()["support"], asked(name))
                 aid = next(t for t in record.inputs["situation"]["tags"] if t["name"] == "aid_use")
                 self.assertEqual(aid, {"name": "aid_use", "status": True, "t": at(1).timestamp(), "aid_class": cls})
+
+    def test_a_wheelchair_with_no_face_and_no_press_still_shuts_voice_ordering_for_the_session(self):
+        # Review of #107 on 444138b: a wheelchair read in (0, 1] with no face and no press, then a cane and the first
+        # press in (2, 3] of the same session: no voice ask; a new session's cane and first press: the voice ask.
+        self.aid_window(1, "wheelchair", False, face_seen=False)
+        response, record = self.window(0, 1, taps=0)
+        self.assertEqual((record.inputs["measurable"], response.json()["support"]), (False, PLACEHOLDER_SUPPORT))
+        self.aid_window(3, "cane", False)
+        response, _ = self.window(2, 3)
+        self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT)
+        self.session_id = self.new_session()
+        self.aid_window(3, "cane", False)
+        response, _ = self.window(2, 3)
+        self.assertEqual(response.json()["support"], asked("voice_order"))
 
 
 class NewCustomerOnTests(SwitchOn, SceneCase):

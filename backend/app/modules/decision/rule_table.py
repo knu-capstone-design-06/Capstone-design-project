@@ -368,6 +368,9 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
         asking = state.held is not None and state.held.action == "propose"
         if state.user_changed_pending and not asking:
             meta["user_changed_used"] = list(state.user_changed_pending)
+    # A wheelchair read in a placed window, measurable or not (no face, no press): no 1-1 in this session.
+    if aid_class(inp) == WHEELCHAIR:
+        meta["wheelchair_seen"] = True
     held = state.held
     if not inp.measurable:
         # The phone path (phone_use true) is a camera observation of the main user, often with the face lost: it counts
@@ -384,8 +387,6 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             return Decision("none", meta, reason="window not measurable")
         rows = phone_rows
     else:
-        if aid_class(inp) == WHEELCHAIR:                    # a judged window read a wheelchair: no 1-1 in this session
-            meta["wheelchair_seen"] = True
         if held is not None and _withdraw_met(held.withdraw_on, inp):
             return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
                             decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
@@ -446,8 +447,8 @@ def _end(state: SessionState, decision_id: str) -> None:
 
 def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decision]:
     """(new state, decision with its id): store the transition (JP 0-1 transition table), the session's first press
-    (meta pressed), a wheelchair read in a judged window (meta wheelchair_seen) and the use of a pending new-customer
-    event (meta user_changed_used)."""
+    (meta pressed), a wheelchair read in a placed window, measurable or not (meta wheelchair_seen) and the use of a
+    pending new-customer event (meta user_changed_used)."""
     s = copy.deepcopy(state)
     m = decision.meta
     s.tag_last, s.tag_since, s.screen_last, s.screen_since = m["tag"], m["tag_since"], m["screen"], m["screen_since"]

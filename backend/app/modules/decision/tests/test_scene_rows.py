@@ -449,6 +449,17 @@ class StartAskTests(unittest.TestCase):
         _, (fresh,) = play(SessionState(), line(30, tags=tags, aid_class="crutch"))
         self.assertEqual(opened(fresh), VOICE, "a new session starts without the wheelchair record")
 
+    def test_a_wheelchair_read_in_a_window_that_is_not_measurable_also_shuts_1_1_for_the_session(self):
+        # Review of #107 on 444138b: a wheelchair with no face and no press (not measurable) is remembered all the same.
+        tags = {SEATED: False, AID_USE: True}
+        quiet = replace(line(1, taps=0, tags=tags, aid_class="wheelchair"), measurable=False)
+        state, (none,) = play(SessionState(), quiet)
+        self.assertEqual((none.transition, state.wheelchair_seen), ("none", True))
+        _, (later,) = play(state, line(3, tags=tags, aid_class="cane"))
+        self.assertIsNone(opened(later), "the same session's cane and first press: no voice ask")
+        _, (fresh,) = play(SessionState(), line(3, tags=tags, aid_class="cane"))
+        self.assertEqual(opened(fresh), VOICE, "a new session's cane and first press: the voice ask")
+
     def test_only_stick_classes_leave_the_session_without_the_wheelchair_record(self):
         tags = {SEATED: False, AID_USE: True}
         state, decisions = play(SessionState(), line(10, tags=tags, aid_class="crutch"),

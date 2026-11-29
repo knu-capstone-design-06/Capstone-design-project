@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { categoryLabels, currentSettings, initialSettings, money, orderNumberText, readSettings, temperatureLabel, temperatureText, withAutomatic, withoutAutomatic } from './model.ts';
+import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, money, orderNumberText, readSettings, temperatureLabel, temperatureText, withAutomatic, withoutAutomatic } from './model.ts';
 import { ApiError } from '../../shared/api/client.ts';
 import { OrderController } from './orderController.ts';
 import { OrderResponseError, readOrderResponse } from './orderResponse.ts';
 import { clampPage, menuColumns, menuPageSize, pageCount, pageItems, reviewPageSize } from './utils/paging.ts';
-import { askedSupports, askMemory, askSettings, askSettled, cardAfterAnswer, cardHoldsRestart, createDecisionGate, createDecisionReader, keepAsk, matchesLogTarget, offeredCard, readBackendSupport, readOfferedSupport, readSupportDecision, restartForDecision, restartPlan, supportSettings, voiceOrderAskable } from './backendSupport.ts';
-import { stepsLeftCopy, supportCopy } from './copy.ts';
+import { askAppliedNotice, askedSupports, askMemory, askSettings, askSettled, cardAfterAnswer, cardHoldsRestart, createDecisionGate, createDecisionReader, highlightHint, keepAsk, matchesLogTarget, offeredCard, readBackendSupport, readOfferedSupport, readSupportDecision, restartForDecision, restartPlan, supportSettings, voiceOrderAskable } from './backendSupport.ts';
+import { encourageCopy, hintCopy, noticeUnitsFor, queueNoticeCopy, queueNoticeParts, restartWords, stepsLeftCopy, supportCopy } from './copy.ts';
 
 test('서버의 네 가지 제안은 각각의 설정에 연결하고 켜진 설정·잘못된 응답은 무시한다', () => {
   const response = preset => ({ session_id: 'session', ai_available: true, support: { preset, requires_confirmation: true, decided_by: 'jev' } });
@@ -78,12 +78,16 @@ test('시연 스위치를 끈 응답·잘못된 응답에서는 결정을 읽지
   // 모르는 이름·문구 ID와 실행할 값이 없는 결정은 이름만 읽고 아무것도 실행하지 않습니다.
   for (const support of [{ name: 'delay_responsibility_notice', message_id: 'delay_responsibility_notice', steps_left: 2 },
     { name: 'large_button', preset: 'large_button', requires_confirmation: true }, { name: 'some_new_support' },
-    { name: 'highlight_next_action' }, { name: 'highlight_next_action', target_id: '' },
-    { name: 'remaining_steps_notice', message_id: 'steps_left_notice' }, { name: 'remaining_steps_notice', message_id: 'steps_left_notice', steps_left: 0 },
-    { name: 'remaining_steps_notice', message_id: 'steps_left_notice', steps_left: 1.5 }, { name: 'remaining_steps_notice', message_id: 'steps_left_notice', steps_left: '2' }]) {
+    { name: 'highlight_next_action' }, { name: 'highlight_next_action', target_id: '' }]) {
     const read = readSupportDecision(switched({ ...support, decision_id: 'd0009' }), 'session');
     assert.equal(read.name, support.name);
     assert.equal(read.action, null, JSON.stringify(support));
+  }
+  // 3-1 안내는 남은 단계 수가 없거나 1 이상의 정수가 아니어도 띄우고, 그때는 단계 수 없이(null) 격려 문장만 씁니다.
+  for (const steps of [{}, { steps_left: null }, { steps_left: 0 }, { steps_left: 1.5 }, { steps_left: '2' }]) {
+    const support = { name: 'remaining_steps_notice', message_id: 'steps_left_notice', ...steps };
+    const read = readSupportDecision(switched({ ...support, decision_id: 'd0009' }), 'session');
+    assert.deepEqual(read.action, { kind: 'steps_left', stepsLeft: null }, JSON.stringify(support));
   }
 });
 
@@ -321,6 +325,51 @@ test('2-2 창을 여는 때: 옵션 창은 담지 않고 닫은 뒤 열고, 다�
   assert.deepEqual(run({ ...closed, restart: true }), [true, []], '이미 열린 창: 다시 열지 않고 결정 ID를 씀');
 });
 
+test('결정으로 물은 크게 보기·화면 내리기의 예 뒤에는 적용 알림이 한 줄 뜨고, 말로 주문은 알림 없이 지금처럼 말로 주문을 켠다', () => {
+  // 크게 보기는 한 지원이라 두 설정의 알림 두 줄 대신 한 줄입니다.
+  assert.equal(askAppliedNotice('enlarge'), '글자와 버튼을 크게 했어요.');
+  assert.equal(askAppliedNotice('enlarge'), supportCopy.enlarge.applied);
+  assert.notEqual(askAppliedNotice('enlarge'), supportCopy.applied.large_text);
+  assert.equal(askAppliedNotice('lower_screen'), '메뉴와 버튼을 아래로 내렸어요.');
+  assert.equal(askAppliedNotice('voice_order'), null);
+  // 프리셋 제안(스위치를 끈 응답)은 #87의 알림 그대로입니다.
+  for (const preset of Object.keys(supportSettings)) assert.equal(askAppliedNotice(preset), supportCopy.applied[preset], preset);
+  assert.equal(supportCopy.reverted, '바꾸기 전 화면으로 돌아갔어요.');
+});
+
+test('결정으로 물은 지원의 예가 켠 설정은 [원래대로]를 세우고, [원래대로]는 그 예가 켠 것만 끄고 고객이 직접 켠 설정은 남긴다', () => {
+  const none = { sessionId: '', values: {} };
+  // useBackendSupport의 answer(true)처럼: 예를 누르면 askSettings의 설정마다 onApply(OrderPage: withAutomatic)를 부릅니다.
+  const yes = (ask, automatic = none) => askSettings(ask).reduce((current, key) => withAutomatic(current, 'session', key), automatic);
+  for (const [ask, keys] of [['enlarge', ['largeText', 'largeButton']], ['lower_screen', ['lowScreen']]]) {
+    const manual = { ...initialSettings, highContrast: true };
+    assert.equal(kioskTurnedOn(none, manual, 'session'), false, `${ask}: 예 전에는 [원래대로] 없음`);
+    const automatic = yes(ask);
+    assert.equal(kioskTurnedOn(automatic, manual, 'session'), true, `${ask}: 예 뒤에 [원래대로]`);
+    for (const key of keys) assert.equal(currentSettings(manual, automatic, 'session')[key], true, `${ask} ${key}`);
+    // [원래대로](OrderPage의 undoSupports)는 키오스크가 켠 설정을 비웁니다.
+    assert.deepEqual(currentSettings(manual, none, 'session'), manual, `${ask}: 고객 설정만 남음`);
+  }
+  // 고객이 큰 글씨를 직접 켠 뒤 크게 보기에 예: [원래대로]는 큰 버튼만 끄고 큰 글씨는 남깁니다.
+  const manual = { ...initialSettings, largeText: true };
+  assert.equal(kioskTurnedOn(yes('enlarge'), manual, 'session'), true);
+  const after = currentSettings(manual, none, 'session');
+  assert.deepEqual([after.largeText, after.largeButton], [true, false]);
+  // 예가 켠 설정을 고객이 이미 모두 켜 두었으면 되돌릴 것이 없습니다. 말로 주문의 예는 화면 설정을 켜지 않습니다.
+  assert.equal(kioskTurnedOn(yes('lower_screen'), { ...initialSettings, lowScreen: true }, 'session'), false);
+  assert.equal(kioskTurnedOn(yes('voice_order'), initialSettings, 'session'), false);
+  // 다른 세션에서 켠 설정은 세지 않습니다.
+  assert.equal(kioskTurnedOn(yes('enlarge'), initialSettings, 'next'), false);
+});
+
+test('2-2 결정이 담은 메뉴가 있는 화면에서 연 창은 결정 290의 문구를, 고객이 누른 [처음으로]는 처음부터 주문 문구를 쓴다', () => {
+  assert.deepEqual(restartWords(true, 2, 8000), { title: '이어서 주문할까요?', fact: '담아 둔 메뉴 2개(8,000원)가 있어요.', cancel: '이어서 주문', confirm: '지우고 새로 주문', keep: false });
+  assert.deepEqual(restartWords(false, 2, 8000), { title: '처음부터 주문할까요?', fact: "'처음부터 주문하기'를 누르면 담은 메뉴 2개(8,000원)가 모두 지워져요.", cancel: '계속 주문하기', confirm: '처음부터 주문하기', keep: true });
+  // 담은 메뉴가 없으면 이어서 주문할 것이 없어 [처음으로]의 문구를 씁니다.
+  assert.deepEqual(restartWords(true, 0, 0), restartWords(false, 0, 0));
+  assert.equal(restartWords(true, 0, 0).fact, "'처음부터 주문하기'를 누르면 처음 화면으로 돌아가요.");
+});
+
 test('[화면 위로 올리기]는 키오스크가 켠 낮은 화면(1-2 [내리기])도 끄고, 키오스크가 켠 다른 설정은 남긴다', () => {
   const none = { sessionId: '', values: {} };
   // 1-2 [내리기]와 크게 보기의 예처럼 키오스크가 켠 설정(OrderPage의 onApply)
@@ -363,6 +412,31 @@ test('판단 기록이 정리된 뒤 backend가 새 ID로 실은 결정은 띄�
 test('남은 단계 안내는 응답의 steps_left를 디자인 명세의 문구에 넣는다', () => {
   assert.equal(stepsLeftCopy(readSupportDecision(stepsNotice, 'session').action.stepsLeft), '앞으로 2단계 남았어요');
   assert.equal(stepsLeftCopy(1), '앞으로 1단계 남았어요');
+});
+
+test('3-1 안내는 문장 하나를 한 덩어리로 나눠 두어 줄이 문장 사이에서만 바뀌고, 다른 알림은 나누지 않는다', () => {
+  assert.deepEqual(queueNoticeParts(2), ['앞으로 2단계 남았어요.', '천천히 하셔도 괜찮아요.']);
+  assert.deepEqual(queueNoticeParts(null), ['천천히 하셔도 괜찮아요.']);
+  for (const steps of [1, 2, null]) assert.equal(queueNoticeParts(steps).join(' '), queueNoticeCopy(steps));
+  // 알림 자리에 3-1 안내가 보일 때만 문장 단위로 그립니다. 다른 알림이 위에 뜨거나 3-1 안내가 없으면 문구 그대로입니다.
+  assert.deepEqual(noticeUnitsFor(queueNoticeCopy(2), queueNoticeParts(2)), ['앞으로 2단계 남았어요.', '천천히 하셔도 괜찮아요.']);
+  assert.equal(noticeUnitsFor('한동안 말씀이 없어 말로 주문을 껐어요.', queueNoticeParts(2)), null);
+  assert.equal(noticeUnitsFor(queueNoticeCopy(2), null), null);
+});
+
+test('3-1 안내는 남은 단계 문장과 격려 문장을 한 알림에 함께 띄우고, 단계 수를 모르면 격려 문장만 띄운다', () => {
+  assert.equal(queueNoticeCopy(readSupportDecision(stepsNotice, 'session').action.stepsLeft), '앞으로 2단계 남았어요. 천천히 하셔도 괜찮아요.');
+  assert.equal(queueNoticeCopy(1), `${stepsLeftCopy(1)}. ${encourageCopy}`);
+  assert.equal(queueNoticeCopy(null), '천천히 하셔도 괜찮아요.');
+  // 단계 수를 모르는 결정도 같은 규칙으로 남고, 뒤 응답이 단계 수를 실으면 따라갑니다.
+  const read = createDecisionReader();
+  const notice = steps_left => switched({ ...stepsNotice.support, decision_id: 'd0001', steps_left });
+  assert.deepEqual(read(notice(null), 'session').notice, { sessionId: 'session', decisionId: 'd0001', stepsLeft: null });
+  assert.equal(read(notice(2), 'session').notice.stepsLeft, 2);
+  assert.equal(read(notice(0), 'session').notice.stepsLeft, null);
+  read.pauseNotice();
+  assert.deepEqual(read(notice(null), 'session').notice, { sessionId: 'session', decisionId: 'd0001', stepsLeft: null }, '단계 수를 모르는 안내도 되살아남');
+  assert.equal(read(switched({ preset: 'none' }), 'session').notice, null);
 });
 
 test('3-1 남은 단계 안내는 같은 결정 ID를 실은 응답이 오는 동안 남고, 그 결정이 없는 응답이나 끝내기에 끝난다', () => {
@@ -433,6 +507,23 @@ test('4-2 강조는 같은 결정을 실은 응답 동안 남고, 기다림·안
   assert.equal(shown(ring('d0106')).highlight?.decisionId, 'd0106');
   read.endHighlight();
   assert.equal(shown(ring('d0106')).highlight, null);
+});
+
+test('4-2 강조가 옵션 창의 [담기]를 가리키면 담기 힌트와 같은 말풍선을 함께 띄우고, 강조가 끝나면 함께 내린다', () => {
+  const read = createDecisionReader();
+  const bubble = response => highlightHint(read(response, 'session').highlight?.targetId ?? null);
+  const ring = decision_id => switched({ ...highlight.support, decision_id });
+  assert.equal(bubble(ring('d0111')), hintCopy['option-add']);
+  assert.equal(bubble(ring('d0111')), hintCopy['option-add'], '같은 결정의 반복에는 남음');
+  assert.equal(bubble(switched({ name: 'wait_hold_timer', decision_id: 'd0112' })), null, '다른 결정으로 바뀌면 내림');
+  assert.equal(bubble(ring('d0113')), hintCopy['option-add']);
+  assert.equal(bubble(switched({ preset: 'none' })), null, '결정 없는 응답(거둠)에 내림');
+  assert.equal(bubble(ring('d0114')), hintCopy['option-add']);
+  read.endHighlight(); // 고객의 다음 터치([담기]를 누름)·화면 전환
+  assert.equal(bubble(ring('d0114')), null, '누른 뒤에는 같은 결정이 계속 와도 다시 띄우지 않음');
+  assert.equal(bubble(switched({ name: 'highlight_large_view_help', decision_id: 'd0115', target_id: 'support-toggle' })), null, '2-1 [화면 도움] 강조는 말풍선 없음');
+  assert.equal(bubble(switched({ ...highlight.support, decision_id: 'd0116', target_id: 'cart:*:decrease' })), null, '[담기] 밖의 강조는 말풍선 없음');
+  assert.equal(highlightHint(null), null);
 });
 
 test('같은 결정 ID에는 세션마다 한 번만 반응한다', () => {

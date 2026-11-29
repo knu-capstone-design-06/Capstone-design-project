@@ -1,5 +1,5 @@
 import type { FeatureWindowResponse, SupportDecision } from '../../shared/api/types.ts';
-import { supportCopy } from './copy.ts';
+import { hintCopy, supportCopy } from './copy.ts';
 import type { Settings } from './model.ts';
 
 export const supportSettings = {
@@ -23,11 +23,11 @@ export type SupportPreset = keyof typeof supportSettings;
  */
 export const askedSupports = {
   enlarge: { keys: ['largeText', 'largeButton'], memory: ['large_text', 'large_button'],
-    question: supportCopy.enlarge.question, description: '글자와 버튼을 크게 보여 드려요.', accept: supportCopy.accept },
+    question: supportCopy.enlarge.question, description: '글자와 버튼을 크게 보여 드려요.', accept: supportCopy.accept, applied: supportCopy.enlarge.applied },
   lower_screen: { keys: ['lowScreen'], memory: ['lower_screen'],
-    question: '화면을 내려 드릴까요?', description: '메뉴와 버튼을 아래로 내려 드려요.', accept: '내리기' },
+    question: '화면을 내려 드릴까요?', description: '메뉴와 버튼을 아래로 내려 드려요.', accept: '내리기', applied: '메뉴와 버튼을 아래로 내렸어요.' },
   voice_order: { keys: [], memory: ['voice_order'],
-    question: '말로 주문하시겠어요?', description: '켜면 한 문장을 듣고 마이크를 닫아요. 마이크 사용을 허용해 주세요.', accept: '말로 주문하기' },
+    question: '말로 주문하시겠어요?', description: '켜면 한 문장을 듣고 마이크를 닫아요. 마이크 사용을 허용해 주세요.', accept: '말로 주문하기', applied: null },
 } as const;
 /** 이름으로 묻는 결정입니다(preset none, requires_confirmation true). */
 const namedAsks: readonly string[] = ['lower_screen', 'voice_order'];
@@ -38,6 +38,13 @@ export const isAskedSupport = (ask: SupportAsk): ask is AskedSupport => Object.h
 /** 예를 누르면 켜는 화면 설정입니다. */
 export function askSettings(ask: SupportAsk): readonly (keyof Settings)[] {
   return isAskedSupport(ask) ? askedSupports[ask].keys : [supportSettings[ask].key];
+}
+/**
+ * 예를 누른 뒤 잠깐 뜨는 적용 알림입니다(OrderPage의 supportNotice). 크게 보기는 한 지원이라 한 줄(명세 v11 6.4), 화면 내리기는 명세
+ * 6.1·6.4의 알림, 프리셋 제안은 copy.ts의 supportCopy.applied입니다. 말로 주문은 알림 없이 말로 주문 영역이 열립니다(null).
+ */
+export function askAppliedNotice(ask: SupportAsk): string | null {
+  return isAskedSupport(ask) ? askedSupports[ask].applied : supportCopy.applied[ask];
 }
 /** 대답·닫음을 기억하는 이름입니다. 크게 보기는 두 프리셋을 함께 기억합니다. */
 export function askMemory(ask: SupportAsk): readonly string[] {
@@ -84,7 +91,7 @@ export const supportDecisionNames = { highlight: 'highlight_next_action', wait: 
 export const stepsLeftMessageId = 'steps_left_notice';
 export type SupportAction =
   | { kind: 'highlight'; targetId: string } // 4-2 다음에 누를 조작 강조, 2-1 화면 도움 입구(target_id support-toggle) 강조
-  | { kind: 'steps_left'; stepsLeft: number } // 3-1 남은 단계 안내
+  | { kind: 'steps_left'; stepsLeft: number | null } // 3-1 안내(남은 단계 수를 모르면 null: 격려 문장만 띄움)
   | { kind: 'wait' } // 3-2 기다림: 고객 화면에는 아무것도 띄우지 않습니다.
   | { kind: 'restart' }; // 2-2 새 손님: [처음으로]의 "처음부터 주문할까요?" 창
 export type SupportDecisionRead = { name: string; decisionId: string; action: SupportAction | null };
@@ -100,12 +107,11 @@ function supportAction(support: SupportDecision): SupportAction | null {
     return typeof support.target_id === 'string' && support.target_id ? { kind: 'highlight', targetId: support.target_id } : null;
   }
   if (support.name === supportDecisionNames.wait) return { kind: 'wait' };
-  // 남은 단계 안내는 문구 ID로 고릅니다. 규칙표는 남은 화면이 1개 이상일 때만 이 안내를 엽니다(rule_table.py의 steps_open).
+  // 3-1 안내는 문구 ID로 고릅니다. 규칙표는 남은 화면이 1개 이상이거나 그 수를 모를 때 이 안내를 엽니다(rule_table.py의 steps_open).
+  // 남은 단계 수가 1 이상의 정수가 아니면 단계 문장 없이 격려 문장만 띄웁니다(copy.ts의 queueNoticeCopy).
+  if (support.message_id !== stepsLeftMessageId) return null;
   const stepsLeft = support.steps_left;
-  if (support.message_id === stepsLeftMessageId && typeof stepsLeft === 'number' && Number.isInteger(stepsLeft) && stepsLeft >= 1) {
-    return { kind: 'steps_left', stepsLeft };
-  }
-  return null;
+  return { kind: 'steps_left', stepsLeft: typeof stepsLeft === 'number' && Number.isInteger(stepsLeft) && stepsLeft >= 1 ? stepsLeft : null };
 }
 
 /**
@@ -196,7 +202,11 @@ export function matchesLogTarget(pattern: string, id: string) {
   return new RegExp(`^${parts.join('.*')}$`, 's').test(id);
 }
 
-export type HeldNotice = { sessionId: string; decisionId: string; stepsLeft: number };
+/** 강조가 옵션 창의 [담기]를 가리키면 담기 힌트와 같은 말풍선 문구를 함께 띄웁니다. 2-1 [화면 도움] 강조는 조용한 강조라 말풍선이 없습니다. */
+export const highlightHint = (target: string | null) => target === 'cart-add' ? hintCopy['option-add'] : null;
+
+/** 안내 자리에 남아 있는 3-1 안내입니다. stepsLeft가 null이면 격려 문장만 띄웁니다. */
+export type HeldNotice = { sessionId: string; decisionId: string; stepsLeft: number | null };
 /** 전송기(touchFeatureTransport.ts의 TransmissionState)가 이 상태이면 응답이 더 오지 않으므로 남아 있는 안내를 끝냅니다(멈춤·실패·꺼짐). */
 export const answersStoppedStates: readonly string[] = ['stopped', 'error', 'idle'];
 
@@ -220,8 +230,9 @@ export function createDecisionReader() {
   let highlight: { sessionId: string; decisionId: string; targetId: string } | null = null;
   let notice: HeldNotice | null = null;
   let paused: Omit<HeldNotice, 'stepsLeft'> | null = null;
+  // 붙잡은 결정(held)을 이 응답이 다시 실었으면 그 남은 단계 수(모르면 null), 싣지 않았으면 undefined입니다.
   const stepsOf = (current: SupportDecisionRead | null, sessionId: string, held: Omit<HeldNotice, 'stepsLeft'>) =>
-    held.sessionId === sessionId && current?.decisionId === held.decisionId && current.action?.kind === 'steps_left' ? current.action.stepsLeft : null;
+    held.sessionId === sessionId && current?.decisionId === held.decisionId && current.action?.kind === 'steps_left' ? current.action.stepsLeft : undefined;
   const read = (response: unknown, sessionId: string) => {
     const current = readSupportDecision(response, sessionId);
     const restart = current?.action?.kind === 'restart' && !opened.has(sessionId, current.decisionId) ? { sessionId, decisionId: current.decisionId } : null;
@@ -231,10 +242,10 @@ export function createDecisionReader() {
     if (action?.kind === 'steps_left') { notice = { sessionId, decisionId: current!.decisionId, stepsLeft: action.stepsLeft }; paused = null; }
     else if (notice) {
       const held = stepsOf(current, sessionId, notice);
-      notice = held === null ? null : held === notice.stepsLeft ? notice : { ...notice, stepsLeft: held };
+      notice = held === undefined ? null : held === notice.stepsLeft ? notice : { ...notice, stepsLeft: held };
     } else if (paused) {
       const held = stepsOf(current, sessionId, paused);
-      notice = held === null ? null : { ...paused, stepsLeft: held };
+      notice = held === undefined ? null : { ...paused, stepsLeft: held };
       paused = null;
     }
     return { status: current && { name: current.name, decisionId: current.decisionId }, action, highlight, notice, restart };

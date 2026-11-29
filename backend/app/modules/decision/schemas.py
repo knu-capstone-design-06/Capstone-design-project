@@ -245,8 +245,8 @@ class SessionState:
     # the order they came; the first press after them uses them (rule_table.decide).
     user_changed_seen: list = field(default_factory=list)
     user_changed_pending: list = field(default_factory=list)
-    # 1-1: a judged window of the session read aid_use true with the class wheelchair; from then on the session gets
-    # 1-2 only, whatever class a later window names (rule_table.candidate_rows).
+    # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair; from then
+    # on the session gets 1-2 only, whatever class a later window names (rule_table.candidate_rows).
     wheelchair_seen: bool = False
 
     def snapshot(self) -> dict:
@@ -265,7 +265,10 @@ class SessionState:
 # scope; 1-1 and 1-2 also shut while the screen's ask gate is false (can_offer); the 2-2 event by the engine's event
 # id, counted only when the session's previous received engine window ended at or after the end of the first-press
 # touch window (DecisionRepository.note_user_changed), and kept while a held ask keeps the row shut; and the 4-2 guard: no 4-2 on the menu with the options dialog known closed (rule_table.candidate_rows
-# plain_menu, a demonstration-switch difference from the vision table awaiting the owners' word).
+# plain_menu, a demonstration-switch difference from the vision table awaiting the owners' word); 3-2's phone path
+# (scene tag phone_use true opens or keeps the wait, also in a window that is not measurable; rule_table.phone_path);
+# and the wheelchair rule: aid_use with the class wheelchair opens 1-2, never 1-1, and once a placed window of the
+# session read it, measurable or not, the session gets no 1-1 (SessionState.wheelchair_seen).
 RULES_VERSION = "rule_table_v1"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.

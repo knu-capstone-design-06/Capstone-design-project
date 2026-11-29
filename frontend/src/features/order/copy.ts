@@ -51,6 +51,16 @@ export const restartCopy = {
   keep: '화면 도움에서 고른 설정은 그대로예요.',
 };
 
+/**
+ * 처음으로 확인 창의 제목·안내·두 대답입니다. 2-2 새 손님(continue_or_new_order 결정)이 담은 메뉴가 있는 화면에서 연 창은 결정 290의
+ * 문구를, 고객이 누른 [처음으로](담은 메뉴가 없을 때의 결정도)는 위의 [처음으로] 문구를 씁니다. 두 대답의 자리와 처리는 같습니다.
+ */
+export function restartWords(byDecision: boolean, count: number, amount: number) {
+  return byDecision && count > 0
+    ? { title: '이어서 주문할까요?', fact: `담아 둔 메뉴 ${count}개(${money(amount)})가 있어요.`, cancel: '이어서 주문', confirm: '지우고 새로 주문', keep: false }
+    : { title: '처음부터 주문할까요?', fact: restartCopy.cart(count, amount), cancel: '계속 주문하기', confirm: '처음부터 주문하기', keep: true };
+}
+
 /** 키오스크가 먼저 띄우는 화면 지원의 문구입니다. '버튼을 크게 했어요.'는 임시로 정한 문구입니다. */
 export const supportCopy = {
   // 크게 보기(큰 글씨와 큰 버튼을 함께)의 질문과 적용 알림입니다. 둘 다 임시 문구입니다.
@@ -77,3 +87,16 @@ export type HintKind = keyof typeof hintCopy;
  * 문구는 주문 화면 디자인 명세의 힌트 문구 "앞으로 2단계 남았어요"에서 수만 바꿉니다.
  */
 export const stepsLeftCopy = (steps: number) => `앞으로 ${steps}단계 남았어요`;
+
+/** 3-1 안내의 격려 문장입니다. 문구는 시나리오 트리 3-1의 임시 문구입니다. */
+export const encourageCopy = '천천히 하셔도 괜찮아요.';
+
+/**
+ * 시연 스위치의 3-1 안내(message_id steps_left_notice) 한 줄입니다: 남은 단계 문장과 격려 문장을 한 알림에 함께 띄웁니다.
+ * 남은 단계 수를 모르면(null) 격려 문장만 띄웁니다.
+ * 화면에서는 문장 하나를 한 덩어리로 두어 줄이 바뀌면 문장 사이에서만 바뀌게 합니다(queueNoticeParts, MessagePlace의 noticeUnits).
+ */
+export const queueNoticeParts = (steps: number | null) => steps === null ? [encourageCopy] : [`${stepsLeftCopy(steps)}.`, encourageCopy];
+export const queueNoticeCopy = (steps: number | null) => queueNoticeParts(steps).join(' ');
+/** 알림 자리에 지금 보이는 문구가 3-1 안내이면 그 문장들을, 다른 알림이면 null을 돌려줍니다(문장 단위 줄바꿈은 3-1 안내에만). */
+export const noticeUnitsFor = (notice: string, parts: string[] | null) => parts && parts.join(' ') === notice ? parts : null;

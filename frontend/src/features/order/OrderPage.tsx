@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { backendApi } from '../../shared/api/index.ts';
 import type { CartItem, Product, Temperature } from '../../shared/api/index.ts';
-import { categoryLabels, currentSettings, initialSettings, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
+import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
 import type { AutomaticSettings, Settings } from './model.ts';
 import { OrderController } from './orderController.ts';
-import { hintCopy, orderCopy, restartCopy, supportCopy } from './copy.ts';
+import { hintCopy, orderCopy, restartCopy, restartWords, supportCopy } from './copy.ts';
 import type { HintKind } from './copy.ts';
 import { createSampleOrderApi } from './sampleOrderApi.ts';
 import { useTouchLog } from './useTouchLog.ts';
@@ -39,7 +39,7 @@ import { useEnlargementPreview, useSupportDraft } from './hook/useSupportOffer.t
 import { OfferCard } from './components/OfferCard.tsx';
 import { SupportConfirmSheet } from './components/SupportConfirmSheet.tsx';
 import { useBackendSupport } from './hook/useBackendSupport.ts';
-import { cardHoldsRestart, isAskedSupport, restartForDecision, voiceOrderAskable } from './backendSupport.ts';
+import { askAppliedNotice, cardHoldsRestart, restartForDecision, voiceOrderAskable } from './backendSupport.ts';
 import { useSupportDecision } from './hook/useSupportDecision.ts';
 import { SupportStatusLine } from './components/SupportStatusLine.tsx';
 import { clampPage, menuColumns, menuPageSize, pageCount, pageItems, reviewPageSize } from './utils/paging.ts';
@@ -90,6 +90,8 @@ export function OrderPage() {
   // [처음으로] 확인 창의 대답은 창이 뜬 뒤 두 번 클릭 간격 동안 누름을 받지 않고, 그동안 받지 않은 누름은 보호를 다시 시작합니다([처음으로]를 연달아 누른 손가락이 대답이 되지 않게, 하단 주문 바와 같은 방식).
   const [restartOpens, setRestartOpens] = useState(0);
   const restartArmed = useArmedAfter(restartOpens);
+  // 처음으로 확인 창을 2-2 결정이 열었는지: 열었으면 결정 290의 문구를 씁니다(copy.ts의 restartWords).
+  const [restartByDecision, setRestartByDecision] = useState(false);
   // 서버 제안을 받아들였을 때와 [원래대로]로 되돌렸을 때 잠깐 뜨는 알림: 그 세션에서만 보입니다. 알림을 띄운 누름이 그 알림을 닫지 않게,
   // 알림이 뜬 시각과 마지막으로 시작된 누름의 시각을 적어 두고 그 누름보다 먼저 뜬 알림만 '다음 터치'로 닫습니다.
   const [supportNotice, setSupportNotice] = useState<{ sessionId: string; text: string; at: number } | null>(null);
@@ -229,7 +231,7 @@ export function OrderPage() {
   function closeRestart() { setRestartOpen(false); restartTrigger.current?.focus(); }
   // [처음으로]의 처리: 말로 주문을 끄고 처음부터 주문할지 묻는 창을 엽니다. 2-2 결정이 여는 창도 이 처리라서, 닫힌 옵션 창을 누르던
   // 손가락 아래에서 뜬 창도 같은 보호(restartArmed)를 받습니다.
-  function openRestart() { voiceController.setEnabled(false); setRestartOpens(count => count + 1); setRestartOpen(true); }
+  function openRestart() { voiceController.setEnabled(false); setRestartOpens(count => count + 1); setRestartByDecision(false); setRestartOpen(true); }
   // 2-2 새 손님(continue_or_new_order): [처음으로]와 같은 처리로 같은 창을 엽니다. 옵션 창은 담지 않고 먼저 닫고, 다른 창이나 제안 카드가
   // 열려 있거나 [처음으로]를 누를 수 없는 동안은 열지 않아(false) 같은 결정을 실은 다음 응답을 기다립니다. 처음으로 창이 이미 열려 있으면
   // 연 것으로 칩니다(backendSupport.ts의 restartPlan·restartForDecision). 결정 ID로 연 카드는 이 결정을 실은 같은 응답이 내리므로
@@ -237,7 +239,7 @@ export function OrderPage() {
   function openRestartForDecision() {
     return restartForDecision({ options: selected !== null, help: supportOpen, cart: cartSheetOpen, restart: restartOpen,
       ask: cardHoldsRestart(backendSupport.card, enlargementPreview.offer !== null), restartDisabled: screen === 'complete' || busy || state.status === 'uncertain' },
-    { closeOptions, openRestart });
+    { closeOptions, openRestart: () => { openRestart(); setRestartByDecision(true); } });
   }
   function closeCartSheet() { setCartSheetOpen(false); cartOpener.current?.focus(); }
   async function addSelected() {
@@ -358,11 +360,11 @@ export function OrderPage() {
   // 키오스크의 제안은 시트가 열려 있거나 오류·처리 중 안내가 있는 동안 기다리고, 그 밖의 다음 터치에 닫힙니다.
   const offerCard = enlargementPreview.offer && !sheetOpen && !supportOpen && !restartOpen && !feedback ? <OfferCard onAccept={enlargementPreview.accept} onDecline={enlargementPreview.decline} /> : null;
   useNextTouch(offerCard !== null, touchLog.root, enlargementPreview.decline, '.offer-card');
-  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const ask = backendSupport.ask; backendSupport.accept(); if (sessionId && ask && !isAskedSupport(ask)) setSupportNotice({ sessionId, text: supportCopy.applied[ask], at: performance.now() }); }} onDecline={backendSupport.decline} onDismiss={backendSupport.dismiss} /> : null;
-  const messagePlace = <MessagePlace feedback={sheetOpen ? null : feedback} offer={null} notice={notice} kiosk={noticeIcon} standing={standingTop ? null : standing} />;
+  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text, at: performance.now() }); }} onDecline={backendSupport.decline} onDismiss={backendSupport.dismiss} /> : null;
+  const messagePlace = <MessagePlace feedback={sheetOpen ? null : feedback} offer={null} notice={notice} noticeUnits={supportDecision.noticeParts} kiosk={noticeIcon} standing={standingTop ? null : standing} />;
   const pageProducts = pageItems(menuProducts, menuPage, menuSize);
   // 메뉴 화면에는 비워 두는 안내 영역이 없습니다. 안내와 버튼이 있는 카드는 상품 목록 위에 뜨는 자리(쪽 넘김 줄 18 px 위)에 섭니다.
-  const popup = <MessagePlace variant="popup" feedback={sheetOpen ? null : feedback} offer={null} notice={notice} kiosk={noticeIcon} standing={null} />;
+  const popup = <MessagePlace variant="popup" feedback={sheetOpen ? null : feedback} offer={null} notice={notice} noticeUnits={supportDecision.noticeParts} kiosk={noticeIcon} standing={null} />;
   // 단계별 안내(기본 글자 크기): 담은 메뉴 바로 위 한 줄 자리. 큰 글씨에서는 단계 표시 아래, 말로 주문 중에는 보이지 않습니다.
   const guideRow = screen === 'menu' && !standingTop && !voiceOn && standing;
   // 큰 글씨와 낮은 화면의 메뉴에서는 장바구니가 [담은 메뉴 보기] 뒤에 있습니다. 낮은 화면에서는 그 버튼이 금액을 담습니다.
@@ -373,8 +375,7 @@ export function OrderPage() {
   // 손가락이 담기 → 주문 확인 → 주문하기로 이어지지 않게 합니다.
   // [원래대로]: 키오스크가 켠 화면 지원(개발용 크게 보기 시안, 서버 제안을 받아들여 켠 설정)이 있는 동안 [화면 도움] 줄에 섭니다.
   // 고객이 화면 도움에서 직접 켠 설정은 건드리지 않고, 같은 세션에서 이미 답한 제안은 다시 뜨지 않습니다(useBackendSupport).
-  const automaticOn = automaticSettings.sessionId === sessionId
-    && (Object.keys(automaticSettings.values) as (keyof Settings)[]).some(key => automaticSettings.values[key] && !manualSettings[key]);
+  const automaticOn = kioskTurnedOn(automaticSettings, manualSettings, sessionId);
   function undoSupports() {
     enlargementPreview.reset();
     if (!automaticOn || !sessionId) return;
@@ -391,6 +392,7 @@ export function OrderPage() {
     if (before.screen !== screen || (before.covered && !barCovered)) setBarChange(count => count + 1);
   }, [screen, barCovered]);
   const barArmed = useArmedAfter(barChange);
+  const words = restartWords(restartByDecision, count, sum);
 
   return <><div ref={touchLog.root} data-order-mode={sampleMode ? 'sample' : 'api'} data-listening={voiceOn && voice.phase === 'listening' ? 'on' : undefined} className={`kiosk ${settings.largeText ? 'large-text' : ''} ${settings.largeButton ? 'large-button' : ''} ${settings.simpleScreen ? 'simple-screen' : ''} ${settings.lowScreen ? 'low-screen' : ''} ${settings.highContrast ? 'high-contrast' : ''}${largeView ? ' large-view' : ''}${voiceOn ? ' voice-on' : ''}`}>
     {settings.lowScreen && <div className="low-screen-banner">
@@ -439,17 +441,17 @@ export function OrderPage() {
       onReset={() => { enlargementPreview.reset(); setAutomaticSettings({ sessionId: '', values: {} }); setManualSettings({ ...initialSettings }); }} onClose={() => setSupportOpen(false)}
       readAloud={<ReadAloudControls root={touchLog.root} voiceController={voiceController} screenKey={`${state.session?.session_id}:${screen}:${selected?.product_id ?? ''}:${restartOpen}:${cartSheetOpen}`} />} />
     <OptionSheet ref={dialog} product={selected} temperature={temperature} quantity={quantity} remaining={remaining} writeDisabled={writeDisabled}
-      status={feedback} hint={hint === 'option-add' ? hintCopy['option-add'] : null}
+      status={feedback} hint={hint === 'option-add' ? hintCopy['option-add'] : supportDecision.hint}
       onTemperature={option => { setTemperature(option); setQuantity(1); }} onQuantity={setQuantity}
       onAdd={() => void addSelected()} onClose={closeOptions} />
     <CartSheet ref={cartDialog} open={cartSheetOpen} lines={cartLines} count={count} total={sum} actions={lineActions}
       status={feedback ?? (notice ? <p className="sheet-status" role="status">{notice}</p> : null)}
       reviewDisabled={!count || writeDisabled} onClose={closeCartSheet} onReview={openReview} />
     <dialog ref={restartDialog} className="confirm-dialog" aria-labelledby="restart-title" aria-describedby="restart-description" onCancel={event => { event.preventDefault(); closeRestart(); }}>
-      <div><h2 id="restart-title" className="sheet-name">처음부터 주문할까요?</h2>
-        <div id="restart-description" className="sheet-support"><p className="confirm-fact">{restartCopy.cart(count, sum)}</p>{Object.values(manualSettings).some(Boolean) && <p className="sheet-desc">{restartCopy.keep}</p>}</div></div>
-      <div className="order-feedback-actions"><button data-log-target="order-restart-cancel" data-armed={restartArmed} onClick={() => { if (restartArmed) closeRestart(); else setRestartOpens(count => count + 1); }}>계속 주문하기</button>
-        <button data-log-target="order-restart-confirm" data-armed={restartArmed} disabled={busy || state.status === 'uncertain'} onClick={() => { if (restartArmed) { setRestartOpen(false); void startNewOrder(true); } else setRestartOpens(count => count + 1); }}>처음부터 주문하기</button></div>
+      <div><h2 id="restart-title" className="sheet-name">{words.title}</h2>
+        <div id="restart-description" className="sheet-support"><p className="confirm-fact">{words.fact}</p>{words.keep && Object.values(manualSettings).some(Boolean) && <p className="sheet-desc">{restartCopy.keep}</p>}</div></div>
+      <div className="order-feedback-actions"><button data-log-target="order-restart-cancel" data-armed={restartArmed} onClick={() => { if (restartArmed) closeRestart(); else setRestartOpens(count => count + 1); }}>{words.cancel}</button>
+        <button data-log-target="order-restart-confirm" data-armed={restartArmed} disabled={busy || state.status === 'uncertain'} onClick={() => { if (restartArmed) { setRestartOpen(false); void startNewOrder(true); } else setRestartOpens(count => count + 1); }}>{words.confirm}</button></div>
     </dialog>
   </div><TouchLogPanel /><SupportStatusLine status={supportDecision.status} /></>;
 }

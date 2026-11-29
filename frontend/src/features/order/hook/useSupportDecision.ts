@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import { answersStoppedStates, createDecisionReader, matchesLogTarget } from '../backendSupport.ts';
-import { stepsLeftCopy } from '../copy.ts';
+import { answersStoppedStates, createDecisionReader, highlightHint, matchesLogTarget } from '../backendSupport.ts';
+import { queueNoticeParts } from '../copy.ts';
 import type { TransmissionState } from '../touchFeatureTransport.ts';
 import { useNextTouch } from './useNextTouch.ts';
 
@@ -13,7 +13,8 @@ type Place = { sessionId: string; screen: string };
  * 둡니다. 창이 아니고 배치도 바꾸지 않습니다.
  * 같은 결정을 실은 응답이 오는 동안 남고, 다른 결정이나 결정 없는 응답·고객의 다음 터치·화면 전환에 사라지며, 대상이 화면에 없으면
  * 아무것도 하지 않습니다.
- * 3-1 남은 단계 안내: 대기 상태의 안내라서 기존 안내 자리에 그 상태가 끝날 때까지 남습니다(고객의 터치로는 닫히지 않음).
+ * 3-1 안내: 남은 단계 문장과 격려 문장을 한 알림으로 띄웁니다(copy.ts의 queueNoticeParts, 화면에서는 문장 단위로 줄바꿈). 대기 상태의 안내라서 기존 안내 자리에
+ * 그 상태가 끝날 때까지 남습니다(고객의 터치로는 닫히지 않음).
  * 같은 결정 ID를 실은 응답이 오는 동안 남고 남은 단계 수를 따라가며, 그 결정이 없는 응답·화면 전환·세션 변경에 끝납니다.
  * 전송이 멈추면 내렸다가, 뒤에 받아들인 응답이 같은 결정 ID를 다시 실으면 되살립니다.
  * 2-2 새 손님: onRestart(OrderPage)가 "처음부터 주문할까요?" 창을 열었을 때만 그 결정 ID를 씁니다(이미 열려 있던 창도 연 것으로 침).
@@ -24,7 +25,7 @@ export function useSupportDecision({ sessionId, screen, root, onRestart }: {
 }) {
   const [read] = useState(createDecisionReader);
   const [highlight, setHighlight] = useState<(Place & { decisionId: string; targetId: string }) | null>(null);
-  const [notice, setNotice] = useState<(Place & { text: string }) | null>(null);
+  const [notice, setNotice] = useState<(Place & { text: string; parts: string[] }) | null>(null);
   // 개발 모드의 상태 줄: 마지막 응답의 지원 이름과 결정 ID(3-2 기다림처럼 고객 화면에 아무것도 없는 결정도 보임)
   const [status, setStatus] = useState<{ name: string; decisionId: string } | null>(null);
   const latest = useRef({ sessionId, screen, onRestart });
@@ -41,9 +42,10 @@ export function useSupportDecision({ sessionId, screen, root, onRestart }: {
     // 강조는 backend의 지금 결정을 따릅니다: 같은 결정이면 그대로, 다른 결정이나 결정 없음이면 내립니다.
     setHighlight(previous => !ring ? null : previous?.sessionId === session && previous.decisionId === ring.decisionId ? previous
       : { sessionId: session, screen: now, decisionId: ring.decisionId, targetId: ring.targetId });
-    const text = held ? stepsLeftCopy(held.stepsLeft) : '';
+    const parts = held ? queueNoticeParts(held.stepsLeft) : [];
+    const text = parts.join(' ');
     setNotice(previous => !text ? null : previous?.sessionId === session && previous.text === text ? previous
-      : { sessionId: session, screen: previous?.screen ?? now, text });
+      : { sessionId: session, screen: previous?.screen ?? now, text, parts });
   }, [read]);
   const endNotice = useCallback(() => { read.endNotice(); setNotice(null); }, [read]);
   const endHighlight = useCallback(() => { read.endHighlight(); setHighlight(null); }, [read]);
@@ -53,7 +55,8 @@ export function useSupportDecision({ sessionId, screen, root, onRestart }: {
   }, [read]);
 
   const target = highlight && highlight.sessionId === sessionId && highlight.screen === screen ? highlight.targetId : null;
-  const noticeText = notice && notice.sessionId === sessionId && notice.screen === screen ? notice.text : '';
+  const shownNotice = notice && notice.sessionId === sessionId && notice.screen === screen ? notice : null;
+  const noticeText = shownNotice ? shownNotice.text : '';
   useEffect(() => { endHighlight(); endNotice(); }, [sessionId, screen, endHighlight, endNotice]);
   useEffect(() => { setStatus(null); }, [sessionId]);
   useNextTouch(target !== null, root, endHighlight);
@@ -69,5 +72,6 @@ export function useSupportDecision({ sessionId, screen, root, onRestart }: {
     return () => { for (const element of elements) element.classList.remove('hint-ring'); };
   });
 
-  return { act, onTransportState, notice: noticeText, status };
+  // 옵션 창의 [담기] 강조에 함께 띄우는 말풍선 문구: 고리와 같은 대상(target)을 따라 같은 때 사라집니다.
+  return { act, onTransportState, notice: noticeText, noticeParts: shownNotice ? shownNotice.parts : null, status, hint: highlightHint(target) };
 }
