@@ -34,16 +34,13 @@ sudo docker buildx version
 
 ## 2. 실행할 버전과 환경 준비
 
-SSM 셸에서 승인된 읽기 권한으로 저장소를 `~/capstone-demo/repo`에 준비한다. 배포와 이전 버전 복귀에 같은 Compose 프로젝트 이름을 사용한다. 시연마다 배포 커밋 SHA와 `sudo docker version`, `sudo docker compose version`의 서버 및 플러그인 버전을 기록한다.
+SSM 셸에서 승인된 읽기 권한으로 저장소를 `~/capstone-demo/repo`에 준비한다. 배포와 이전 버전 복귀에 같은 Compose 프로젝트 이름을 사용한다. 시연마다 배포 커밋 SHA, 환경 설정 이름, `sudo docker version`과 `sudo docker compose version`의 버전을 기록한다.
 
 ```sh
 deploy_root="$HOME/capstone-demo"
 repo="$deploy_root/repo"
-demo_env="$deploy_root/demo.env"
 umask 077
 mkdir -p "$deploy_root/releases"
-touch "$demo_env"
-chmod 600 "$demo_env"
 
 git -C "$repo" fetch origin main
 printf '배포할 승인된 main 커밋 SHA: '
@@ -61,7 +58,19 @@ if [ ! -d "$release_dir" ]; then
 fi
 ```
 
-`demo.env`는 호스트의 저장소 밖에 보관한다. 먼저 기본 연결과 터치 주문을 확인한다. 개인 EC2에서 팀의 Supabase 또는 OpenAI를 사용하는 데 팀이 동의한 경우에 DB·음성 설정을 추가한다. 서버 환경변수는 승인된 비밀 저장소에서 가져와 호스트에서 입력하며, 팀과 공유하는 실행 기록에는 설정 이름과 활성화 여부만 남긴다.
+환경 파일은 Git 저장소 밖의 `env/<릴리스 SHA>/<설정 이름>.env`에 보관한다. 먼저 기본 연결과 터치 주문을 확인한다. 같은 SHA에서 DB나 음성 설정을 변경할 때는 `touch`, `db-voice`처럼 다른 이름을 선택해서 이전에 검증한 설정을 보존한다. 개인 EC2에서 팀의 Supabase 또는 OpenAI를 사용하는 데 팀이 동의한 경우에 DB·음성 설정을 추가한다.
+
+```bash
+printf '배포할 환경 설정 이름: '
+read -r config_name
+umask 077
+mkdir -p "$deploy_root/env/$release_id"
+demo_env="$deploy_root/env/$release_id/$config_name.env"
+touch "$demo_env"
+chmod 600 "$demo_env"
+```
+
+해당 파일에 승인된 비밀 저장소의 값을 호스트에서 입력한다. 팀과 공유하는 실행 기록에는 설정 이름과 활성화 여부만 남긴다.
 
 | 시연 범위 | 환경변수 |
 | --- | --- |
@@ -71,7 +80,7 @@ fi
 
 ## 3. 배포 및 SSM 접속
 
-릴리스별 이미지 태그를 만드는 Compose 파일을 EC2의 저장소 밖에 둔다. 같은 SHA의 이미지 세 개를 이미 빌드했다면 `dc build`를 생략한다. 이전 이미지와 해당 릴리스 디렉터리는 다음 배포가 검증될 때까지 보관한다.
+릴리스별 이미지 태그를 만드는 Compose 파일을 EC2의 저장소 밖에 둔다. `dc`는 실행 셸의 환경변수가 선택한 환경 파일의 값을 덮어쓰지 않도록 필요한 변수만 넘긴다. 같은 SHA의 이미지 세 개를 이미 빌드했다면 `dc build`를 생략한다. 이전 이미지, 릴리스 디렉터리와 검증한 환경 파일은 다음 배포가 검증될 때까지 보관한다. [Compose 환경변수 우선순위](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
 
 ```sh
 cat > "$deploy_root/release-images.yml" <<'YAML'
@@ -85,7 +94,8 @@ services:
 YAML
 
 dc() {
-  sudo env RELEASE_ID="$release_id" docker compose -p capstone-demo \
+  sudo env -i HOME=/root PATH=/usr/local/bin:/usr/bin:/bin \
+    RELEASE_ID="$release_id" docker compose -p capstone-demo \
     --env-file "$demo_env" -f "$release_dir/docker-compose.yml" \
     -f "$deploy_root/release-images.yml" "$@"
 }
@@ -171,20 +181,30 @@ aws ssm start-session --profile $awsProfile --region ap-northeast-2 `
 
 ## 5. 이전 버전으로 복귀
 
-배포 뒤 연결이나 주문 검증에 실패하면 시연을 멈추고 마지막으로 검증한 SHA를 선택한다. 배포에 사용한 SSM 셸에서 아래를 실행한다. 새 셸에서는 2절의 `deploy_root`, `repo`, `demo_env` 변수와 3절의 `dc` 함수를 다시 설정한다. 앱 복귀의 전제는 이전 버전과 현재 DB 스키마의 호환이다. 스키마가 함께 바뀐 경우에는 별도 DB 복구 판단을 따른다. [백업·복구 절차](../../db/BACKUP_RESTORE.md)
+배포 뒤 연결이나 주문 검증에 실패하면 시연을 멈추고 마지막으로 검증한 SHA와 환경 설정 이름을 함께 확인한다. 복귀할 환경 파일이 없다면 해당 버전의 승인된 설정을 비밀 저장소에서 먼저 복원한다. 이전 릴리스가 사용할 DB의 스키마와 상품 시드도 확인한다. 스키마가 호환되지 않으면 별도 DB 복구 판단을 따른다. [백업·복구 절차](../../db/BACKUP_RESTORE.md)
+
+배포에 사용한 SSM 셸에서 아래를 실행한다. 새 셸에서는 2절의 `deploy_root`와 3절의 `dc` 함수를 먼저 설정한다.
 
 ```sh
 printf '복귀할 마지막 검증 릴리스의 전체 SHA: '
 read -r release_id
+printf '해당 릴리스에서 검증한 환경 설정 이름: '
+read -r config_name
 release_dir="$deploy_root/releases/$release_id"
-sudo docker image inspect \
-  "capstone-demo-frontend:$release_id" "capstone-demo-backend:$release_id" \
-  "capstone-demo-ai-engine:$release_id" --format '{{.Id}}'
-dc config --quiet
-dc up -d --no-build --pull never --wait --wait-timeout 180
-dc ps
+demo_env="$deploy_root/env/$release_id/$config_name.env"
+if [ ! -f "$demo_env" ] || [ ! -r "$demo_env" ]; then
+  printf '이전 환경 파일을 복원한 뒤 다시 실행하세요.\n' >&2
+  false
+else
+  sudo docker image inspect \
+    "capstone-demo-frontend:$release_id" "capstone-demo-backend:$release_id" \
+    "capstone-demo-ai-engine:$release_id" --format '{{.Id}}' &&
+    dc config --quiet &&
+    dc up -d --no-build --pull never --wait --wait-timeout 180 &&
+    dc ps
+fi
 ```
 
-이전 릴리스에 별도 환경 설정이 필요했다면 그때 사용한 승인된 설정을 적용한다. 복귀 후 같은 터널에서 연결 검사와 새 세션의 모의 주문을 다시 확인한다. 첫 배포에 실패해 검증된 이전 이미지가 없으면 시연을 중단하고 실패 원인을 확인한다.
+복귀 후 같은 터널에서 연결 검사와 새 세션의 모의 주문을 다시 확인한다. 첫 배포에 실패해 검증된 이전 이미지가 없으면 시연을 중단하고 실패 원인을 확인한다.
 
 시연이 끝나면 포트 포워딩을 닫고 다음 검증까지 서버를 보관할지 정한다. EC2를 중지해도 보관하는 EBS 볼륨에는 비용이 발생할 수 있다. [EC2 중지 시 요금 안내](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-ec2-instance-stop-start-works.html)
