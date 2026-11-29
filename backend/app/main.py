@@ -99,9 +99,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             app.state.decision_repository = DecisionRepository()
             # JEV_STAGES picks the experiment arm: off = rule table alone, or 1..n Jev stages.
+            # JEV_CHOICE_APPLY acts only under DECISION_SEND_SUPPORT (and with a key and the state_scores stage).
             app.state.decision_service = DecisionService(
                 app.state.decision_repository, PILOT_PARAMS, app.state.jev_client,
                 stages=build_stages(settings.jev_stages),
+                choice_apply=settings.jev_choice_apply and settings.decision_send_support,
             )
             # DECISION_SEND_SUPPORT (demonstration, off by default): the rule table's decision goes into the answer.
             app.state.session_service = SessionService(

@@ -85,6 +85,9 @@ class DecisionParams:
     no_response_s: float         # an unanswered ask is withdrawn after this
     delay_notice_on: bool        # evaluation switch: 3-1 offers the encouragement line (delay_responsibility_notice) instead
     defer_option_on: bool        # evaluation switch: 3-1 may defer the big-button question
+    # demonstration switch JEV_CHOICE_APPLY as DecisionService makes it effective: 3-1 offers the notice, the
+    # encouragement line and the gated defer as one choice, and Jev's answer is applied (rule_table.choose)
+    jev_choice_on: bool = False
 
 
 # The same values as ai-engine/app/modules/vision/params.py, source by source (that file quotes each):
@@ -183,6 +186,8 @@ class Decision:
     reason: str = ""
     session_signal: dict | None = None     # {name: hold_timer} on an opened or kept 3-2 wait
     execution: dict = field(default_factory=dict)   # steps_left · target_id · message_id (JP 2-5)
+    # contract SupportDecision.decided_by: "jev" for a 3-1 support Jev chose (JEV_CHOICE_APPLY, rule_table.choose)
+    decided_by: str = "rule_placeholder"
 
     def form(self) -> tuple[str, bool]:
         """(preset, requires_confirmation) of contract SupportDecision for this decision."""

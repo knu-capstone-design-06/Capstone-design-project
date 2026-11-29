@@ -32,14 +32,16 @@ def support_answer(decision: Decision, now: WindowInput | None = None) -> Suppor
     The execution fields (steps_left, target_id, message_id) describe the window being answered: a kept decision
     repeats those fixed when it opened, so for keep they come from the rule table's own execution() on `now`, this
     window's input line (a 4-2 opened on the plain menu points at cart-add once the options sheet is open). An
-    opened or replacing decision already holds this window's. decision_id stays the held decision's.
+    opened or replacing decision already holds this window's. decision_id stays the held decision's. decided_by is
+    jev for a 3-1 support Jev chose (JEV_CHOICE_APPLY).
     """
     if decision.transition not in SHOWN or decision.support is None:
         return SupportDecision()
     preset, confirm = decision.form()
     fields = execution(decision.support, now) if decision.transition == "keep" and now is not None \
         else decision.execution
-    return SupportDecision(preset=preset, requires_confirmation=confirm, name=decision.support,
+    return SupportDecision(preset=preset, requires_confirmation=confirm, decided_by=decision.decided_by,
+                           name=decision.support,
                            decision_id=decision.decision_id, steps_left=fields.get("steps_left"),
                            target_id=fields.get("target_id"), message_id=fields.get("message_id"))
 
@@ -197,6 +199,7 @@ class SessionService:
             except ValidationError:
                 valid = False
         decision = now = None
+        held_for_jev = False
         if self._decision is not None:
             ai = ("unavailable" if result is None else "invalid_scores" if not valid
                   else "ok" if result.measurable else "unmeasurable")
@@ -230,6 +233,9 @@ class SessionService:
                     ai_model_version=result.model_version if result is not None else None,
                     received_at=received_at, vision=paired, placed=placed, **pilot)
                 if self._send_support:
+                    # JEV_CHOICE_APPLY: the window that opened the 3-1 choice waits for Jev and sends no support.
+                    held_for_jev = decision.decision_id is not None \
+                        and self._decision.awaiting(session_id) == decision.decision_id
                     # This window's input line for the answer's execution fields (what execution() reads: the
                     # screen, its steps left and the options dialog).
                     now = window_input(window, measurable, **pilot)
@@ -237,18 +243,22 @@ class SessionService:
                     # The situation's own engine window is named too when it is not the latest one (the gaze's).
                     situation_from = "" if paired is None or paired.situation_window_end == paired.window_end \
                         else f" situation_window_end={paired.situation_window_end.isoformat()}"
+                    jev_note = " awaiting_jev=true" if held_for_jev else \
+                        " decided_by=jev" if decision.decided_by == "jev" else ""
                     logger.info("decision window session=%s window_end=%s transition=%s support=%s scene=%s "
-                                "measurable=%s engine_window_end=%s situation=%s%s", session_id,
+                                "measurable=%s engine_window_end=%s situation=%s%s%s", session_id,
                                 window.window_end.isoformat(), decision.transition, decision.support, decision.scene,
                                 measurable, paired.window_end.isoformat() if paired is not None else None,
-                                paired.situation.get("name") if paired is not None else None, situation_from)
+                                paired.situation.get("name") if paired is not None else None, situation_from, jev_note)
             except Exception:
                 # The judgment layer is in shadow mode: a failure there must not touch the response.
                 logger.exception("decision layer failed; response unchanged")
-        # The rule table's result as it stands: the answer never waits for Jev, whose answers stay records only. Under
+        # The rule table's result as it stands: the answer never waits for Jev, whose answers stay records only (but
+        # the JEV_CHOICE_APPLY 3-1 choice, which the next window's answer carries). Under
         # the switch it is answered whenever the decision layer ran, ai_available false included (ai_available keeps
         # its meaning: whether the /v1/analyze analysis answered); with the switch off, preset none as before.
-        support = support_answer(decision, now) if self._send_support and decision is not None else SupportDecision()
+        support = support_answer(decision, now) if self._send_support and decision is not None and not held_for_jev \
+            else SupportDecision()
         if not valid:
             return FeatureWindowResponse(session_id=session_id, ai_available=False, support=support)
         return FeatureWindowResponse(

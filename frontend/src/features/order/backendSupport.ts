@@ -89,6 +89,8 @@ export function readBackendSupport(response: unknown, sessionId: string, setting
 export const supportDecisionNames = { highlight: 'highlight_next_action', wait: 'wait_hold_timer', largeViewHelp: 'highlight_large_view_help',
   restart: 'continue_or_new_order' } as const;
 export const stepsLeftMessageId = 'steps_left_notice';
+/** 3-1 격려 한 줄의 문구 ID입니다(Jev가 고른 3-1 지원, backend 설정 JEV_CHOICE_APPLY). 화면에서는 남은 단계 안내와 같은 한 알림으로 띄웁니다. */
+export const encourageMessageId = 'delay_responsibility_notice';
 export type SupportAction =
   | { kind: 'highlight'; targetId: string } // 4-2 다음에 누를 조작 강조, 2-1 화면 도움 입구(target_id support-toggle) 강조
   | { kind: 'steps_left'; stepsLeft: number | null } // 3-1 안내(남은 단계 수를 모르면 null: 격려 문장만 띄움)
@@ -109,7 +111,8 @@ function supportAction(support: SupportDecision): SupportAction | null {
   if (support.name === supportDecisionNames.wait) return { kind: 'wait' };
   // 3-1 안내는 문구 ID로 고릅니다. 규칙표는 남은 화면이 1개 이상이거나 그 수를 모를 때 이 안내를 엽니다(rule_table.py의 steps_open).
   // 남은 단계 수가 1 이상의 정수가 아니면 단계 문장 없이 격려 문장만 띄웁니다(copy.ts의 queueNoticeCopy).
-  if (support.message_id !== stepsLeftMessageId) return null;
+  // 격려 한 줄(encourageMessageId)도 같은 조건의 3-1 지원이라 같은 한 알림으로 띄웁니다.
+  if (support.message_id !== stepsLeftMessageId && support.message_id !== encourageMessageId) return null;
   const stepsLeft = support.steps_left;
   return { kind: 'steps_left', stepsLeft: typeof stepsLeft === 'number' && Number.isInteger(stepsLeft) && stepsLeft >= 1 ? stepsLeft : null };
 }

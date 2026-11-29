@@ -39,6 +39,8 @@ only; this file holds none.
   3-1    remaining_steps_notice  apply    3     tag looking_back_with_people_behind, steps left/unknown  fit, or choice
          (delay_responsibility_notice with the switch on:                                               with DEFER
           an encouragement line since the vision table's change of 2026-11-17, the code name kept)
+         (with JEV_CHOICE_APPLY, params.jev_choice_on: notice, encouragement and the gated DEFER are the choice;    choice
+          DecisionService holds the decision one window for Jev's answer and opens it with choose())
   4-1    large_button            propose  4     near misses fixed at once >= tremor_miss_min (facing),  fit (facing)
                                                 >= tremor_miss_min_no_gaze (gaze unknown); steps left;
                                                 크게 보기 free (below)
@@ -113,6 +115,9 @@ CHOICE_CRITERIA = {   # the 3-1 choice
             "them",
     DEFER: "Show nothing now and do not ask about bigger buttons while people wait behind the user; fits when near "
            "misses on the same button are few and the user keeps looking back at the people waiting",
+    DELAY: "Encourage the user with one line that there is no need to hurry, without a popup; fits when the user keeps "
+           "looking back at the people waiting and presses quickly or misses while hurrying, so calming the pace helps "
+           "more than counting the steps left",
 }
 
 # Execution fields (JP 2-5 decision_meta): notices carry the progress line and a text id; the 4-2 highlight targets
@@ -226,15 +231,21 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     gated = tremor is not None and inp.gaze is True   # a 4-1 row without the gaze gate is no defer premise
 
     group_held = state.held is not None and state.held.support in (NOTICE, DELAY)
-    if tag == QUEUE and steps_open and not group_held:                               # 3-1
+    # A chosen defer (choose()) keeps 3-1 shut in its tag scope as it keeps 4-1 shut there.
+    if tag == QUEUE and steps_open and not group_held and not deferred:              # 3-1
         if p.delay_notice_on:
             options = (DELAY,) if free(DELAY, tag_scope) else ()
+        elif p.jev_choice_on:
+            # JEV_CHOICE_APPLY: the notice (the default), the encouragement line, and the defer under today's gate
+            options = tuple(o for o in (NOTICE, DELAY) if free(o, tag_scope))
+            if options and p.defer_option_on and gated and free(DEFER, tag_scope):
+                options += (DEFER,)
         else:
             options = (NOTICE,) if free(NOTICE, tag_scope) else ()
             if options and p.defer_option_on and gated and free(DEFER, tag_scope):
                 options += (DEFER,)
         if options:
-            kind = "choice" if len(options) == 2 else ("fit" if options[0] == NOTICE else None)
+            kind = "choice" if len(options) >= 2 else ("fit" if options[0] == NOTICE else None)
             rows.append(Row(options[0], "3-1", "apply", 3, True, "cart_progress", kind is not None, kind,
                             "wait" if kind == "fit" else None, options,
                             cues={"tag": tag, "steps_left": inp.steps_left, "options": list(options)}))
@@ -507,4 +518,24 @@ def react(state: SessionState, reaction: str, decision_id: str | None = None, su
     elif reaction == "revert" and support is not None and support in s.active:
         s.active.remove(support)
         s.refused.append(support)
+    return s
+
+
+def choose(state: SessionState, decision_id: str, support: str, inp: WindowInput, decided_by: str) -> SessionState:
+    """The 3-1 choice held one window for Jev (JEV_CHOICE_APPLY; DecisionService) opens as `support`, in the window
+    `inp`. The notice or the encouragement line: the held decision becomes that support, shown from this window on
+    (decided_by: jev when Jev chose it). The defer shows nothing: the decision ends and the defer is recorded as
+    withdrawn in its tag scope (reason defer), which keeps 4-1 and 3-1 shut there (candidate_rows). A decision no
+    longer held changes nothing."""
+    held = state.held
+    if held is None or held.decision_id != decision_id:
+        return state
+    s = copy.deepcopy(state)
+    if support == DEFER:
+        s.withdrawn.append({"support": DEFER, "scope": held.scope, "reason": "defer", "replaced_by": None})
+        _end(s, decision_id)
+        s.held = None
+        return s
+    decision = replace(held.decision, support=support, execution=execution(support, inp), decided_by=decided_by)
+    s.held = replace(held, support=support, shown_t=inp.t, decision=decision)
     return s

@@ -74,6 +74,7 @@ API 문서: http://127.0.0.1:8000/docs
 | JEV_TIMEOUT_SECONDS | 3 | Jev 호출 한 번의 전체 제한, 재시도 없음 |
 | JEV_STAGES | off | 실험 조건. 창마다 돌릴 Jev 단계를 쉼표로 나열(`state_scores`, `support_choice`, `next_difficulty`). 기본 `off`는 키가 있어도 규칙표만 돌리고 Jev를 부르지 않음 |
 | DECISION_SEND_SUPPORT | false | 시연 스위치. true면 `/features` 응답의 support에 규칙표 결정을 실음(아래 [시연 스위치](#시연-스위치-decision_send_support)). Jev 답은 켜도 기록만 함 |
+| JEV_CHOICE_APPLY | false | 시연 스위치. `DECISION_SEND_SUPPORT`, `JEV_API_KEY`, `JEV_STAGES`의 `state_scores`가 함께 있을 때만 작동함. true면 3-1의 지원을 Jev가 고름(아래 [시연 스위치](#시연-스위치-decision_send_support)) |
 
 판단 층(`app/modules/decision/`)은 `/features` 창마다 규칙표(`RULES_VERSION`)를 돌려 세션 상태를 갱신하고, `JEV_API_KEY`가 있고 `JEV_STAGES`에 단계가 있으면 백그라운드에서 그 단계의 질문(`state_scores`: 상태 점수와, 상황을 알 때 규칙표 제안의 적합성; `support_choice`·`next_difficulty`: 지원 고르기·다음 어려움)을 Jev에 물어 기록만 남깁니다(그림자 모드). 기본 설정에서는 응답이 바뀌지 않고, 창 기록에는 짝 지은 엔진 창 정보(`vision_window`)가 더해집니다. `DECISION_SEND_SUPPORT`를 켜면 규칙표 결정이 support에 실립니다. 규칙표가 읽는 상황 태그와 시선은 AI 엔진이 보낸 창에서 옵니다([AI 엔진 창 입구](#ai-엔진-창-입구)). 설계와 현황은 [`docs/Jev-Integration.md`](../docs/Jev-Integration.md) 9·10장입니다.
 
@@ -215,7 +216,8 @@ AI 엔진의 실시간 실행기(`ai-engine/app/modules/vision/tag_sender.py`)�
 - 측정 가능 여부는 backend가 정합니다. 창에 누름이나 뒤로가기가 있거나, 짝 짓기 구간(앞 경계 `touch_start - (touch_end - touch_start)` 뒤) 안에 끝난 같은 세션의 앞 터치 창에 누름이나 뒤로가기가 있거나, 짝 지은 엔진 창 가운데 가장 늦은 창이나 상황을 준 창이 얼굴을 보았으면 측정 가능입니다(ai-engine 자리표시자의 규칙을 짝 짓기 구간에서 읽음). 누름 근거와 카메라 근거를 판단이 읽는 엔진 창과 같은 구간에서 읽으므로, 1초 창에서 누름이 든 창 다음 창에 처음 온 단서도 그 누름과 만납니다. 앞 터치 창은 판단한 창만 셉니다. 기록만 한 늦은 창과 프론트 시계가 옮겨지기 전의 창은 세지 않습니다. 앞 구간에 태그와 얼굴이 있고 뒤 구간에서 얼굴이 사라진 창(뒤나 일행 쪽으로 몸을 돌린 경우)도 측정 가능입니다. 그래서 `/v1/analyze`가 꺼지거나 늦거나 잘못된 점수를 주어도 판단 층이 돈 창의 결정이 응답에 실립니다. `ai_available`·`states`·`model_version`은 그대로 ai-engine 분석의 결과입니다.
 - 거두기, 열리는 행이 없는 창, 기록만 하는 늦은 창, 판단 층 오류에서는 기본값을 보냅니다.
 - 스위치를 켜면 `/features` 창마다 로그 한 줄(INFO, `app.modules.sessions.service`)을 남깁니다. 세션, 창 끝, 전이, 지원 이름, 장면, 측정 가능 여부, 짝 지은 엔진 창의 끝과 상황 이름(없으면 None)입니다. uvicorn은 자기 로거만 설정하므로, 스위치를 켠 앱이 이 로거에 콘솔 출력을 하나 붙입니다. 새 2-2 사건 ID를 실은 엔진 창마다 같은 로거에 한 줄(`new customer event`: 세션, 엔진 창 끝, ID)을 더 남겨, 사건이 됐는지(`pending`) 기억만 했는지와 그 까닭(첫 누름 없음, 앞 엔진 창 없음, 앞 창이 첫 누름 창 끝 전에 끝남)을 보입니다.
-- `decided_by`는 켜도 `rule_placeholder`입니다. Jev 답은 응답을 기다리게 하지 않고 기록만 하므로, 제때 유효한 답이 없어도 규칙표 결과가 그대로 나갑니다.
+- `decided_by`는 아래 `JEV_CHOICE_APPLY`의 3-1 말고는 켜도 `rule_placeholder`입니다. Jev 답은 응답을 기다리게 하지 않고 기록만 하므로, 제때 유효한 답이 없어도 규칙표 결과가 그대로 나갑니다.
+- `JEV_CHOICE_APPLY`도 켜면 3-1은 Jev가 고릅니다. 보기는 남은 단계 안내(`remaining_steps_notice`, 규칙표 기본값), 격려 한 줄(`delay_responsibility_notice`, `message_id`도 같은 이름), 4-1 행이 함께 열린 창의 큰 버튼 질문 미룸(`defer_big_button_question`)입니다. 3-1이 열린 창은 support를 기본값으로 보내고 Jev 답을 한 창 기다립니다(Jev 파이프라인 설계 JP 0-7). 그 세션의 다음 창까지 그 결정에 유효한 답이 왔으면 고른 지원을 `decided_by: jev`로 싣고, 답이 없거나 형식이 틀리거나 늦으면 기본값을 엽니다. 늦은 답은 기록만 합니다. 미룸은 화면에 띄우는 것이 없고, 그 태그 구간에서 4-1 묻기와 3-1을 다시 열지 않습니다. 창 기록의 `decision`에는 기다린 창에 `awaiting_jev`, 고른 창에 `jev_choice`가 더해집니다.
 - 4-1이 읽는 빗나간 뒤 바로 고친 횟수(`fixes_recent`)는 시험 블록 `touch.scene_signals`에서 옵니다([장면 행](#장면-행-1-1-1-2-2-1-2-2)). 블록이 없으면 None이라 4-1은 열리지 않습니다.
 
 스위치를 켜면 주문 화면이 `/features`의 `touch`에 함께 보내는 시험 블록 `touch.interaction`(`schema_version` `touch-interaction-pilot-v1`, `frontend/src/features/order/interactionFeatures.ts`)에서 두 값을 규칙표 입력으로 읽습니다. 이 대응은 시연용입니다. 멈춘 시간은 `docs/Touch-Interaction-Contract-Proposal.md` 4.3절(표 아래 문단)이 제안한 대응을 그대로 따르고, 최종 정의는 팀의 터치 계약이 정합니다(`docs/Jev-Integration.md` 10장 '다음'의 남은 항목, 같은 합의안). 주문 화면은 `VITE_TOUCH_INTERACTION_DRAFT=true`(Vite를 시작할 때 읽음)일 때만 이 블록을 보내므로, 멈춘 시간으로 여는 4-2와 옵션 창 대상에는 이 설정이 필요합니다.

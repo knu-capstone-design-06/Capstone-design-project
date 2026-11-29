@@ -4,7 +4,10 @@ judge() is synchronous and only changes the session state. observe() also record
 an experiment arm is on, schedules the Jev stages as a background task, so the /features response never
 waits for Jev; the answers are attached to the window's record as they arrive (jev_deadline:
 next_segment). Nothing here reaches the screen unless the demonstration switch DECISION_SEND_SUPPORT puts
-observe()'s decision in the /features answer (sessions/service.support_answer); Jev answers never do.
+observe()'s decision in the /features answer (sessions/service.support_answer); Jev answers never do, with one
+exception: under JEV_CHOICE_APPLY (with that switch, a client and the state_scores stage) the 3-1 choice is held one
+window and opens at the session's next placed window as Jev chose, when a valid answer came by then, else as the
+rule table's default (JP 0-7).
 """
 
 from __future__ import annotations
@@ -21,10 +24,10 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from app.infrastructure.external.jev_client import JevClient
-from app.infrastructure.external.jev_schemas import JevRequest, NoulAnswer, ScoreAnswer
-from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, StageInput
+from app.infrastructure.external.jev_schemas import ChoiceAnswer, JevRequest, NoulAnswer, ScoreAnswer
+from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, ScoreStage, StageInput
 from app.modules.decision.repository import DecisionRepository
-from app.modules.decision.rule_table import apply, decide, tick
+from app.modules.decision.rule_table import apply, choose, decide, tick
 from app.modules.decision.schemas import (
     CHANGE_EVENT, CHANGED, PILOT_PARAMS, SCREEN_FLOW, STALE, ChangeNote, Decision, DecisionParams, JevRecord,
     PairedVision, SessionState, VisionWindow, WindowInput, WindowRecord,
@@ -203,7 +206,7 @@ def passed_answer(answer):
 class DecisionService:
     def __init__(self, repository: DecisionRepository, params: DecisionParams = PILOT_PARAMS,
                  jev: JevClient | None = None, stages: Sequence[JevStage] = DEFAULT_STAGES, clock=time.perf_counter,
-                 now=time.monotonic, wall=lambda: datetime.now(timezone.utc)):
+                 now=time.monotonic, wall=lambda: datetime.now(timezone.utc), choice_apply: bool = False):
         self._repository = repository
         self._params = params
         self._jev = jev
@@ -217,6 +220,17 @@ class DecisionService:
             # An arm set without a key would quietly run as arm A; say so once and mark every window no_client.
             logger.warning("JEV_STAGES=%s but no Jev client (JEV_API_KEY unset): the rule table runs alone",
                            ",".join(self.stage_names))
+        # JEV_CHOICE_APPLY (main.py passes it only with DECISION_SEND_SUPPORT): Jev's 3-1 choice is applied. It needs a
+        # client and the state_scores stage, whose call carries the rule table's own question; otherwise nothing changes.
+        self._choice_apply = choice_apply and self._jev is not None and ScoreStage.name in self.stage_names
+        if choice_apply and not self._choice_apply:
+            logger.warning("JEV_CHOICE_APPLY needs a Jev client and the state_scores stage: the 3-1 choice stays the rule's")
+        if self._choice_apply:
+            self._params = dataclasses.replace(params, jev_choice_on=True)
+        # The 3-1 choice held for Jev, per session: {"decision_id", "options" (default first), "choice" (Jev's valid
+        # answer once it came)}. Opened by observe(), resolved and dropped by the session's next placed window.
+        self._awaiting: dict[str, dict] = {}
+        self._chosen: dict[str, dict] = {}   # what that resolution did, for the record of the window that did it
 
     @property
     def shadow(self) -> bool:
@@ -229,6 +243,27 @@ class DecisionService:
 
     def in_flight(self, session_id: str) -> bool:
         return session_id in self._in_flight
+
+    def awaiting(self, session_id: str) -> str | None:
+        """The decision id of the session's 3-1 choice held for Jev (JEV_CHOICE_APPLY): the /features answer of the
+        window that opened it sends no support (sessions/service). None when nothing is held."""
+        held = self._awaiting.get(session_id)
+        return held["decision_id"] if held else None
+
+    def _resolve_choice(self, session_id: str, inp: WindowInput) -> None:
+        """At the session's next placed window, the held 3-1 choice opens: as Jev chose when a valid answer for that
+        decision came by now, otherwise as the rule table's default (the first option). Whatever the window's tag is."""
+        held = self._awaiting.pop(session_id, None)
+        if held is None:
+            return
+        choice = held.get("choice")
+        support = choice if choice is not None else held["options"][0]
+        by = "jev" if choice is not None else "rule_placeholder"
+        state = self._repository.state(session_id)
+        chosen = choose(state, held["decision_id"], support, inp, by)
+        if chosen is not state:                  # the decision was still held (not lost to the retention)
+            self._repository.save_state(session_id, chosen)
+            self._chosen[session_id] = {"decision_id": held["decision_id"], "support": support, "decided_by": by}
 
     def add_vision(self, session_id: str, window: VisionWindowRequest, received_at: datetime | None = None
                    ) -> ChangeNote | None:
@@ -402,6 +437,8 @@ class DecisionService:
 
     def _decide(self, session_id: str, inp: WindowInput) -> tuple[Decision, SessionState, str | None]:
         """(decision, state before the decision, ask withdrawn for no response) of a window _place let through."""
+        self._chosen.pop(session_id, None)                      # a note of an earlier window does not carry over
+        self._resolve_choice(session_id, inp)                    # a 3-1 choice held one window opens first
         state = self._repository.state(session_id)
         state, timed_out = tick(state, inp.t, self._params)      # an unanswered ask lapses first
         before = copy.deepcopy(state)
@@ -437,6 +474,12 @@ class DecisionService:
         # The windows before this one, of this epoch only (not those from before the frontend clock moved).
         history = self._repository.history(session_id, epoch)
         decision, before, timed_out = self._decide(session_id, inp) if placed else (None, None, None)
+        chosen = self._chosen.pop(session_id, None) if placed else None
+        awaiting = (self._choice_apply and decision is not None and decision.transition in ("open", "replace")
+                    and decision.scene == "3-1" and (decision.policy or {}).get("kind") == "choice")
+        if awaiting:
+            # The 3-1 choice waits one window for Jev (JP 0-7): this window's answer sends no support.
+            self._awaiting[session_id] = {"decision_id": decision.decision_id, "options": list(decision.cues["options"])}
         if decision is None:
             decision, why = stale_decision(), STALE
         elif not self.shadow:
@@ -451,7 +494,11 @@ class DecisionService:
             session_id, window.window_end, inp.t, dataclasses.asdict(inp),
             {"transition": decision.transition, "support": decision.support, "scene": decision.scene,
              "action": decision.action, "decision_id": decision.decision_id, "reason": decision.reason,
-             "tag": decision.meta.get("tag"), "policy": decision.policy},
+             "tag": decision.meta.get("tag"), "policy": decision.policy,
+             # JEV_CHOICE_APPLY only: the window held for Jev, the next window that opened the chosen support (or the
+             # default), and every window that shows a support Jev chose
+             **({"awaiting_jev": True} if awaiting else {}), **({"jev_choice": chosen} if chosen else {}),
+             **({"decided_by": decision.decided_by} if decision.decided_by != "rule_placeholder" else {})},
             self.stage_names, why, self._jev.model if self._jev else None, timed_out, epoch=epoch, ai=ai,
             ai_model_version=ai_model_version, received_at=received_at or self._wall(),
             vision_window=paired_record(vision),
@@ -545,11 +592,21 @@ class DecisionService:
                                    decision.decision_id, stage.name, tuple(missing), answered_at=self._wall())
                 previous[stage.name] = {name: passed_answer(answer) for name, answer in asked.items()}
                 mark(stage.name, "answered", answers)
+                self._take_choice(session_id, decision, asked)
             self._repository.add_record(record, window_record)
             records.append(record)
             logger.info("jev shadow %s %s%s: %.40s in %d ms (%d questions)", stage.name, record.outcome,
                         f" ({reason})" if reason else "", record.response_model or "-", latency_ms, len(questions))
         return records
+
+    def _take_choice(self, session_id: str, decision: Decision, asked: dict) -> None:
+        """Keep Jev's valid 3-1 choice (answers that fit what was asked) while the decision it answers is still held
+        for it. An answer for another decision, or one that comes after the next placed window, stays a record only."""
+        held = self._awaiting.get(session_id)
+        answer = asked.get("queue_support")
+        if (held is not None and held["decision_id"] == decision.decision_id and isinstance(answer, ChoiceAnswer)
+                and answer.choice in held["options"]):
+            held["choice"] = answer.choice
 
     async def drain(self) -> None:
         """Wait for background Jev calls (tests, shutdown)."""
