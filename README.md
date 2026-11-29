@@ -37,7 +37,7 @@
 
 기본 API 모드는 backend 응답을 사용합니다. 2026-10-14 실제 백엔드를 연결한 프론트의 상품 조회·장바구니 변경·모의 주문·새 주문 흐름과 응답 유실 재확인을 검증했습니다([검증 기록](backend/README.md#docker-compose)). 최종 계약·정책 합의는 별도입니다. 주문 API가 없는 서버에서는 연결 대기를 표시합니다. 서버 없이 시연할 때는 개발용 샘플 모드를 명시적으로 켜며, 서버 오류를 샘플로 자동 대체하지 않습니다.
 
-화면 배치·접근성 조합·오류 처리는 고정 HTTP 응답·개발 샘플로 검증했고, 실제 백엔드를 연결한 주문 화면 검증은 위 기록과 구분합니다. 전시 기준은 1080×1920 세로 화면, Windows·브라우저 배율 100%이며 실제 G10에서 F11 전체 화면으로 최종 확인해야 합니다. [화면 개발·검증 기준](frontend/README.md#키오스크-화면-개발-및-검증-기준), [주문 스크린샷](docs/screenshots/order-api/README.md), [메뉴 화면 음성 입력 연결 검증](docs/screenshots/voice-input/README.md), [음성 버튼 미리보기](docs/screenshots/voice-button/README.md)를 참고합니다.
+화면 배치·접근성 조합·오류 처리는 고정 HTTP 응답·개발 샘플로 검증했고, 실제 백엔드를 연결한 주문 화면 검증은 위 기록과 구분합니다. 전시 기준은 1080×1920 세로 화면, Windows·브라우저 배율 100%이며 시험 기기에서 F11 전체 화면으로 최종 확인해야 합니다. [화면 개발·검증 기준](frontend/README.md#키오스크-화면-개발-및-검증-기준), [주문 스크린샷](docs/screenshots/order-api/README.md), [메뉴 화면 음성 입력 연결 검증](docs/screenshots/voice-input/README.md), [음성 버튼 미리보기](docs/screenshots/voice-button/README.md)를 참고합니다.
 
 원시 기록 확인 창은 보관 중인 현재 세션을 요약하며 불편·실패를 판정하지 않습니다. 서버용 집계와 로컬 원시 기록은 구분합니다. 반복 800ms·24 CSS px와 현재 방문의 전경 누적 `dwell_ms`는 프론트 파일럿 기준이며 팀의 최종 계약 확정을 뜻하지 않습니다. [로컬 요약 범위](frontend/src/features/order/README.md#개발용-원시-터치-로그-요약), [특징 전송·서버 제안 연결](frontend/src/features/order/README.md#서버-ui-변경-제안-연결-2026-11-17), [비모달 안내 화면](docs/screenshots/nonmodal-support-2026-11-18/README.md)을 참고합니다.
 
