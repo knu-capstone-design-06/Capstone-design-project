@@ -158,20 +158,27 @@ aws ssm start-session --profile $awsProfile --region ap-northeast-2 `
        -ContentType 'application/json' -Body $cartBody
    $orderHeaders = @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
    $orderBody = @{ expected_version = $cart.version } | ConvertTo-Json -Compress
-   $order = Invoke-RestMethod -Method Post -Uri "$session/orders" `
+   $orderResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$session/orders" `
        -Headers $orderHeaders -ContentType 'application/json' -Body $orderBody
-   if ($order.status -ne 'simulated' -or !$order.order_id -or !$order.order_number) {
+   $order = $orderResponse.Content | ConvertFrom-Json
+   if ($orderResponse.StatusCode -ne 201 -or $order.status -ne 'simulated' -or
+       !$order.order_id -or !$order.order_number) {
        throw '모의 주문 결과 확인 실패'
    }
    ```
 
-4. EC2의 SSM 셸에서 `dc restart backend` 후 `dc up -d --no-build --pull never --wait --wait-timeout 180`을 실행한다. 새 연결 검사에서 `PASS`를 확인한 뒤, 앞의 PowerShell 창에서 같은 주문 요청을 다시 보낸다.
+4. EC2의 SSM 셸에서 `dc restart backend` 후 `dc up -d --no-build --pull never --wait --wait-timeout 180`을 실행한다. 새 연결 검사에서 `PASS`를 확인한 뒤, 앞의 PowerShell 창에서 같은 주문 요청을 다시 보낸다. Python으로 전체 JSON의 필드와 값을 대조한다. 객체의 키 순서는 무시하고 품목 배열의 순서는 유지한다. JSON은 한글 내용이 보존되도록 UTF-8로 인코딩해 표준 입력으로 넘기며 응답 본문은 출력하지 않는다.
 
    ```powershell
-   $replayed = Invoke-RestMethod -Method Post -Uri "$session/orders" `
+   $replayedResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$session/orders" `
        -Headers $orderHeaders -ContentType 'application/json' -Body $orderBody
-   if ($replayed.status -ne 'simulated' -or $replayed.order_id -ne $order.order_id -or
-       $replayed.order_number -ne $order.order_number) {
+   if ($replayedResponse.StatusCode -ne $orderResponse.StatusCode) {
+       throw '재시작 후 주문 응답의 HTTP 상태가 달라졌습니다.'
+   }
+   @($orderResponse.Content, $replayedResponse.Content) | ForEach-Object {
+       [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_))
+   } | python -c 'import base64,json,sys; a,b=(json.loads(base64.b64decode(line)) for line in sys.stdin); sys.exit(int(json.dumps(a,sort_keys=True)!=json.dumps(b,sort_keys=True)))'
+   if ($LASTEXITCODE -ne 0) {
        throw '재시작 후 이전 주문 응답 재전송 실패'
    }
    'PASS: 재시작 후 동일 주문 결과'
