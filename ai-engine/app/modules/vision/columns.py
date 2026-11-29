@@ -18,8 +18,9 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
   mouth_motion          largest absolute change of a mouth / jaw blendshape (params.mouth_dials) from that dial's
                         baseline = the median of the same dial over the previous mouth_baseline_s seconds of the same
                         unbroken face run (decision list 2026-10-10 §16: the person's baseline subtracted, change
-                        only). None while the face is not seen, while the run is shorter than mouth_baseline_s, and
-                        when blendshapes are off.
+                        only); a row that starts a new user (events.starts_new_user) starts the run again
+                        (chain.FrameChain). None while the face is not seen, while the run is shorter than
+                        mouth_baseline_s, and when blendshapes are off.
   aid_owner, aid_top_class, aid_any_score, aid_wheelchair_score, aid_kind, aid_class_scores, aid_box, aid_count   the
                         walking-aid detector's person boxes for the main user (aid_columns; app/inference/aid.py, an
                         optional input that runs only when its ONNX file is given; absent otherwise). The detector's

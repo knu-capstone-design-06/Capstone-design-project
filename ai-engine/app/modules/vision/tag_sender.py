@@ -26,9 +26,12 @@ that fails (no answer within the timeout, a refused connection, an answer outsid
 dropped, never retried. The timeout is the window cadence (segment_s), so a send does not outlive its window; it bounds
 each socket operation (connect, each read: socket.settimeout through urllib). Standard library only; the connection
 goes direct (no proxy).
-A 404 (the backend does not know the session, e.g. after its restart) or 410 (the session's order is completed) is
-not a failed send: it is counted as ended_404 / ended_410, the first answer of each kind is printed once, and the
-windows of that session are not offered (skipped_ended) until a window of another session id comes, the next order.
+The contract's 404 (the backend does not know the session, e.g. after its restart: the body {"detail": "session not
+found"}) or 410 (the session's order is completed) is not a failed send: it is counted as ended_404 / ended_410, the
+first answer of each kind is printed once, and the windows of that session are not offered (skipped_ended) until a
+window of another session id comes, the next order. Any other 404 - a backend without the vision-windows route
+answers FastAPI's plain {"detail": "Not Found"} - is a failed send of that window only, so the session's next windows
+are still sent once the route is there (turn the sender on after checking that the backend lists the route).
 """
 from __future__ import annotations
 
@@ -42,6 +45,19 @@ from .replay import jsonable
 from .touch_entry import iso, plain
 
 PATH = "/api/v1/sessions/{session_id}/vision-windows"
+# the detail of the contract's 404 (contract/ai-backend.openapi.json, this path's 404 {detail: session not found};
+# backend/app/modules/sessions/router.py raises it); FastAPI's own 404 for a path it does not have says "Not Found"
+SESSION_NOT_FOUND = "session not found"
+
+
+def answer_detail(error) -> str | None:
+    """The `detail` of an error answer's JSON body (the contract's ErrorResponse); None when the body has none, is
+    not JSON or cannot be read."""
+    try:
+        body = json.loads(error.read().decode("utf-8"))
+    except (OSError, ValueError, AttributeError):   # unreadable, not UTF-8 or not JSON (ValueError), or no body
+        return None
+    return body.get("detail") if isinstance(body, dict) else None
 
 
 def vision_window(record: dict, session_id: str, wall) -> dict:
@@ -187,7 +203,9 @@ class TagSender:
             if not 200 <= code < 300:
                 raise OSError(f"HTTP {code}")
         except urllib.error.HTTPError as e:
-            if e.code in (404, 410):     # the session is unknown or its order is completed: not a failed send
+            # the contract's answers: the session is unknown, or its order is completed - not a failed send; a plain
+            # 404 (no such route yet) is a failed send of this window only (module docstring)
+            if e.code == 410 or (e.code == 404 and answer_detail(e) == SESSION_NOT_FOUND):
                 self._ended(payload["session_id"], e.code)
                 return
             self._failed(e)

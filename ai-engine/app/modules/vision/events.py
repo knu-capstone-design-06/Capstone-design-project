@@ -12,8 +12,9 @@ observations the event used.
 Windows (dec section 3: '전부 같은 창 안'; sem section 4, rule 1: '시간 범위(창 안)'): an event is evidence for a
 window only when all of its observation rows lie inside it. Head turns are found on every row up to the window end -
 the rows before the window are detection context only, so a turn whose facing frame lies just before the window keeps
-its onset - and a turn counts when its rows (onset to return) are all inside. The other events (a person behind, a
-companion, the yaw toward it, mouth motion, dwell, misses) are found on the rows
+its onset - and a turn counts when its rows (onset to return) are all inside. The context reaches back no further than
+the newest new user's first row (_user_rows): an earlier user's rows start no turn of the next user's. The other
+events (a person behind, a companion, the yaw toward it, mouth motion, dwell, misses) are found on the rows
 inside the window, so a state that began earlier gives its part inside the window, and its length conditions
 (stay_min_s, dwell_min_s) are judged on that part. Nothing after the window end is used, so a replay gives what the
 kiosk would have given. Finding every event again for each window is for offline replay; a live runner needs an
@@ -427,9 +428,11 @@ def detect_events(rows: list, params: PilotParams, *, landmarker_num_faces: int,
     consulting_companion exclusion: jitter is not counted as mouth motion). baseline_s = the window of a look_back's
     pre-loss head pose (_loss_context); None leaves those two observations empty.
 
-    After a change of user inside the window (user_since) the main user's events - head turns, yaw toward the
-    companion, mouth motion, dwell - read only the rows from that change on, with no context before it (_user_rows);
-    the scene's events - companion present, people behind - and the touch misses read every row of the window."""
+    After a change of user (user_since over the window and the context rows before it: the newest one) the main
+    user's events - head turns, yaw toward the companion, mouth motion, dwell - read only the rows from that change
+    on (_user_rows): a change inside the window leaves no context, a change on a context row keeps the context from
+    there; the scene's events - companion present, people behind - and the touch misses read every row of the
+    window."""
     p = params
     rows, first = _split(rows, window)
     inside = rows[first:]
@@ -553,15 +556,21 @@ def _change_obs(r: dict) -> dict:
             "start_size": _num(r, "main_user_start_size")}
 
 
+def starts_new_user(row: dict) -> bool:
+    """Whether the row starts a new user: it carries main_user_prev_track (the first row of a new main-user track,
+    columns.MainUserChange) and new_user counts that change, as situation.user_changed does."""
+    return not _blank(row.get("main_user_prev_track")) and new_user(_change_obs(row))
+
+
 def user_since(rows: list) -> int | None:
-    """The index of the newest row of rows that starts a new user (a main_user_changed row that new_user counts, as
-    situation.user_changed does), or None when there is none. 0 = the first row starts a new user: then the rows
-    before these rows (a window's context) are the earlier user's, which None does not say. The per-user measures of a
-    window (observe_scene, observe_window) and of a segment (chain) read the rows from there on: the earlier user's
-    rows do not decide the new user's. A reacquired or stitched track, or a swap during the first approach, is no new
-    user and keeps the rows before it."""
-    return max((i for i, r in enumerate(rows) if not _blank(r.get("main_user_prev_track")) and new_user(_change_obs(r))),
-               default=None)
+    """The index of the newest row of rows that starts a new user (starts_new_user), or None when there is none.
+    0 = the first row starts a new user: then the rows before these rows (a window's context) are the earlier user's,
+    which None does not say. The per-user measures of a window (observe_scene, observe_window) and of a segment
+    (chain) read the rows from there on: the earlier user's rows do not decide the new user's. The cues that also
+    read the context before a window (head turns, the companion's side) look for it among the context rows too
+    (_user_rows). A reacquired or stitched track, or a swap during the first approach, is no new user and keeps the
+    rows before it."""
+    return max((i for i, r in enumerate(rows) if starts_new_user(r)), default=None)
 
 
 def new_user_rows(rows: list) -> list:
@@ -572,11 +581,12 @@ def new_user_rows(rows: list) -> list:
 
 def _user_rows(rows: list, first: int) -> tuple:
     """(the rows the main user's cues read, the index of the window's first row in them) for rows split at first
-    (_split): after a change of user inside the window (user_since), the rows from that change on, with no context
-    before it, also when the change is the window's first row; with no change, all rows, the context before the
-    window included (head turns, the companion's side)."""
-    since = user_since(rows[first:])
-    return (rows, first) if since is None else (rows[first + since:], 0)
+    (_split): the rows from the newest new user among all of them on (user_since over the window and its context).
+    A change inside the window, also on its first row, leaves no context before it; a change on a context row
+    before the window keeps the context from that change on (the new user's rows only); with no change, all rows,
+    the context before the window included (head turns, the companion's side)."""
+    since = user_since(rows)
+    return (rows, first) if since is None else (rows[since:], max(first - since, 0))
 
 
 def _aid_head_obs(rows: list) -> dict:
@@ -817,9 +827,10 @@ def window_any_tap(rows: list, window: tuple) -> bool | None:
 def observe_window(rows: list, window: tuple, params: PilotParams, *, landmarker_num_faces: int,
                    baseline_s: float | None = None) -> Cues:
     """Events and window-level checks for window = (t0, t1): rows after t1 are never read; detect_events says which
-    rows each event comes from; the checks read the rows inside the window. After a change of user inside the window
-    (user_since) the checks of the main user - face_visible_ratio, track_conf, yaw_ok, shoulders_ok, turns_unresolved,
-    mouth_observed, companion_side_unknown, body_still - read only the rows from that change on (_user_rows); the
+    rows each event comes from; the checks read the rows inside the window. After a change of user (the newest one
+    in the window or its context rows, _user_rows) the checks of the main user - face_visible_ratio, track_conf,
+    yaw_ok, shoulders_ok, turns_unresolved, mouth_observed, companion_side_unknown, body_still - read only the rows
+    from that change on (turns_unresolved and companion_side_unknown also the context rows from there); the
     ratios keep the window's frames as the denominator, as the scene tags' shares do. measured and any_tap (the
     columns and the touch counts) read every row of the window."""
     t0, t1 = window
