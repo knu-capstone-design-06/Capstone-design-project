@@ -899,6 +899,27 @@ class ColumnsTests(unittest.TestCase):
         self.assertIs(run(walking)["main_user_prev_settled"], False)
         self.assertIs(run(standing)["main_user_prev_settled"], True)
 
+    def test_main_user_settled_marks_the_rows_after_the_user_stood_at_the_kiosk(self):
+        """main_user_settled on every row of a main-user track: False while the head box grows bin over bin (and on
+        the bin that settles it), True from the first row after it; a new main user starts again at False, a
+        reacquisition in place keeps True; no track, no value."""
+        from app.modules.vision.columns import MainUserChange
+        ch = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0)
+        heights = [0.10 + 0.01 * i for i in range(10)] + [0.20] * 30      # grows in the first bin, then stays
+        out = [ch.update({"t_s": round(0.1 * i, 6), "primary_track": 1, "primary_box": (0.4, 0.1, 0.6, 0.1 + h),
+                          "body_state": SEEN, "head_boxes": []}) for i, h in enumerate(heights)]
+        flags = [o["main_user_settled"] for o in out]
+        self.assertFalse(any(flags[:30]))              # bins 1-2 grow over the bin before, bin 3 (not above) settles
+        self.assertTrue(all(flags[30:]))
+        same = ch.update({"t_s": 4.2, "primary_track": 2, "primary_box": (0.4, 0.1, 0.6, 0.3), "body_state": SEEN,
+                          "head_boxes": []})
+        self.assertEqual((same["main_user_reacquired"], same["main_user_settled"]), (True, True))
+        new = ch.update({"t_s": 6.0, "primary_track": 3, "primary_box": (0.0, 0.5, 0.2, 0.8),
+                         "body_state": NOT_SEEN, "head_boxes": []})
+        self.assertIs(new["main_user_settled"], False)
+        self.assertIsNone(ch.update({"t_s": 6.1, "primary_track": None, "body_state": NOT_SEEN,
+                                     "head_boxes": []})["main_user_settled"])
+
     def test_a_reacquisition_needs_the_body_kept_through_the_gap(self):
         """Same place after the head track ended: the same person when the body stayed in view, a new customer when
         the place stood empty (nobody's body seen in the gap)."""
@@ -1626,6 +1647,80 @@ class ColumnsTests(unittest.TestCase):
         given = calibrate(recs, 1.0, 1.0, min_share=0.5, head_approach_ratio_min=10.0)   # the bundle's head value
         self.assertEqual(given["head_approach_used"], 10.0)
         self.assertAlmostEqual(given["seated_head_cy_min"]["windows"]["mean"], statistics.fmean(mixed))
+
+    def test_calibration_of_the_size_aware_seated_values(self):
+        """seated_size(): the slope of the box centre on ln(height) inside the recordings decides whether the size
+        counts. Where a larger head sits lower (a camera above the eye) k = SD of the window centre medians / SD of
+        the window ln-height medians and the boundary is mean + 2 SD of centre - k ln(height); where it does not, k = 0
+        and the boundary is that of the height alone. Only settled rows count; no value without spread."""
+        import math
+        import statistics
+        from app.modules.vision.tools.calibrate_scene import calibrate, no_value_reason, seated_size, within_slope
+
+        def recording(k, sign):
+            rows = []
+            for i in range(40):
+                h = 0.10 + 0.002 * ((i * 7 + k) % 11)               # the head size wobbles inside a recording
+                cy = 0.40 + 0.05 * k + sign * 0.5 * (h - 0.11)       # and its centre moves with it (sign)
+                rows.append({"frame_idx": i, "t_s": round(i * DT, 6), "body_state": SEEN, "face_state": NOT_SEEN,
+                             "primary_track": "1", "primary_box": (0.4, cy - h / 2, 0.6, cy + h / 2),
+                             "main_user_settled": i >= 10})
+            return rows
+        down = [recording(k, +1) for k in range(3)]
+        up = [recording(k, -1) for k in range(3)]
+        self.assertGreater(within_slope(down)[0], 0)
+        self.assertLess(within_slope(up)[0], 0)
+        r = seated_size(down, 1.0, 1.0, 0.5)
+        k = r["seated_head_size_k"]["windows"]["value"]
+        pairs = []
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.tools.calibrate_scene import window_ends
+        for rows in down:
+            for t in window_ends(rows, 1.0):
+                part = [x for x in rows if t - 1.0 <= float(x["t_s"]) <= t]
+                cues = observe_scene(part, (t - 1.0, t))
+                pairs += [(e["obs"]["head_cy_median"], e["obs"]["log_h_median"]) for e in cues.of("head_settled")
+                          if e["obs"]["rows"] >= 0.5 * cues.frames]
+        self.assertEqual(r["seated_head_size_k"]["windows"]["n"], len(pairs))
+        self.assertAlmostEqual(k, statistics.stdev(p[0] for p in pairs) / statistics.stdev(p[1] for p in pairs))
+        scores = [cy - k * lh for cy, lh in pairs]
+        self.assertAlmostEqual(r["seated_head_adj_min"]["windows"]["value"],
+                               statistics.fmean(scores) + 2 * statistics.stdev(scores))
+        flat = seated_size(up, 1.0, 1.0, 0.5)
+        self.assertEqual(flat["seated_head_size_k"]["windows"]["value"], 0.0)   # the height alone
+        self.assertIsNone(no_value_reason("seated_head_size_k", flat["seated_head_size_k"]))
+        walk = [[{**x, "main_user_settled": False} for x in rows] for rows in down]
+        none = seated_size(walk, 1.0, 1.0, 0.5)
+        self.assertIsNotNone(no_value_reason("seated_head_size_k", none["seated_head_size_k"]))
+        self.assertIsNone(none["seated_head_size_k"]["windows"]["value"])
+        lone = {**r["seated_head_size_k"], "windows": {**r["seated_head_size_k"]["windows"], "value": None}}
+        self.assertIn("no slope", no_value_reason("seated_head_size_k", lone))
+        self.assertIn("seated_head_adj_min", calibrate(down, 1.0, 1.0, min_share=0.5))
+        self.assertTrue(math.isfinite(calibrate(down, 1.0, 1.0, min_share=0.5)["seated_head_adj_min"]["windows"]["value"]))
+
+    def test_the_size_aware_seated_values_load_from_a_bundle_and_reach_the_tag(self):
+        """seated_head_size_k (0 or more) and seated_head_adj_min (any finite number) load from a bundle; a negative
+        k is refused; the chain passes both to seated_height (a settled low small head reads seated)."""
+        from app.modules.vision.params import PilotParams
+        self.assertIsNone(PilotParams().seated_head_size_k)
+        PilotParams(seated_head_size_k=0.0, seated_head_adj_min=-0.2)
+        with self.assertRaises(ValueError):
+            PilotParams(seated_head_size_k=-0.1)
+        with self.assertRaises(ValueError):
+            PilotParams(seated_head_adj_min=float("nan"))
+        from app.modules.vision.chain import WindowJudge
+
+        def seated(rows, **chain):
+            out = WindowJudge(bundle(**chain)).evaluate(rows, 0.9)["situation"]["tags"]
+            return {t["name"]: (t["status"], t["unknown_reason"]) for t in out}["seated_height"]
+        low = rows_of([(10, {"face_state": NOT_SEEN})], extra={**FULL, "primary_track": 1, "head_count": 1,
+                                                                "primary_box": "0.45;0.70;0.55;0.80",
+                                                                "main_user_settled": True})
+        self.assertEqual(seated(low, seated_face_cy_min=0.6, seated_head_size_k=0.1, seated_head_adj_min=0.9),
+                         (True, None))                                 # 0.75 - 0.1 ln 0.1 = 0.98 > 0.9
+        self.assertEqual(seated(low, seated_face_cy_min=0.6, seated_head_size_k=0.1, seated_head_adj_min=1.0),
+                         (False, None))
+        self.assertEqual(seated(low, seated_face_cy_min=0.6), ("unknown", "no_main_user_face"))   # off by default
 
     def test_read_rows_fills_the_head_and_pitch_columns(self):
         """calibrate_scene.read_rows fills head_ratio_user and dpitch_user_deg on rows.csv that lack them, and writes

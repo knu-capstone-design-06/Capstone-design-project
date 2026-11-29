@@ -431,7 +431,8 @@ class WindowJudge:
                                  approach_ratio_min=p.approach_ratio_min, aid_use_min=p.aid_use_min,
                                  seated_head_cy_min=p.seated_head_cy_min, head_down_pitch_min=p.head_down_pitch_min,
                                  head_approach_ratio_min=p.head_approach_ratio_min, segment_s=p.segment_s,
-                                 away=away, aid_rule=p.aid_rule, aid_head_min=p.aid_head_min)
+                                 away=away, aid_rule=p.aid_rule, aid_head_min=p.aid_head_min,
+                                 seated_head_size_k=p.seated_head_size_k, seated_head_adj_min=p.seated_head_adj_min)
             reasons = unknown_reasons(rows, t_end, sp) if out["name"] == UNKNOWN else []
             if self.aid_confirm is not None and self.aid_confirm.start_only:   # the window's session: aid_confirm.py
                 confirm = self.aid_confirm.check_start(out, rows, t_end, sp, p, confirm_images,

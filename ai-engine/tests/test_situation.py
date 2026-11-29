@@ -713,6 +713,41 @@ class SceneCueTests(unittest.TestCase):
         seated = observe_scene(put(rows, 0, 9, head_ratio_user=1.0), (0.0, 0.9), head_approach_ratio_min=1.2)
         self.assertIs(seated_height(seated, 0.6, 0.5, seated_head_cy_min=0.7)[0], True)
 
+    def test_the_size_aware_head_path_reads_the_settled_head_given_its_size(self):
+        """seated_head_size_k and seated_head_adj_min: where the face cannot tell, the settled user's head-box centre
+        minus k * ln(height) decides (at a camera above the eye a seated head is lower and smaller, a lean lower and
+        larger). Rows before the user settled do not count (head_not_settled); k = 0 is the height alone; without
+        both values the plain head path (seated_head_cy_min) decides as before."""
+        import math
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.situation import seated_height
+        small = "0.45;0.70;0.55;0.80"                              # centre 0.75, height 0.10 (low and small: seated)
+        lean = "0.35;0.55;0.65;0.95"                               # centre 0.75, height 0.40 (low and large: a lean)
+        base = {**OPTIONAL, "primary_track": 1, "head_count": 1, "main_user_settled": True}
+        seated = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": small}), (0.0, 0.9))
+        leaning = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": lean}), (0.0, 0.9))
+        (ev,) = seated.of("head_settled")
+        self.assertAlmostEqual(ev["obs"]["log_h_median"], math.log(0.10))
+        self.assertEqual((ev["obs"]["head_cy_median"], ev["obs"]["rows"]), (0.75, 10))
+        k, bound = 0.1, 0.75 - 0.1 * math.log(0.2)                  # boundary at the score of a 0.2-high head
+        self.assertIs(seated_height(seated, 0.6, 0.5, None, k, bound)[0], True)
+        self.assertIs(seated_height(leaning, 0.6, 0.5, None, k, bound)[0], False)    # the larger head is forgiven
+        self.assertIs(seated_height(leaning, 0.6, 0.5, seated_head_cy_min=0.7)[0], True)   # the plain path is not
+        self.assertIs(seated_height(leaning, 0.6, 0.5, None, 0.0, 0.7)[0], True)    # k = 0: the height alone
+        walk = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": small, "main_user_settled": False}),
+                             (0.0, 0.9))
+        self.assertEqual(walk.of("head_settled"), [])
+        self.assertEqual(seated_height(walk, 0.6, 0.5, None, k, bound)[:3:2], (None, "head_not_settled"))
+        half = observe_scene(put(rows_of([(10, GONE)], extra={**base, "primary_box": small}), 0, 5,
+                                 main_user_settled=False), (0.0, 0.9))
+        self.assertEqual(seated_height(half, 0.6, 0.5, None, k, bound)[2], "too_few_rows")   # 4 of 10 settled
+        nobox = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": None}), (0.0, 0.9))
+        self.assertEqual(seated_height(nobox, 0.6, 0.5, None, k, bound)[2], "no_main_user_box")
+        self.assertEqual(seated_height(seated, 0.6, 0.5, None, k, None)[2], "no_main_user_face")  # one value: off
+        faced = observe_scene(rows_of(face(10), extra={**base, "face_in_primary": True, "face_cy": 0.5,
+                                                       "primary_box": small}), (0.0, 0.9))
+        self.assertIs(seated_height(faced, 0.6, 0.5, None, k, bound)[0], False)     # the face still decides first
+
     def test_face_approach_does_not_count_a_bowed_head(self):
         """A larger face while the head is pitched down beyond the camera's head-down boundary is bowing (a phone,
         the counter), not leaning in to read: the window is judged False (as the company-video check counted it);

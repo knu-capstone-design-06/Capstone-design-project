@@ -112,6 +112,12 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
                         above the bin before it). False: the track changed during the first approach (a walk-up, or the
                         head detector passing the main user on before anyone stood at the kiosk); the tag user_changed
                         does not count that as a change. A reacquisition or a stitch keeps the earlier track's state.
+  main_user_settled     on every row with a main-user track: whether that main user has settled at the kiosk (the
+                        Settle of main_user_prev_settled, on this user's own head-box heights: True from the first row
+                        after the first params.segment_s bin whose median height is not above the bin before it; the
+                        rows of that bin and before are False). A reacquisition or a stitch keeps the state; a new
+                        main user starts again at False. None on rows without a main-user track. seated_height's
+                        size-aware head path reads only the settled rows (situation.py).
   main_user_new_start_s, main_user_start_shift, main_user_start_size, main_user_stitched   on the same row, the track
                         break measured without appearance (StrongSORT's AFLink idea, Du et al. IEEE TMM 2023: link
                         tracklets from time and position only): the seconds from the earlier track's last head box to the
@@ -214,7 +220,8 @@ AID_FROM_HEAD, AID_FROM_CARRIED = "head", "carried"   # the values of aid_head_f
 CHANGE_COLUMNS = ("main_user_prev_track", "main_user_gap_s", "main_user_body_kept", "main_user_prev_h",
                   "main_user_new_h", "main_user_h_ratio", "main_user_new_was_role", "main_user_new_rel_dist",
                   "main_user_new_growth", "main_user_reacquired", "main_user_prev_settled", "main_user_new_start_s",
-                  "main_user_start_shift", "main_user_start_size", "main_user_stitched", "main_user_body_gap_s")
+                  "main_user_start_shift", "main_user_start_size", "main_user_stitched", "main_user_body_gap_s",
+                  "main_user_settled")
 PHONE_COLUMNS = ("phone_owner", "phone_at", "phone_score", "phone_box", "phone_count")
 OPTIONAL_COLUMNS = HEAD_COLUMNS + CHANGE_COLUMNS + AID_COLUMNS + AID_HEAD_COLUMNS + AID_CARRY_COLUMNS + PHONE_COLUMNS \
     + ("shoulder_cx", "shoulder_cy", "mouth_motion", "iod_ratio_user", "head_ratio_user", "dpitch_user_deg")
@@ -811,6 +818,8 @@ class MainUserChange:
             if h is not None:
                 self.last_h, self.last_box = h, box
                 self.settle.add(t, h)
+        if track is not None:                        # the current main user's own Settle, on every row of it
+            out["main_user_settled"] = self.settle.settled
         for other in boxes:                          # the other heads, against the main user of this frame
             k = _track_id(other.get("track"))
             if other.get("role") == "primary" or k is None:
