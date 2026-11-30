@@ -768,13 +768,30 @@ class SceneCueTests(unittest.TestCase):
 
     def test_the_head_down_gate_needs_the_share_of_the_window(self):
         """The head-down gate reads a pitch median only when it stands on face_visible_min of the window's frames, as
-        the boundary was calibrated: two bowed face rows before the landmarker loses the leaning face do not hide the
-        approach (True asks no share)."""
+        the boundary was calibrated: two bowed face rows among ten grown ones do not hide the approach. The size itself
+        asks the same share for True as for False: two grown face rows before the landmarker loses the face are
+        unknown (too_few_rows), not an approach."""
         from app.modules.vision.events import observe_scene
         from app.modules.vision.situation import face_approach
-        rows = rows_of(face(2), [(8, GONE)], extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": 30.0})
+        rows = put(rows_of(face(10), extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": None}), 0, 1,
+                   dpitch_user_deg=30.0)
         sc = observe_scene(rows, (0.0, 0.9))
         self.assertEqual(face_approach(sc, 1.2, 0.5, head_down_pitch_min=PITCH_TEST)[::2], (True, None))
+        rows = rows_of(face(2), [(8, GONE)], extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": 30.0})
+        sc = observe_scene(rows, (0.0, 0.9))
+        self.assertEqual(face_approach(sc, 1.2, 0.5, head_down_pitch_min=PITCH_TEST)[::2], (None, "too_few_rows"))
+
+    def test_a_few_large_face_rows_after_a_turn_back_are_not_an_approach(self):
+        """The same share for True as for False: a user turns back to the screen after looking away; the window holds
+        three face rows (the first after the face is found again reads 1.43) and seven rows without the face. That is
+        unknown (too_few_rows); aca10213 read it True because True asked no share. Seven face rows of ten at 1.43
+        are an approach."""
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.situation import face_approach
+        turn = rows_of([(7, GONE)], face(3), extra={**OPTIONAL, "iod_ratio_user": 1.43})
+        self.assertEqual(face_approach(observe_scene(turn, (0.0, 0.9)), 1.2, 0.5)[::2], (None, "too_few_rows"))
+        lean = rows_of([(3, GONE)], face(7), extra={**OPTIONAL, "iod_ratio_user": 1.43})
+        self.assertEqual(face_approach(observe_scene(lean, (0.0, 0.9)), 1.2, 0.5)[::2], (True, None))
 
     def test_change_evidence_reads_the_same_from_rows_csv_and_a_data_frame(self):
         """Track ids from rows.csv are text ('2') and a data frame gives NaN for an empty cell: the evidence carries
@@ -1243,7 +1260,7 @@ class SceneTagTests(unittest.TestCase):
         tags = self.tags(assess(few, few[-1]["t_s"], P, landmarker_num_faces=1, seated_face_cy_min=0.6,
                                 approach_ratio_min=1.2)[0])
         self.assertEqual((tags["seated_height"], tags["face_approach"]),
-                         ((UNKNOWN, "face_near"), (True, None)))    # the lean loses the face: no share asked
+                         ((UNKNOWN, "face_near"), (UNKNOWN, "too_few_rows")))   # True asks the share too
         lost = put(rows_of(face(10), extra={**OPTIONAL, "face_cy": None, "iod_ratio_user": None}), 0, 0,
                    face_cy=0.5, iod_ratio_user=1.0)                           # one face row, then the face is lost
         tags = self.tags(assess(lost, lost[-1]["t_s"], P, landmarker_num_faces=1, seated_face_cy_min=0.6,

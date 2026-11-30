@@ -9,7 +9,9 @@ of iod_ratio_start / dyaw_start_deg / dpitch_start_deg) -> the face values blank
 is someone else's (columns.FACE_VALUE_COLUMNS, face_in_primary False) -> shoulders, mouth_motion (its face run starts
 again on a row that starts a new user, events.starts_new_user) -> the main user's
 face size against the running reference (iod_ratio_user, columns.FaceSizeRef; it starts again with a new main-user
-track and a new touch-log session) -> the main user's head pitch against that user's first face after the same
+track and a new touch-log session, a later main user of the session from its own press, and a walk-up found by a size
+reference starts every reference of the user again) -> the main user's head pitch against that user's first face
+after the same
 anchors (dpitch_user_deg, columns.PitchRef; the gate of face_approach reads it) -> touch counts since the previous row (touch.py). Each part that is not
 available (no ONNX model, blendshapes off, no touch log) leaves its columns blank or absent, so the events layer treats
 the cue as missing ('모름'), never as 'absent'.
@@ -176,10 +178,21 @@ class FrameChain:
         face_seen = row.get("face_state") == SEEN and row.get("face_in_primary") is not False
         scores = inf.blendshapes if (self.blendshapes and face_seen and inf is not None) else None
         row["mouth_motion"] = self.mouth.update(t, scores)
-        row["iod_ratio_user"] = self.size_ref.update(row, self._pressed(t), self.timeline is not None)
-        row["dpitch_user_deg"] = self.pitch_ref.update(row, self._pressed(t))
+        logged = self.timeline is not None                  # a touch log: the press anchors the references
+        pressed, press_t = self._pressed(t)
+        # Both size references are asked before the pitch is read, so that a walk-up found by either one (a new user,
+        # columns.FaceSizeRef) starts every reference of the user again before the row's three values are written.
+        row["iod_ratio_user"] = self.size_ref.update(row, pressed, logged, press_t)
+        if self.size_ref.walked_up:
+            self.head_ref.new_user(row)
+            self.pitch_ref.new_user(row)
         if self.heads is not None:
-            row["head_ratio_user"] = self.head_ref.update(row, self._pressed(t), self.timeline is not None)
+            row["head_ratio_user"] = self.head_ref.update(row, pressed, logged, press_t)
+            if self.head_ref.walked_up:                     # found by the head box after the face size was read
+                self.size_ref.new_user(row)                 # against the earlier user: read again as the new user's
+                self.pitch_ref.new_user(row)
+                row["iod_ratio_user"] = self.size_ref.update(row, pressed, logged, press_t)
+        row["dpitch_user_deg"] = self.pitch_ref.update(row, pressed, logged, press_t)
         if self.timeline is not None:
             counts = self.timeline.counts(self.prev_t, t)
             row["tap_count"] = None if counts is None else counts["tap_count"]
@@ -189,13 +202,15 @@ class FrameChain:
         row["cpu_ms_chain"] = (time.process_time() - cpu0) * 1000.0
         return row
 
-    def _pressed(self, t: float) -> bool:
-        """Whether the face-size reference collects at t: always without a touch log; with one, once the touch-log
-        session at t has had a press (its first press anchors the reference, so walking up is left out)."""
+    def _pressed(self, t: float) -> tuple:
+        """(whether the user references collect at t, the latest press at t). Without a touch log (True, None); with
+        one, they collect once the touch-log session at t has had a press (its first press anchors the reference, so
+        walking up is left out), and the press time lets a later main user of the session wait for its own press
+        (columns._UserAnchor)."""
         if self.timeline is None:
-            return True
+            return True, None
         press, since = self.timeline.last_press(t), self.timeline.session_since(t)
-        return press is not None and (since is None or press >= since)
+        return press is not None and (since is None or press >= since), press
 
 
 # --- why a window is 'unknown' (mirrors the rules of situation.py; tests check it against assess) ------------------

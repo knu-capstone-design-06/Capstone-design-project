@@ -810,6 +810,188 @@ class ColumnsTests(unittest.TestCase):
         self.assertIsNone(ref.update(row(80.0)))
         self.assertEqual(ref.update(row(80.0)), 1.0)
 
+    def test_a_new_main_user_waits_for_its_own_press(self):
+        """One user per reference: the reference belongs to one user and starts at that user's press. A (track 1)
+        pressed at 0.5 s; B (track 2, a new main user) walks up inside the same pressed session: its rows are neither
+        compared nor collected until
+        a press at or after its start (7.0 s), then it has its own reference. A press of A's that comes before B's start
+        does not open B's reference. The session's first track keeps the session's press (a press before the track
+        started counts, as before); without a touch log (no press anchor) B is compared from its own track start, as
+        before. The head-box reference and the pitch reference follow the same anchor."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def row(t, track, iod, **kw):
+            return {"t_s": t, "face_state": SEEN, "iod_px": iod, "primary_track": track, "pitch_deg": iod - 40.0,
+                    "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 200.0), **kw}
+        a = [row(1.0 + 0.1 * k, 1, 40.0) for k in range(20)]                 # track 1 starts after the press at 0.5 s
+        walk = [row(4.5 + 0.1 * k, 2, 20.0 + 2.0 * k) for k in range(16)]     # B: 20 .. 50 px
+        b = [row(7.0 + 0.1 * k, 2, 50.0) for k in range(5)]
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in a]
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)               # the session's first user: as before
+            self.assertEqual([ref.update(r, True, True, 0.5) for r in walk], [None] * 16, cls.__name__)
+            self.assertEqual((ref.n, ref.since), (0, 4.5), cls.__name__)       # the walk-up is not collected
+            self.assertEqual([ref.update(r, True, True, 7.0) for r in b], [None, 1.0, 1.0, 1.0, 1.0], cls.__name__)
+            old = cls(near_min=1.2)                                            # no touch log: from the track start
+            for r in a + walk:
+                last = old.update(r)
+            self.assertGreater(last, 1.2, cls.__name__)
+        pitch = PitchRef()
+        [pitch.update(r, True, True, 0.5) for r in a]
+        self.assertEqual([pitch.update(r, True, True, 0.5) for r in walk[:3]], [None] * 3)
+        self.assertEqual([pitch.update(r, True, True, 7.0) for r in b[:2]], [0.0, 0.0])   # B's level at its press
+
+    def test_the_base_is_the_size_at_which_the_user_stands(self):
+        """The settle gate: the press comes while the user is still coming in (eyes 60 to 90 px, main_user_settled
+        False); those rows are neither compared nor collected, and the base is the size at which the user stands
+        (90 px from the first settled row). 62fd991 / aca10213 took the walk-in size after the press as the base and
+        read the user standing at the kiosk as an approach (90 / 60). The head-box reference and the pitch reference
+        take the same rows. A row without main_user_settled (no head detector) is read as before."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def row(t, iod, settled, pitch=0.0):
+            return {"t_s": t, "face_state": SEEN, "iod_px": iod, "primary_track": 1, "main_user_settled": settled,
+                    "pitch_deg": pitch, "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 300.0)}
+        walk = [row(1.0 + 0.1 * k, 60.0 + 2.0 * k, False, 10.0) for k in range(15)]   # 60 .. 88 px, looking up
+        stand = [row(2.5 + 0.1 * k, 90.0, True) for k in range(10)]
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.08)
+            self.assertEqual([ref.update(r, True, True, 0.9) for r in walk], [None] * 15, cls.__name__)
+            self.assertEqual(ref.n, 0, cls.__name__)
+            got = [ref.update(r, True, True, 0.9) for r in stand]
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)               # standing reads 1, not 1.5
+            self.assertAlmostEqual(ref.update(row(3.5, 100.0, "True"), True, True, 0.9), 100.0 / 90.0,
+                                   msg=cls.__name__)                           # rows.csv text; a lean still reads
+        pitch = PitchRef()
+        self.assertEqual([pitch.update(r, True, True, 0.9) for r in walk], [None] * 15)
+        self.assertEqual(pitch.update(stand[0], True, True, 0.9), 0.0)        # the level standing, not looking up
+        self.assertEqual(pitch.update(row(2.6, 90.0, True, 25.0), True, True, 0.9), 25.0)
+        plain = FaceSizeRef(near_min=1.08)                                     # no column: the gate cannot apply
+        got = [plain.update({k: v for k, v in r.items() if k != "main_user_settled"}, True, True, 0.9) for r in walk]
+        self.assertEqual(got[:2], [None, 1.0 + 1 / 30])
+
+    def test_the_bin_that_settled_the_user_seeds_the_reference(self):
+        """The settle gate with real settling (MainUserChange's Settle on the head-box height, 1-s bins), not supplied
+        flags: the head box grows over 0-1 s and 1-2 s and stops in 2-3 s, so the user stands from 3.0 s, where
+        main_user_settle_from_s says 2.0. On that first settled row the size references first take the rows of the
+        bin 2-3 s (eyes 50 and 56 px, 12 % apart: kept out of each other row by row, not as one batch), not the
+        walk-up rows before it (30 to 49 px); the user leans in on exactly that row (eyes 67.2 px, head box 1.25
+        times), and it reads as a lean against the bin (kept out of the reference) instead of becoming the base. The
+        same with the cells as rows.csv gives them back (text, blank cells)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange
+
+        def height(k):                                     # head-box height, 10 rows per second
+            if k < 10:
+                return 0.20 + 0.01 * k                     # 0-1 s: walking up (median 0.245)
+            if k < 20:
+                return min(0.30 + 0.01 * (k - 10), 0.35)   # 1-2 s: still growing (median 0.345)
+            return 0.34 if k < 30 else 0.425               # 2-3 s: not above 0.345, settled at 3.0 s; then a lean
+
+        def iod(k):
+            return 30.0 + k if k < 20 else (50.0 if k % 2 == 0 else 56.0) if k < 30 else 67.2   # 67.2 = 1.2 x 56
+        change, rows = MainUserChange(segment_s=1.0), []
+        for k in range(40):
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "iod_px": iod(k),
+                   "primary_track": 1, "primary_box": (0.4, 0.2, 0.6, 0.2 + height(k)), "body_state": SEEN,
+                   "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        self.assertEqual([r["main_user_settled"] for r in rows].index(True), 30)
+        self.assertEqual([r["main_user_settle_from_s"] for r in rows[::10]], [0.0, 1.0, 2.0, 2.0])
+
+        def cell(v):
+            return "" if v is None else str(v)
+        text = [dict(r, t_s=cell(r["t_s"]), main_user_settled=cell(r["main_user_settled"]),
+                     main_user_settle_from_s=cell(r["main_user_settle_from_s"]),
+                     primary_box=";".join(str(x) for x in r["primary_box"])) for r in rows]
+        for given in (rows, text):
+            face, head = FaceSizeRef(near_min=1.08), HeadSizeRef(near_min=1.08)
+            got = [(face.update(r, True, True, 0.5), head.update(r, True, True, 0.5)) for r in given]
+            self.assertEqual(got[:30], [(None, None)] * 30)
+            # eyes against 56 px (the upper half of the bin alone) and the head box against 0.34
+            self.assertEqual([tuple(None if v is None else round(v, 6) for v in q) for q in got[30:]],
+                             [(1.2, 1.25)] * 10)
+
+    def test_the_pitch_level_is_the_median_of_the_settling_bin(self):
+        """The pitch level is the median pitch of the user's eligible rows of the bin that settled the user: the head box
+        stays the same (the bin 1-2 s settles the user at 2.0 s), the press is at 0.5 s, the head looks up 10 deg while
+        coming in and moves within the bin (5, -3, 9, 1, 7, 2, 8, 3, 6, 4 deg: median 4.5, unlike its first 5, last 4,
+        smallest -3 and largest 9), then holds 10 deg. The level is 4.5 and the later rows read 5.5."""
+        from app.modules.vision.columns import MainUserChange, PitchRef
+        in_bin = (5.0, -3.0, 9.0, 1.0, 7.0, 2.0, 8.0, 3.0, 6.0, 4.0)
+        change, level, got = MainUserChange(segment_s=1.0), PitchRef(), []
+        for k in range(40):
+            pitch = -10.0 if k < 10 else in_bin[k - 10] if k < 20 else 10.0
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "pitch_deg": pitch, "primary_track": 1,
+                   "primary_box": (0.4, 0.2, 0.6, 0.54), "body_state": SEEN, "head_boxes": []}
+            row.update(change.update(row))
+            got.append(level.update(row, True, True, 0.5))
+        self.assertEqual(got[:20], [None] * 20)            # not standing yet
+        self.assertEqual(level.ref, 4.5)
+        self.assertEqual(got[20:], [5.5] * 20)
+
+    def test_the_settling_bin_forms_the_reference_as_one_batch(self):
+        """No row of the bin that settled the user is kept out against an earlier row of the same bin: the head box
+        stays 0.34 high except one 0.28 box at 1.0 s, and the eyes are 40 px except one 30 px row at 1.0 s (the user
+        turning), so the bin 1-2 s settles the user at 2.0 s. Taken as one batch, the bin gives the references 40 px
+        and 0.34, and the user standing still reads 1.0; taken row by row with the keep-out, the first small row would
+        be the reference and every later row would stay out (40 / 30 = 1.33 and 0.34 / 0.28 = 1.21, above 1.2)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange
+        change, rows = MainUserChange(segment_s=1.0), []
+        for k in range(40):
+            iod, h = (30.0, 0.28) if k == 10 else (40.0, 0.34)
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "iod_px": iod, "primary_track": 1,
+                   "primary_box": (0.4, 0.2, 0.6, 0.2 + h), "body_state": SEEN, "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        self.assertEqual(([r["main_user_settled"] for r in rows].index(True), rows[20]["main_user_settle_from_s"]),
+                         (20, 1.0))
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in rows]
+            self.assertEqual([None if q is None else round(q, 6) for q in got[20:]], [1.0] * 20, cls.__name__)
+
+    def test_a_smaller_face_that_grows_after_a_loss_is_a_new_user(self):
+        """The walk-up rule: the reference is kept (the same track goes on, or a reacquisition in the same place)
+        while A leaves and B walks up. B's face comes back after the main user's face was lost for longer than
+        max_gap_s, smaller than the reference beyond 1 / near_min, and grows past near_min before any press: that row starts the
+        reference again as for a new user (walked_up), and B waits for its own press. The same user who comes back
+        smaller (a turn) and presses before leaning in keeps the reference and its lean."""
+        from app.modules.vision.columns import FaceSizeRef
+
+        def row(t, iod, track=1, **kw):
+            return {"t_s": round(t, 4), "face_state": SEEN if iod else NOT_SEEN, "iod_px": iod,
+                    "primary_track": track, **kw}
+        a = [row(0.1 * k, 40.0) for k in range(30)]
+        gone = [row(3.0 + 0.1 * k, None) for k in range(15)]                  # 1.5 s without the main user's face
+        for keep in ({}, {"main_user_reacquired": True}):                     # the track goes on; a reacquisition
+            ref = FaceSizeRef(near_min=1.2, max_gap_s=1.0)
+            [ref.update(r, True, True, 0.5) for r in a + gone]
+            track = 2 if keep else 1
+            walk = [row(4.5, 24.0, track, **keep)] + [row(4.5 + 0.1 * k, 24.0 + 2.0 * k, track) for k in range(1, 14)]
+            got = [ref.update(walk[0], True, True, 0.5)]
+            self.assertAlmostEqual(got[0], 0.6, msg=keep)                     # smaller than 1 / 1.2: marked
+            self.assertEqual(ref.small_t, 4.5)
+            got += [ref.update(r, True, True, 0.5) for r in walk[1:]]
+            k = next(i for i, r in enumerate(walk) if r["iod_px"] / 40.0 > 1.2)
+            self.assertTrue(all(q is not None and q <= 1.2 for q in got[:k]), keep)
+            self.assertEqual(got[k:], [None] * (len(walk) - k), keep)        # grown past 1.2: a new user, waiting
+            self.assertEqual(ref.since, walk[k]["t_s"])
+            self.assertEqual([ref.update(row(7.0 + 0.1 * j, 50.0, track), True, True, 7.0) for j in range(3)],
+                             [None, 1.0, 1.0])
+        same = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                       # the same user, back smaller, presses
+        [same.update(r, True, True, 0.5) for r in a + gone]
+        self.assertAlmostEqual(same.update(row(4.5, 30.0), True, True, 0.5), 0.75)
+        self.assertAlmostEqual(same.update(row(4.6, 40.0), True, True, 4.6), 1.0)   # the press ends the mark
+        self.assertAlmostEqual(same.update(row(5.0, 52.0), True, True, 4.6), 1.3)   # then a lean is a lean
+        short = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                      # a loss of 0.5 s is no loss
+        [short.update(r, True, True, 0.5) for r in a + gone[:5]]
+        self.assertAlmostEqual(short.update(row(3.5, 24.0), True, True, 0.5), 0.6)
+        self.assertIsNone(short.small_t)
+        nolog = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                      # no touch log: no walk-up rule
+        [nolog.update(r) for r in a + gone]
+        self.assertIsNotNone([nolog.update(r) for r in [row(4.5, 24.0)] + [row(4.6 + 0.1 * j, 52.0) for j in range(3)]][-1])
+        self.assertIsNone(nolog.small_t)
+
     def test_head_pitch_reference_is_the_main_users_own_first_face(self):
         """dpitch_user_deg: pitch against the same main user's first face after the anchor. User A walks in looking up
         (-15 deg); user B, a new main-user track in the same session, operates level (+10 deg) and reads 0, not 25.
@@ -1032,6 +1214,108 @@ class ColumnsTests(unittest.TestCase):
         self.assertIsNone(ref.update({**row, "primary_track": 2, "iod_px": 44.0, "main_user_stitched": True}))
         self.assertAlmostEqual(ref.update({**row, "primary_track": 3, "iod_px": 48.4, "main_user_reacquired": True}),
                                1.1)                                # the reference 44 px of track 2 is kept
+
+    def test_a_stitch_keeps_the_press_the_same_customer_made(self):
+        """With a touch log: a stitched break is the same customer (main_user_stitched), so the size references start
+        their values again on the new track but keep the press that customer already made; the customer is compared
+        again without a second press and a later lean reads. This holds for the session's first user (since None, the
+        session's press) and for a later user who pressed after its own start. Any other new track that is not
+        reacquired waits for its own press, a swap before the earlier user settled (main_user_prev_settled False)
+        included: that swap is no counted change, but no evidence of the same customer either. The pitch reference
+        keeps its level through the stitch."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def r6(values):
+            return [None if q is None else round(q, 6) for q in values]
+
+        def row(t, track, iod, pitch=0.0, **kw):
+            return {"t_s": round(t, 4), "face_state": SEEN, "iod_px": iod, "primary_track": track, "pitch_deg": pitch,
+                    "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 200.0), **kw}
+        change = {"main_user_prev_track": 1, "main_user_reacquired": False, "main_user_prev_settled": True,
+                  "main_user_stitched": False}
+        a = [row(1.0 + 0.1 * k, 1, 40.0) for k in range(20)]           # the press at 0.5 s anchors track 1
+        for cls in (FaceSizeRef, HeadSizeRef):
+            for marks in ({"main_user_stitched": True}, {"main_user_stitched": "True"}):
+                ref = cls(near_min=1.2)
+                [ref.update(r, True, True, 0.5) for r in a]
+                after = [row(3.0, 2, 44.0, **{**change, **marks})] + [row(3.0 + 0.1 * k, 2, 44.0) for k in range(1, 10)]
+                got = r6(ref.update(r, True, True, 0.5) for r in after)
+                self.assertEqual(got[:2], [None, 1.0], (cls.__name__, marks))   # starts again, no second press
+                self.assertIsNone(ref.since)
+                self.assertAlmostEqual(ref.update(row(4.0, 2, 57.2), True, True, 0.5), 1.3, msg=(cls.__name__, marks))
+            for marks in ({}, {"main_user_prev_settled": False}, {"main_user_prev_settled": "False"}):
+                new = cls(near_min=1.2)                                 # a new customer: waits for its own press
+                [new.update(r, True, True, 0.5) for r in a]
+                got = [new.update(row(3.0 + 0.1 * k, 2, 44.0, **({**change, **marks} if k == 0 else {})), True, True,
+                                  0.5) for k in range(10)]
+                self.assertEqual((got, new.since), ([None] * 10, 3.0), (cls.__name__, marks))
+            later = cls(near_min=1.2)                                   # B started at 3.0 s and pressed at 5.0 s
+            [later.update(r, True, True, 0.5) for r in a]
+            [later.update(row(3.0 + 0.1 * k, 2, 44.0, **(change if k == 0 else {})), True, True, 0.5) for k in range(20)]
+            got = r6(later.update(row(5.0 + 0.1 * k, 2, 44.0), True, True, 5.0) for k in range(5))
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)
+            stitched = {**change, "main_user_prev_track": 2, "main_user_stitched": True}
+            got = r6(later.update(row(6.0 + 0.1 * k, 3, 44.0, **(stitched if k == 0 else {})), True, True, 5.0)
+                     for k in range(3))
+            self.assertEqual((got, later.since), ([None, 1.0, 1.0], 3.0), cls.__name__)   # B's press still holds
+        for marks, want in (({"main_user_stitched": True}, [5.0, 9.0]), ({"main_user_prev_settled": False}, [None] * 2)):
+            pitch = PitchRef()
+            [pitch.update(r, True, True, 0.5) for r in a]
+            got = [pitch.update(row(3.0, 2, 44.0, 5.0, **{**change, **marks}), True, True, 0.5),
+                   pitch.update(row(3.1, 2, 44.0, 9.0), True, True, 0.5)]
+            self.assertEqual(got, want, marks)                          # the level kept, or a new user waiting
+
+    def test_an_early_swap_to_another_customer_waits_for_that_customers_press(self):
+        """Real change marks (MainUserChange): A appears at 0.0 s, presses at 0.4 s and is gone after 0.5 s, before A
+        settled; B starts a track elsewhere at 1.6 s (main_user_prev_settled False, neither reacquired nor stitched)
+        and stands without pressing. The swap is no counted change, but B is another customer: B's three references
+        stay unknown, waiting for a press at or after 1.6 s."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange, PitchRef
+        here, there = (0.40, 0.20, 0.60, 0.50), (0.05, 0.25, 0.25, 0.55)
+        change = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0, shift_max=1.0, size_max=0.3)
+        rows = []
+        for k in range(46):
+            t = round(0.1 * k, 4)
+            track, box = (1, here) if t <= 0.5 else (None, None) if t < 1.6 else (2, there)
+            seen = SEEN if track else NOT_SEEN
+            row = {"t_s": t, "face_state": seen, "iod_px": 40.0 if track else None, "pitch_deg": 0.0 if track else None,
+                   "primary_track": track, "primary_box": box, "body_state": seen, "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        (swap,) = [r for r in rows if r["main_user_prev_track"] is not None]
+        self.assertEqual((swap["t_s"], swap["main_user_prev_settled"], swap["main_user_reacquired"],
+                          swap["main_user_stitched"]), (1.6, False, False, False))
+        self.assertIs(rows[-1]["main_user_settled"], True)             # B stands from 3.6 s
+        refs = (FaceSizeRef(near_min=1.2), HeadSizeRef(near_min=1.2), PitchRef())
+        got = [[ref.update(r, True, True, 0.4) for ref in refs] for r in rows]
+        self.assertEqual(got[16:], [[None] * 3] * 30)
+
+    def test_held_rows_of_an_earlier_customer_never_seed_a_reacquired_track(self):
+        """A (head box 0.30 high, eyes 40 px) presses at 0.5 s and is gone after 1.1 s, before A settled; a body stays
+        in view. B appears at 2.2 s in an overlapping box 0.40 high (IoU 0.75: reacquired) with eyes 52 px. Closing
+        A's open bin settles the track on B's first row, but A's held rows of that bin (1.0-1.1 s) are dropped at the
+        new track: B's reference comes from B's own rows (B reads 1.0, not 52 / 40 = 1.3 kept out for good), and B's
+        pitch level is B's own first face row (A looked 10 deg down, B looks level)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange, PitchRef
+        a_box, b_box = (0.40, 0.20, 0.60, 0.50), (0.40, 0.20, 0.60, 0.60)
+        change = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0)
+        rows = []
+        for k in range(35):
+            t = round(0.1 * k, 4)
+            track, box, iod = (1, a_box, 40.0) if t <= 1.1 else (None, None, None) if t < 2.2 else (2, b_box, 52.0)
+            row = {"t_s": t, "face_state": SEEN if iod else NOT_SEEN, "iod_px": iod, "primary_track": track,
+                   "primary_box": box, "body_state": SEEN, "body_unseen_s": 0.0, "head_boxes": [],
+                   "pitch_deg": None if iod is None else 10.0 if track == 1 else 0.0}
+            rows.append({**row, **change.update(row)})
+        b = next(i for i, r in enumerate(rows) if r["primary_track"] == 2)
+        self.assertEqual((rows[b]["main_user_reacquired"], rows[b]["main_user_settled"],
+                          rows[b]["main_user_settle_from_s"]), (True, True, 1.0))
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in rows]
+            self.assertEqual([None if q is None else round(q, 6) for q in got[b:]], [None] + [1.0] * (len(rows) - b - 1),
+                             cls.__name__)
+        level = PitchRef()
+        self.assertEqual([level.update(r, True, True, 0.5) for r in rows][b:], [0.0] * (len(rows) - b))
 
     def test_a_reacquisition_allows_body_dropouts_up_to_the_track_gap(self):
         """The place stood empty only when nothing of the user (head box or body) was seen for longer than
@@ -1436,27 +1720,32 @@ class ColumnsTests(unittest.TestCase):
         from app.modules.vision.tools.companion_eval import fill_scene_columns
         old = [{"t_s": t, "face_state": SEEN, "iod_px": 40.0, "primary_track": k, "primary_box": box,
                 "body_state": SEEN, "pitch_deg": p}
-               for t, k, box, p in ((0.0, "1", (0, 0, 1, 1), 5.0), (0.1, "1", (0, 0, 1, 1), 8.0),
-                                    (0.2, "2", (0.8, 0, 1, 1), 9.0))]             # elsewhere: a new user
+               for t, k, box, p in ((0.0, "1", (0, 0, 1, 1), 5.0), (1.0, "1", (0, 0, 1, 1), 5.0),
+                                    (2.0, "1", (0, 0, 1, 1), 5.0), (2.1, "1", (0, 0, 1, 1), 8.0),
+                                    (2.2, "2", (0.8, 0, 1, 1), 9.0))]             # elsewhere: a new user
         fill_scene_columns(old)
-        self.assertEqual([r["iod_ratio_user"] for r in old], [None, 1.0, None])   # the new track starts again
-        self.assertEqual([r["head_ratio_user"] for r in old], [None, 1.0, None])
-        self.assertEqual([r["dpitch_user_deg"] for r in old], [0.0, 3.0, 0.0])
-        self.assertEqual(old[2]["main_user_prev_track"], 1)
+        self.assertEqual([r["main_user_settled"] for r in old], [False, False, True, True, False])
+        self.assertEqual([r["main_user_settle_from_s"] for r in old], [0.0, 1.0, 1.0, 1.0, 2.2])
+        # the first settled row (2.0 s) is compared against the row of the bin that settled the user (1.0 s);
+        # the new track starts again
+        self.assertEqual([r["iod_ratio_user"] for r in old], [None, None, 1.0, 1.0, None])
+        self.assertEqual([r["head_ratio_user"] for r in old], [None, None, 1.0, 1.0, None])
+        self.assertEqual([r["dpitch_user_deg"] for r in old], [None, None, 0.0, 3.0, None])
+        self.assertEqual(old[4]["main_user_prev_track"], 1)
         strict = [{k: v for k, v in r.items() if k not in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg")
                    and not k.startswith("main_user_")} for r in old]
         fill_scene_columns(strict, PilotParams(track_iou_min=0.1))       # the bundle's chain values are used
-        self.assertIs(strict[2]["main_user_reacquired"], True)            # IoU 0.2 passes 0.1
+        self.assertIs(strict[4]["main_user_reacquired"], True)            # IoU 0.2 passes 0.1
         stitch_columns = ("main_user_new_start_s", "main_user_start_shift", "main_user_start_size",
                           "main_user_stitched", "main_user_body_gap_s")
         stale = [{k: v for k, v in r.items() if k not in stitch_columns} for r in old]   # rows.csv before them
         fill_scene_columns(stale, PilotParams(stitch_shift_max=0.1, stitch_size_max=0.1))
-        self.assertIs(stale[2]["main_user_stitched"], False)              # written again: 0.4 box widths away
+        self.assertIs(stale[4]["main_user_stitched"], False)              # written again: 0.4 box widths away
         new = [dict(r, iod_ratio_user=1.7, head_ratio_user=1.6, dpitch_user_deg=30.0, main_user_prev_track=None)
                for r in old]
         fill_scene_columns(new)
         self.assertEqual([(r["iod_ratio_user"], r["head_ratio_user"], r["dpitch_user_deg"]) for r in new],
-                         [(1.7, 1.6, 30.0)] * 3)                                   # recorded values stay
+                         [(1.7, 1.6, 30.0)] * 5)                                   # recorded values stay
         self.assertTrue(all(r["main_user_prev_track"] is None for r in new))
 
     def test_calibration_tool_takes_mean_plus_two_sd_of_window_medians(self):
@@ -1732,11 +2021,13 @@ class ColumnsTests(unittest.TestCase):
             w = csv.writer(f)
             w.writerow(["frame_idx", "t_s", "face_state", "body_state", "pitch_deg", "primary_track", "primary_box",
                         "main_user_prev_track"])
-            for i, pitch in enumerate((4.0, 4.0, 9.0)):
-                w.writerow([i, round(i * DT, 6), SEEN, SEEN, pitch, 1, "0.40;0.30;0.60;0.50", ""])
+            for i, (t, pitch) in enumerate(((0.0, 4.0), (1.0, 4.0), (2.0, 4.0), (2.1, 4.0), (2.2, 9.0))):
+                w.writerow([i, t, SEEN, SEEN, pitch, 1, "0.40;0.30;0.60;0.50", ""])
         rows = read_rows(path)
-        self.assertEqual([r["head_ratio_user"] for r in rows], [None, 1.0, 1.0])
-        self.assertEqual([r["dpitch_user_deg"] for r in rows], [0.0, 0.0, 5.0])
+        self.assertEqual([r["main_user_settled"] for r in rows], [False, False, True, True, True])   # 2 segments
+        self.assertEqual([r["head_ratio_user"] for r in rows], [None, None, 1.0, 1.0, 1.0])     # from standing on,
+                                                                                    # with the bin that settled it
+        self.assertEqual([r["dpitch_user_deg"] for r in rows], [None, None, 0.0, 0.0, 5.0])
         self.assertTrue(all("main_user_stitched" in r for r in rows))   # the change columns written again
 
     def test_add_face_size_ratio_fills_recorded_rows_in_time_order(self):
@@ -2824,22 +3115,28 @@ class FrameChainTests(unittest.TestCase):
         folder = tempfile.mkdtemp()
         video = os.path.join(folder, "take.mp4")
         tl = load_timeline(touch_log(folder, MENU_EVENTS, video), video)   # first press at 0.5 s
-        with_log = FrameChain(FakeModels([fake_inference() for _ in range(8)]), PilotParams(), FakeHeads(), None, tl)
-        got = [with_log.process(f)["iod_ratio_user"] for f in frames(8)]
+        with_log = FrameChain(FakeModels([fake_inference() for _ in range(23)]), PilotParams(), FakeHeads(), None, tl)
+        rows = [with_log.process(f) for f in frames(23)]
+        got = [r["iod_ratio_user"] for r in rows]
         self.assertEqual(got[:6], [None] * 6)        # walking up (before the press), then the press row: no reference
-        self.assertAlmostEqual(got[6], 1.0)
-        without = FrameChain(FakeModels([fake_inference() for _ in range(3)]), PilotParams(), FakeHeads())
-        rows = [without.process(f) for f in frames(3)]
-        self.assertIsNone(rows[0]["iod_ratio_user"])  # no touch log: from the main-user track's first face row
-        self.assertAlmostEqual(rows[1]["iod_ratio_user"], 1.0)
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])   # two segment_s bins
+        self.assertEqual(got[6:20], [None] * 14)     # after the press, until the user stands (settled at 2.0 s)
+        self.assertAlmostEqual(got[20], 1.0)         # the first settled row, against the bin that settled it (1-2 s)
+        self.assertAlmostEqual(got[21], 1.0)
+        without = FrameChain(FakeModels([fake_inference() for _ in range(23)]), PilotParams(), FakeHeads())
+        rows = [without.process(f) for f in frames(23)]
+        self.assertEqual([r["iod_ratio_user"] for r in rows[:20]], [None] * 20)   # no touch log: from the first
+        self.assertAlmostEqual(rows[20]["iod_ratio_user"], 1.0)                    # row the user stands at, against
+        self.assertAlmostEqual(rows[21]["iod_ratio_user"], 1.0)                    # the bin that settled it
         self.assertTrue(all(r["main_user_prev_track"] is None for r in rows))   # one main-user track: no change
         no_heads = FrameChain(FakeModels([fake_inference()]), PilotParams()).process(frames(1)[0])
         self.assertNotIn("main_user_prev_track", no_heads)                      # no head detector: column absent
 
     def test_the_head_pitch_reference_follows_the_main_user_and_the_press(self):
-        """dpitch_user_deg in the chain: with a touch log None before the session's first press, then pitch against
-        the first main-user face after it (the walk-up rows look 10 deg up); a new touch-log session without a press
-        yet is None again. Without a touch log (live.py) it is written from the main-user track's first face."""
+        """dpitch_user_deg in the chain: with a touch log None before the session's first press and until the user
+        stands (main_user_settled, 2.0 s here), then pitch against the first main-user face from there (the walk-up
+        rows look 10 deg up); a new touch-log session without a press yet is None again. Without a touch log (live.py)
+        it is written from the first face of the main user standing at the kiosk."""
         from app.modules.vision.chain import FrameChain
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -2855,14 +3152,15 @@ class FrameChainTests(unittest.TestCase):
         schedule = [pitched(-10.0 if k < 5 else 0.0 if k < 82 else 7.0) for k in range(86)]
         chain = FrameChain(FakeModels(schedule), PilotParams(), FakeHeads(), None, tl)
         got = [chain.process(f)["dpitch_user_deg"] for f in frames(86)]
-        self.assertEqual(got[:5], [None] * 5)                                  # walking up, before the press
-        self.assertAlmostEqual(got[5], 0.0)
+        self.assertEqual(got[:20], [None] * 20)                                # walking up, the press, settling
+        self.assertAlmostEqual(got[20], 0.0)
         self.assertAlmostEqual(got[80], 0.0)
         self.assertEqual(got[81:], [None] * 5)                                 # s2 from 8.1 s: waits for its press
-        live = FrameChain(FakeModels([pitched(-10.0), pitched(0.0)]), PilotParams(), FakeHeads())
-        got = [live.process(f)["dpitch_user_deg"] for f in frames(2)]
-        self.assertAlmostEqual(got[0], 0.0)
-        self.assertAlmostEqual(got[1], 10.0)
+        live = FrameChain(FakeModels([pitched(-10.0)] * 21 + [pitched(0.0)]), PilotParams(), FakeHeads())
+        got = [live.process(f)["dpitch_user_deg"] for f in frames(22)]
+        self.assertEqual(got[:20], [None] * 20)                                # not standing yet
+        self.assertAlmostEqual(got[20], 0.0)
+        self.assertAlmostEqual(got[21], 10.0)
         press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
         events = [(-1000, "session_start", "menu", None), (500, "pointer_start", "menu", press),
                   (2900, "session_end", "menu", {"reason": "server_session_change"}),
@@ -2876,8 +3174,9 @@ class FrameChainTests(unittest.TestCase):
         self.assertAlmostEqual(got[35], 0.0)                 # the next session's user against its own first face
 
     def test_the_head_size_reference_in_the_chain(self):
-        """head_ratio_user as FrameChain writes it with a touch log: from the session's first press, a lean of the head
-        box kept out of the reference (head_approach_ratio_min), and a new touch-log session starts it again."""
+        """head_ratio_user as FrameChain writes it with a touch log: from the session's first press once the user
+        stands (main_user_settled, 2.0 s here), a lean of the head box kept out of the reference
+        (head_approach_ratio_min), and a new touch-log session starts it again (its user stands from 7.0 s)."""
         from app.modules.vision.chain import FrameChain
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -2890,15 +3189,109 @@ class FrameChainTests(unittest.TestCase):
                   (5000, "screen_enter", "menu", None, "s2"), (5200, "pointer_start", "menu", press, "s2")]
         tl = load_timeline(touch_log(folder, events, video), video)
         normal, tall = [0.38, 0.22, 0.62, 0.58], [0.38, 0.22, 0.62, 0.72]      # heights 0.36 and 0.50
-        boxes = [normal] * 15 + [tall] * 20 + [normal] * 15 + [tall] * 10        # s2 from frame 50: a taller head
-        chain = FrameChain(FakeModels([fake_inference() for _ in range(60)]), PilotParams(head_approach_ratio_min=1.2),
+        boxes = [normal] * 30 + [tall] * 50                       # a lean from 3.0 s; s2 from frame 50: a taller head
+        chain = FrameChain(FakeModels([fake_inference() for _ in range(80)]), PilotParams(head_approach_ratio_min=1.2),
                            ScheduledHeads(boxes), None, tl)
-        got = [chain.process(f)["head_ratio_user"] for f in frames(60)]
-        self.assertEqual(got[:6], [None] * 6)                     # before the press, and the press row itself
-        self.assertAlmostEqual(got[14], 1.0)
-        self.assertAlmostEqual(got[34], 0.50 / 0.36)              # twenty lean rows later: kept out of the reference
-        self.assertIsNone(got[52])                                # s2's first press starts it again
-        self.assertAlmostEqual(got[59], 1.0)
+        got = [chain.process(f)["head_ratio_user"] for f in frames(80)]
+        self.assertEqual(got[:20], [None] * 20)                   # before the press, then until the user stands
+        self.assertAlmostEqual(got[20], 1.0)                      # against the bin that settled the user (1-2 s)
+        self.assertAlmostEqual(got[25], 1.0)
+        self.assertAlmostEqual(got[49], 0.50 / 0.36)              # twenty lean rows later: kept out of the reference
+        self.assertEqual(got[50:70], [None] * 20)                 # s2 starts it again: its user stands from 7.0 s
+        self.assertAlmostEqual(got[70], 1.0)
+        self.assertAlmostEqual(got[71], 1.0)
+
+    def test_a_second_customer_in_a_pressed_session_waits_for_its_own_press(self):
+        """One user per reference in the chain (scene 2-2: one touch-log session, two customers). Customer A presses
+        at 0.5 s and stands at 38 px; A leaves (no head box, no face for 1.5 s, so A's track ends); customer B's head box starts a new
+        main-user track at 4.5 s while B walks up (19 to 48 px in 1.2 s, then stands) and presses at 7.0 s. B's walk-up
+        rows give no iod_ratio_user and no head_ratio_user (62fd991 compared them from B's first row, the walk-up
+        reading above 1.2), and B's reference starts at B's press (B stands from 6.5 s). Without the touch log B is
+        compared from where B stands (main_user_settled), without a press."""
+        from app.modules.vision.chain import FrameChain
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+
+        def sized(scale, face=True):
+            inf = fake_inference(face=face)
+            if face:
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * scale, 0.4)            # iod = 0.12 * scale * 160 px
+            return inf
+        a_box, b_box = [0.38, 0.22, 0.62, 0.58], [0.45, 0.33, 0.55, 0.47]   # IoU 0.16: not the same place
+        schedule = ([sized(2.0)] * 30 + [sized(1.0, face=False)] * 15 + [sized(1.0 + 0.125 * k) for k in range(13)]
+                    + [sized(2.5)] * 17)
+        boxes = [[a_box]] * 30 + [[]] * 15 + [[b_box]] * 30
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
+        tl = load_timeline(touch_log(folder, [(-1000, "session_start", "menu", None), (500, "pointer_start", "menu", press),
+                                              (7000, "pointer_start", "menu", press)], video), video)
+        params = PilotParams(approach_ratio_min=1.2, head_approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads(boxes), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual(rows[45]["primary_track"], 2)
+        self.assertIs(rows[45]["main_user_reacquired"], False)          # a new main user, not A found again
+        self.assertAlmostEqual(rows[25]["iod_ratio_user"], 1.0)          # A, from the session's first press
+        self.assertEqual([r["iod_ratio_user"] for r in rows[45:70]], [None] * 25)   # B walks up, no press yet
+        self.assertEqual([r["head_ratio_user"] for r in rows[45:70]], [None] * 25)
+        self.assertIsNone(rows[70]["iod_ratio_user"])                   # B's press row: its reference starts
+        self.assertAlmostEqual(rows[71]["iod_ratio_user"], 1.0)
+        old = FrameChain(FakeModels(schedule), params, ScheduledHeads(boxes))   # no touch log: no press to wait for
+        got = [old.process(f)["iod_ratio_user"] for f in frames(75)]
+        self.assertEqual(got[45:65], [None] * 20)                       # B comes in; stands from 6.5 s, compared
+        self.assertAlmostEqual(got[65], 1.0)                            # against the bin that settled B (5.5-6.5 s)
+        self.assertTrue(all(q is not None for q in got[66:75]))
+        # The walk-up rule in the chain: the head detector keeps one track (the same box all along) while A's face is
+        # gone for 1.5 s and B's face comes back at half A's size and grows: when it passes 1.2 the face reference starts again for
+        # a new user, and the head-box and pitch references with it; all three wait for B's press at 7.0 s
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads([[a_box]]), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual({r["primary_track"] for r in rows}, {1})
+        self.assertAlmostEqual(rows[45]["iod_ratio_user"], 0.5)        # smaller than 1 / 1.2 after the loss
+        self.assertAlmostEqual(rows[56]["iod_ratio_user"], 2.375 / 2.0)
+        for col in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg"):
+            self.assertIsNotNone(rows[56][col], col)
+            self.assertEqual([r[col] for r in rows[57:70]], [None] * 13, col)   # 2.5 / 2.0 > 1.2: a new user
+        self.assertAlmostEqual(rows[71]["iod_ratio_user"], 1.0)
+
+    def test_a_walk_up_found_by_the_head_box_leaves_no_earlier_value_on_its_row(self):
+        """The walk-up rule found by the head-box reference alone: one head track all along; A's face (and A's box,
+        0.36 of the frame) stands, then the face is gone for 1.5 s while the box shrinks to 0.18, and B's face comes
+        back at A's face size (iod_ratio_user 1.0, so the face reference finds nothing) while B's box grows. The row
+        where the box passes head_approach_ratio_min starts every reference again for B, who waits for a press: that
+        row has no iod_ratio_user and no dpitch_user_deg either (before, they were read against A on that row), like
+        the rows after it."""
+        from app.modules.vision.chain import FrameChain
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+
+        def sized(scale, face=True):
+            inf = fake_inference(face=face)
+            if face:
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * scale, 0.4)
+            return inf
+
+        def box(h):                                       # centred on the face, the width 2/3 of the height
+            return [[0.5 - h / 3, 0.4 - h / 2, 0.5 + h / 3, 0.4 + h / 2]]
+        heights = [0.36] * 30 + [0.36 - 0.012 * (k + 1) for k in range(15)] + [0.18 + 0.012 * (k + 1) for k in range(30)]
+        schedule = [sized(2.0)] * 30 + [sized(2.0, face=False)] * 15 + [sized(2.0)] * 30
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
+        tl = load_timeline(touch_log(folder, [(-1000, "session_start", "menu", None),
+                                              (500, "pointer_start", "menu", press)], video), video)
+        params = PilotParams(approach_ratio_min=1.2, head_approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads([box(h) for h in heights]), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual({r["primary_track"] for r in rows}, {1})
+        k = next(i for i in range(45, 75) if rows[i]["head_ratio_user"] is None)   # the walk-up row
+        self.assertLessEqual(rows[k - 1]["head_ratio_user"], 1.2)
+        self.assertAlmostEqual(rows[k - 1]["iod_ratio_user"], 1.0)                 # B's face at A's size
+        self.assertEqual((chain.head_ref.since, chain.size_ref.since, chain.pitch_ref.since), (rows[k]["t_s"],) * 3)
+        for col in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg"):
+            self.assertEqual([r[col] for r in rows[k:]], [None] * (75 - k), col)
 
     def test_aid_use_with_the_default_value_reads_the_main_users_box(self):
         """The chain's default aid_use_min (0.350): a crutch user's box scored 0.7 is 'uses an aid'; a pedestrian's box
@@ -3242,9 +3635,9 @@ class FrameChainTests(unittest.TestCase):
         self.assertEqual({k: no_heads[k] for k in AID_HEAD_COLUMNS}, dict.fromkeys(AID_HEAD_COLUMNS))
 
     def test_a_sustained_lean_stays_face_approach_and_never_becomes_seated_height(self):
-        """With a touch log (the reference starts at the first press): 1 s at the normal size, then the face 1.5 times
-        larger and lower in the frame for 7 s. Every later window keeps face_approach True, and seated_height never
-        turns True from the leaning rows (they are left out: face_near)."""
+        """With a touch log (the reference starts at the first press, once the user stands: 2.0 s here): 3 s at the
+        normal size, then the face 1.5 times larger and lower in the frame for 5.5 s. Every later window keeps
+        face_approach True, and seated_height never turns True from the leaning rows (they are left out: face_near)."""
         from app.modules.vision.chain import FrameChain, WindowJudge
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -3254,7 +3647,7 @@ class FrameChainTests(unittest.TestCase):
 
         def lean(k):
             inf = fake_inference()
-            if k >= 15:                                   # from 1.5 s: eyes 1.5 times apart, the face lower
+            if k >= 30:                                   # from 3.0 s: eyes 1.5 times apart, the face lower
                 inf.face_points[:, 1] = 0.55                # (still inside the head box, so it stays the user's)
                 inf.face_points[[33, 133]] = [(0.38, 0.55), (0.44, 0.55)]
                 inf.face_points[[362, 263]] = [(0.56, 0.55), (0.62, 0.55)]
@@ -3264,9 +3657,112 @@ class FrameChainTests(unittest.TestCase):
         rows = [chain.process(f) for f in frames(85)]
         judge = WindowJudge(bundle(approach_ratio_min=1.2, seated_face_cy_min=0.5), tl)
         tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
-                for t_end in (3.0, 5.0, 8.0)]
+                for t_end in (6.5, 7.5, 8.4)]
         self.assertEqual([t["face_approach"] for t in tags], [True, True, True])
         self.assertTrue(all(t["seated_height"] is not True for t in tags))
+
+    def test_a_brief_head_tilt_before_settling_does_not_become_the_pitch_level(self):
+        """The pitch level is the median pitch of the bin that settled the user: the head box stays the same (the
+        user stands from 2.0 s), the press is at 0.5 s, the head tilts +30 deg on one row at 1.0 s (inside the bin
+        that settles the user) and is level again, so the level is 0; from 3.0 s the customer bows to the counter
+        (+30 deg, eyes 1.3 times apart). The bow reads +30 deg against the level 0, so the head-down gate keeps
+        face_approach False; a level taken from the tilted row would read the bow as 0 deg and the bow as an
+        approach."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def frame(k):
+            inf = fake_inference()
+            deg = 30.0 if k == 10 or k >= 30 else 0.0
+            a = math.radians(deg)
+            inf.face_matrix[:3, :3] = [[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]]
+            if k >= 30:                                   # bowing: the eyes 1.3 times apart
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * 1.3, 0.4)
+            return inf
+        p = PilotParams(approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels([frame(k) for k in range(70)]), p, FakeHeads(), None, tl)
+        rows = [chain.process(f) for f in frames(70)]
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+        self.assertAlmostEqual(chain.pitch_ref.ref, 0.0, places=6)
+        self.assertEqual([round(r["dpitch_user_deg"], 6) for r in rows[20:30]], [0.0] * 10)
+        self.assertEqual({round(r["dpitch_user_deg"], 6) for r in rows[30:]}, {30.0})
+        self.assertEqual({round(r["iod_ratio_user"], 6) for r in rows[30:]}, {1.3})
+        judge = WindowJudge(bundle(approach_ratio_min=1.2, head_down_pitch_min=PITCH_TEST), tl)
+        tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                for t_end in (5.5, 6.9)]
+        self.assertEqual([t["face_approach"] for t in tags], [False, False])
+
+    def test_a_bow_on_the_first_settled_row_is_held_back_by_the_head_down_gate(self):
+        """Both anchors come from the bin that settled the user (1-2 s): the head box stays the same, the face is at
+        its normal size and level until 1.9 s, the press is at 0.5 s; from 2.0 s, the first settled row, the eyes
+        are 1.3 times apart. A customer who also bows 30 deg there reads iod_ratio_user 1.3 and dpitch_user_deg 30
+        against the bin (level 0), so the head-down gate keeps face_approach False; the same lean without the bow
+        reads True. A level taken from the first settled row would read the bow as 0 deg, and the bow as an
+        approach."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def frame(k, bow):
+            inf = fake_inference()
+            if k >= 20:                                   # from 2.0 s: the eyes 1.3 times apart
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * 1.3, 0.4)
+                if bow:                                   # and 30 deg down
+                    a = math.radians(30.0)
+                    inf.face_matrix[:3, :3] = [[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]]
+            return inf
+        for bow, want in ((True, False), (False, True)):
+            chain = FrameChain(FakeModels([frame(k, bow) for k in range(70)]), PilotParams(approach_ratio_min=1.2),
+                               FakeHeads(), None, tl)
+            rows = [chain.process(f) for f in frames(70)]
+            self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+            self.assertEqual({round(r["iod_ratio_user"], 6) for r in rows[20:]}, {1.3}, bow)
+            self.assertEqual({round(r["dpitch_user_deg"], 6) for r in rows[20:]}, {30.0 if bow else 0.0}, bow)
+            judge = WindowJudge(bundle(approach_ratio_min=1.2, head_down_pitch_min=PITCH_TEST), tl)
+            tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                    for t_end in (5.5, 6.9)]                       # windows with enough rows
+            self.assertEqual([t["face_approach"] for t in tags], [want] * 2, bow)
+
+    def test_a_lean_that_starts_on_the_first_settled_row_reads_as_face_approach(self):
+        """The lean begins exactly where the gate opens: the head box stays the same from the start, so the user stands
+        from 2.0 s (the bin 1-2 s is not above the bin before it), and from 2.0 s the face is 1.5 times larger. The
+        reference takes the rows of the bin 1-2 s first (the normal size, after the press at 0.5 s), so the lean
+        reads 1.5 on every later row and every later window has face_approach True; a reference taken from the first
+        settled row would be the lean itself (1.0 on every row, never an approach)."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def lean(k):
+            inf = fake_inference()
+            if k >= 20:                                   # from 2.0 s: eyes 1.5 times apart, the face lower
+                inf.face_points[:, 1] = 0.55
+                inf.face_points[[33, 133]] = [(0.38, 0.55), (0.44, 0.55)]
+                inf.face_points[[362, 263]] = [(0.56, 0.55), (0.62, 0.55)]
+            return inf
+        p = PilotParams(approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels([lean(k) for k in range(85)]), p, FakeHeads(), None, tl)
+        rows = [chain.process(f) for f in frames(85)]
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+        self.assertEqual(rows[20]["main_user_settle_from_s"], 1.0)
+        self.assertEqual([None if r["iod_ratio_user"] is None else round(r["iod_ratio_user"], 6) for r in rows[20:]],
+                         [1.5] * 65)
+        judge = WindowJudge(bundle(approach_ratio_min=1.2), tl)
+        tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                for t_end in (5.5, 6.5, 7.5, 8.4)]
+        self.assertEqual([t["face_approach"] for t in tags], [True] * 4)
 
     def test_without_a_touch_log_the_walk_up_does_not_read_as_face_approach(self):
         """No touch log: the reference starts with the main-user track while the person still walks up (eyes 20 to 40

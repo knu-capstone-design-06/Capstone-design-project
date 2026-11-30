@@ -301,14 +301,15 @@ def face_approach(sc: SceneCues, approach_ratio_min: float | None, min_share: fl
                   head_down_pitch_min: float | None = None) -> tuple:
     """(status, events, unknown reason): the median iod_ratio_user of the window (face_size) above the boundary. No
     frames, no value, no main-user face row (the face is lost, as when it is closest) or no reference yet: unknown.
-    True asks no share of face rows: leaning in is what makes the landmarker lose the face, so a share would hide the
-    scene it should show. False does (min_share, as seated_height): a few face rows before the face is lost say
-    nothing about the rest of the window (too_few_rows). The head-down gate: a window whose face grew above the
-    boundary while its median head pitch (head_pitch, + = down) is above head_down_pitch_min (the camera's head-down
-    boundary), on a median of at least min_share of the window's frames (as the boundary was calibrated), is False:
-    bowing to a phone or the counter is not leaning in to read, and the window is judged (the company-video check of
-    the gate counted it so). The gate is read only when the face grew; a window whose face did not grow is decided by
-    its size alone."""
+    True and False ask the same share of the window's frames with a ratio (min_share, as seated_height): a few face
+    rows say nothing about the rest of the window (too_few_rows), also when they read large, as the first face rows
+    of a user turning back after looking away can. What this gives up: a lean so close that the landmarker loses the
+    face in most of the window's frames reads unknown (too_few_rows), not True. The head-down gate: a window whose
+    face grew above the boundary while its median head pitch (head_pitch, + = down) is above head_down_pitch_min (the
+    camera's head-down boundary), on a median of at least min_share of the window's frames (as the boundary was
+    calibrated), is False: bowing to a phone or the counter is not leaning in to read, and the window is judged (the
+    company-video check of the gate counted it so). The gate is read only when the face grew; a window whose face did
+    not grow is decided by its size alone."""
     if not sc.frames:
         return None, [], "no_frames"
     if approach_ratio_min is None:
@@ -317,13 +318,13 @@ def face_approach(sc: SceneCues, approach_ratio_min: float | None, min_share: fl
     if not size:
         return None, [], "no_reference" if sc.face_rows else "no_main_user_face"
     (event,) = size
+    if not _enough(sc, event["obs"]["rows"], min_share):
+        return None, size, "too_few_rows"
     if event["obs"]["iod_ratio_median"] > approach_ratio_min:
         pitch = [e for e in sc.of("head_pitch") if _enough(sc, e["obs"]["rows"], min_share)]
         if head_down_pitch_min is not None and any(e["obs"]["dpitch_median"] > head_down_pitch_min for e in pitch):
             return False, size + pitch, None
         return True, size, None
-    if not _enough(sc, event["obs"]["rows"], min_share):
-        return None, size, "too_few_rows"
     return False, size, None
 
 

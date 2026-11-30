@@ -72,22 +72,48 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
                         is stepping in), so the reference is the median of the upper half of the rows so far (the
                         smaller walk-up sizes drop out). With a touch log the reference collects only from the
                         session's first press and leaves out the rows whose ratio is above params.approach_ratio_min,
-                        so a user who leans in and stays close keeps the ratio. Without a touch log (live.py today,
-                        replays of recordings without one) the lean enters the reference and a long lean fades.
+                        so a user who leans in and stays close keeps the ratio. The reference belongs to one user: a
+                        new main user after an earlier one of the session (a later main-user track that is neither
+                        reacquired nor stitched, or the long-gap start below) collects only from its own press,
+                        a press at or after its start, so the walk-up of a second customer is neither compared nor
+                        collected; a stitched track (main_user_stitched, the same customer) starts the values again
+                        with the press already made. The base is the size at which the
+                        user stands at the kiosk: with the head detector a row is compared and collected only once that
+                        user has settled (main_user_settled), with a touch log or without one, so a user still coming
+                        in after the press is not compared; on the first settled row the reference first takes the
+                        user's rows of the Settle bin that settled it as one batch (main_user_settle_from_s), so a lean
+                        that starts on that row is read as a lean. A size that comes back smaller than the
+                        reference beyond 1 / approach_ratio_min after the main user's face was lost for longer than
+                        params.track_max_gap_s, and grows past approach_ratio_min before a press, is a new user missed
+                        by the anchor (a reacquisition in the same place, or a track that goes on): the reference starts
+                        again there as for a new main user (FaceSizeRef, the walk-up rule). Without a touch log
+                        (live.py without the touch entry, replays of recordings without one) the lean enters the
+                        reference and a long lean fades, and a new user is compared from its track start.
                         A user already close at the anchor has that close size as the reference. None while the face is
-                        not the main user's (its iod_px is blank), before the reference has a row, and before the first
-                        press. Without the head detector the reference starts again when nobody has been seen for
-                        longer than params.track_max_gap_s.
+                        not the main user's (its iod_px is blank), before the reference has a row, before the first
+                        press and, for a later main user, before that user's press, and while the user has not
+                        settled. Without the head detector the reference starts again when nobody has been seen for
+                        longer than params.track_max_gap_s, and the settle gate cannot be applied (no
+                        main_user_settled).
   head_ratio_user       the main user's head-box height over the same user's reference (HeadSizeRef): the anchors and
-                        rules of iod_ratio_user, with params.head_approach_ratio_min as the keep-out. None without the
-                        main user's box, before the reference has a row and before the first press. Absent when the
-                        head detector did not run.
-  dpitch_user_deg       the main user's head pitch (pitch_deg, + = down) minus the pitch of the same user's first face
-                        row after the anchor (PitchRef): the anchors of iod_ratio_user (a new main-user track that is
-                        not a reacquisition in the same place, the touch-log session and its first press, and without
-                        the head detector nobody seen for longer than params.track_max_gap_s), except that a stitched
-                        track break (main_user_stitched) keeps this reference (PitchRef). None while the face is
-                        not the main user's, without a pitch and before the first press. The session-start
+                        rules of iod_ratio_user (a later main user from its own press; the walk-up rule on the box
+                        height after the main user's face was lost), with params.head_approach_ratio_min as the
+                        keep-out and the walk-up boundary. A walk-up found by either size starts both size references
+                        and dpitch_user_deg's again. None without the main user's box, before the reference has a row,
+                        before the user's press and while the user has not settled. Absent when the head detector did
+                        not run.
+  dpitch_user_deg       the main user's head pitch (pitch_deg, + = down) minus the same user's level, taken once after the
+                        anchor (PitchRef): the anchors of iod_ratio_user (a new main-user track that is
+                        not a reacquisition in the same place, the touch-log session and its first press, a later main
+                        user's own press, a walk-up found by a size reference, and without the head detector nobody
+                        seen for longer than params.track_max_gap_s), except that a stitched track break
+                        (main_user_stitched) keeps an established level (PitchRef). Like the sizes, the level is taken
+                        where the user has settled (main_user_settled), from the same rows as the size references: the
+                        median pitch of the user's eligible rows (after the press, on the same track) of the Settle bin
+                        that settled the user (main_user_settle_from_s), else, when that bin has none, the first settled
+                        face row; so the level is the user's standing at the kiosk and a bow on the first settled row
+                        reads as a bow. None while the face is not the main user's, without a pitch, before the user's
+                        press and while the user has not settled. The session-start
                         dpitch_start_deg of features.py stays as an observation column; this is the one face_approach's
                         head-down gate reads.
   main_user_prev_track, main_user_gap_s, main_user_body_kept   on the first row of a new main-user track that follows
@@ -117,7 +143,16 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
                         after the first params.segment_s bin whose median height is not above the bin before it; the
                         rows of that bin and before are False). A reacquisition or a stitch keeps the state; a new
                         main user starts again at False. None on rows without a main-user track. seated_height's
-                        size-aware head path reads only the settled rows (situation.py).
+                        size-aware head path reads only the settled rows (situation.py), and the user references
+                        (iod_ratio_user, head_ratio_user, dpitch_user_deg) compare and collect only settled rows; on
+                        the first settled row they first take the rows of the bin that settled it
+                        (main_user_settle_from_s).
+  main_user_settle_from_s  on every row with a main-user track: the t_s where the Settle bin of main_user_settled
+                        began - once settled, the bin that settled it (its rows are the last False rows), before that
+                        the bin still open; None before the user's first head box and when params.segment_s is None.
+                        The user references hold the values of the open bin's rows and, on the first settled row,
+                        take those of the bin that settled the user: the size references as one batch, the pitch
+                        reference as their median (_UserAnchor). No threshold of its own.
   main_user_new_start_s, main_user_start_shift, main_user_start_size, main_user_stitched   on the same row, the track
                         break measured without appearance (StrongSORT's AFLink idea, Du et al. IEEE TMM 2023: link
                         tracklets from time and position only): the seconds from the earlier track's last head box to the
@@ -130,8 +165,8 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
                         a track survives) with shift <= params.stitch_shift_max and size <= params.stitch_size_max: the
                         same user whose track broke in place (a cap, a deep bow); False otherwise; None when a boundary
                         has no value or a box is missing. The tag user_changed does not count a stitch as a change;
-                        the size references (iod_ratio_user, head_ratio_user) still start again there (FaceSizeRef);
-                        the pitch reference (dpitch_user_deg) goes on (PitchRef).
+                        the size references (iod_ratio_user, head_ratio_user) still start again there (FaceSizeRef),
+                        with the press the user already made; the pitch reference (dpitch_user_deg) goes on (PitchRef).
   main_user_prev_h, main_user_new_h, main_user_h_ratio, main_user_new_was_role, main_user_new_rel_dist,
   main_user_new_growth  size evidence on the same row, observation only (no threshold): the head-box height (fraction
                         of the frame) of the earlier main user's last box and of the new main user's box, new / earlier;
@@ -221,7 +256,7 @@ CHANGE_COLUMNS = ("main_user_prev_track", "main_user_gap_s", "main_user_body_kep
                   "main_user_new_h", "main_user_h_ratio", "main_user_new_was_role", "main_user_new_rel_dist",
                   "main_user_new_growth", "main_user_reacquired", "main_user_prev_settled", "main_user_new_start_s",
                   "main_user_start_shift", "main_user_start_size", "main_user_stitched", "main_user_body_gap_s",
-                  "main_user_settled")
+                  "main_user_settled", "main_user_settle_from_s")
 PHONE_COLUMNS = ("phone_owner", "phone_at", "phone_score", "phone_box", "phone_count")
 OPTIONAL_COLUMNS = HEAD_COLUMNS + CHANGE_COLUMNS + AID_COLUMNS + AID_HEAD_COLUMNS + AID_CARRY_COLUMNS + PHONE_COLUMNS \
     + ("shoulder_cx", "shoulder_cy", "mouth_motion", "iod_ratio_user", "head_ratio_user", "dpitch_user_deg")
@@ -550,7 +585,8 @@ class Settle:
     """Whether a size that grows while a person walks up has stopped growing (the person stands at the kiosk): the
     values are binned every segment_s seconds (params.segment_s, the runners' window step) and the size has settled at
     the first bin whose median is not above the median of the bin before it. No constant of its own; segment_s None:
-    settled from the start. Once settled it stays so until reset."""
+    settled from the start. Once settled it stays so until reset. from_s() gives the start of the bin that settled it
+    (or, before, of the bin still open), so the user references can take that bin's rows (main_user_settle_from_s)."""
 
     def __init__(self, segment_s: float | None = None):
         self.segment_s = segment_s
@@ -559,10 +595,16 @@ class Settle:
     def reset(self):
         self.settled = self.segment_s is None
         self.start, self.values, self.previous, self.last_bin = None, [], None, []
+        self.settled_from = None   # the start time of the bin that settled it (last_bin)
+
+    def from_s(self) -> float | None:
+        """The start time of the bin that settled the size, or before that of the bin still open; None before the first
+        value and when settled from the start (segment_s None)."""
+        return self.settled_from if self.settled else self.start
 
     def add(self, t: float, value: float) -> bool:
-        """Add one value at time t; returns whether the size has settled (last_bin = the bin that settled it; the value
-        given in the call that settles is not in it)."""
+        """Add one value at time t; returns whether the size has settled (last_bin = the bin that settled it, which began
+        at settled_from; the value given in the call that settles is not in it)."""
         if self.settled:
             return True
         if self.start is None:
@@ -570,7 +612,7 @@ class Settle:
         elif t - self.start >= self.segment_s:
             median = float(np.median(self.values)) if self.values else None
             if median is not None and self.previous is not None and median <= self.previous:
-                self.settled, self.last_bin = True, list(self.values)
+                self.settled, self.last_bin, self.settled_from = True, list(self.values), self.start
                 return True
             if median is not None:
                 self.previous = median
@@ -581,28 +623,106 @@ class Settle:
     def close(self) -> bool:
         """Whether the size had settled when the values end (a track that ends): the open bin is judged as it stands."""
         if not self.settled and self.values and self.previous is not None                 and float(np.median(self.values)) <= self.previous:
-            self.settled, self.last_bin = True, list(self.values)
+            self.settled, self.last_bin, self.settled_from = True, list(self.values), self.start
         return self.settled
 
 
 class _UserAnchor:
-    """The anchor shared by FaceSizeRef and PitchRef: a row whose primary_track differs from the track so far starts
-    the reference again (reset), unless it carries one of the marks in KEEP (the same user: main_user_reacquired, a
-    reacquisition in the same place; PitchRef also main_user_stitched); rows without that column (no head detector)
-    start it again when neither face nor body has been seen for longer than max_gap_s. Subclasses define reset() and
-    keep self.track and self.max_gap_s."""
+    """The anchor shared by FaceSizeRef, HeadSizeRef and PitchRef: a row whose primary_track differs from the track so
+    far starts the reference again (reset), unless it carries one of the marks in KEEP (the same user:
+    main_user_reacquired, a reacquisition in the same place; PitchRef also main_user_stitched); rows without that
+    column (no head detector) start it again when neither face nor body has been seen for longer than max_gap_s.
+    The reference belongs to one user and, with a touch log, starts at that user's press. A start for a new main user
+    after an earlier one (a new main-user track after the first one since reset(), and every start by the long-gap rule)
+    sets since = the t_s of the row that started it; such a user waits for a press at or after since (waits(): nothing
+    is compared or collected until then). The first main-user track since reset() (the chain resets at a new touch-log
+    session) keeps since None: the session's first press anchors it, as it did before. A new main-user track marked
+    main_user_stitched (the same customer by the stitch rule) starts the values of the reference again but keeps since:
+    that customer needs no second press. Every other new track that KEEP does not keep is a new user, a swap before the
+    earlier user settled included (the tag user_changed does not count that swap, but that is no evidence of the same
+    customer). Subclasses define reset(), which sets since None, and keep self.track and self.max_gap_s.
+    The base is the user standing at the kiosk: a row is compared and collected only once that user's size has
+    settled (stands(): main_user_settled, MainUserChange's Settle on the user's head-box height), in addition to the
+    press, so a user still coming in after the press is not compared. A row without the column (no head detector)
+    cannot be told and is read as before.
+    The rows of the Settle bin that established the settling already show the user standing: while the user has not
+    settled, the values of the rows that pass every check except the gate (the press, the user's own value) are held
+    for the Settle bin still open (main_user_settle_from_s; an earlier bin's are dropped), and on the first row where
+    the user stands both anchors come from them, before that row is compared: the size references take them as one
+    batch (no row of the bin is kept out against another), PitchRef takes their median pitch. So a lean or a bow that
+    starts on that first row is read against them, not taken as the base. Held values never cross a new main-user
+    track: its first row drops them, a reacquisition or a stitch included (KEEP keeps only what the reference has
+    already taken); reset() empties them too. Rows without main_user_settle_from_s hold nothing (read as before)."""
     KEEP = ("main_user_reacquired",)   # MainUserChange marks on a new track's first row that keep the reference
+
+    @staticmethod
+    def stands(row: dict) -> bool:
+        """Whether the row's main user stands at the kiosk: main_user_settled True (also 'True' read back from
+        rows.csv). A row without the column (the head detector did not run) gives True: the gate cannot be applied."""
+        return "main_user_settled" not in row or row["main_user_settled"] in (True, "True")
+
+    def _hold(self, row: dict, t: float | None, value: float | None):
+        """A row whose user has not settled: keeps only the held values of the row's open Settle bin
+        (main_user_settle_from_s) and adds value (None = the row fails a check other than the gate). A row without the
+        column holds nothing and drops nothing."""
+        start = _finite(row.get("main_user_settle_from_s"))
+        if start is None:
+            return
+        self.held = [(s, v) for s, v in self.held if s >= start]
+        if value is not None and t is not None:
+            self.held.append((t, value))
+
+    def _settled_bin(self, row: dict) -> list:
+        """A row where the user stands: the held values of the bin that settled it (from main_user_settle_from_s on),
+        in time order, handed over once; [] when nothing is held or the row lacks the column."""
+        if not self.held:
+            return []
+        start = _finite(row.get("main_user_settle_from_s"))
+        held, self.held = self.held, []
+        return [] if start is None else [v for s, v in held if s >= start]
 
     def _follow(self, row: dict):
         track = _track_id(row.get("primary_track"))
         if track is not None and track != self.track:
-            if self.track is None or not any(row.get(k) in (True, "True") for k in self.KEEP):
-                self.reset()                         # a new main user; the same person found again keeps it
+            if self.track is None:
+                self._new_user(row, first=True)      # the first main-user track since reset()
+            elif not any(row.get(k) in (True, "True") for k in self.KEEP):   # the same person found again keeps it
+                if row.get("main_user_stitched") in (True, "True"):
+                    self._restart()                  # the same customer: the values start again, the press holds
+                else:
+                    self._new_user(row)              # a new main user: waits for its own press
             self.track = track
+            self.held = []                           # held values stay with the track they came from
         elif "primary_track" not in row and self.max_gap_s is not None:
             unseen = [v for v in (_finite(row.get("face_unseen_s")), _finite(row.get("body_unseen_s"))) if v is not None]
             if len(unseen) == 2 and min(unseen) > self.max_gap_s:
-                self.reset()                         # nobody seen longer than a track lives: the next person
+                self._new_user(row)                  # nobody seen longer than a track lives: the next person
+
+    def _new_user(self, row: dict, first: bool = False):
+        """Start the reference again for a new main user from this row: since = its t_s (None for the first main-user
+        track since reset(), whose anchor is the session's first press). The track followed is kept (_follow sets the
+        new one)."""
+        track = self.track
+        self.reset()
+        self.track, self.since = track, None if first else _finite(row.get("t_s"))
+
+    def _restart(self):
+        """Start the values of the reference again for the same customer on a new track: the track followed and since
+        (the press anchor that customer already has) are kept."""
+        track, since = self.track, self.since
+        self.reset()
+        self.track, self.since = track, since
+
+    def new_user(self, row: dict):
+        """Start the reference again for a new main user at this row, found by another reference (FaceSizeRef.walked_up;
+        chain.FrameChain): it waits for that user's own press, as after a new main-user track."""
+        self._new_user(row)
+
+    def waits(self, press_anchor: bool, press_t: float | None) -> bool:
+        """Whether this user's reference still waits for the user's own press: with a press anchor (a touch log), a
+        user started after an earlier one (since) until a press at or after since. press_t = the latest press of the
+        session at the row (touch.TouchTimeline.last_press), or None."""
+        return press_anchor and self.since is not None and (press_t is None or press_t < self.since)
 
 
 class FaceSizeRef(_UserAnchor):
@@ -616,8 +736,12 @@ class FaceSizeRef(_UserAnchor):
     (main_user_reacquired, MainUserChange: the same person found again after a cap or a camera stall), which keeps
     it. A stitched track break (main_user_stitched) starts it again: most stitches fall in the walk-up, whose smaller
     sizes would stay in the reference (company camera 150: 3 of the 4 stitched breaks came before the user settled).
+    The stitch is the same customer, so the press that customer already made still holds (_UserAnchor: since is kept).
     Rows without that column (no head detector) start it again when neither face nor body has been seen for
-    longer than max_gap_s (params.track_max_gap_s, the gap after which a head track ends).
+    longer than max_gap_s (params.track_max_gap_s, the gap after which a head track ends). With a press anchor a
+    main user started after an earlier one collects from its own press (_UserAnchor.waits), and a new user the anchor
+    missed is found by the walk-up rule (update). With the head detector only the rows where the user stands at the
+    kiosk (main_user_settled) are compared and collected (_UserAnchor.stands), with or without a touch log.
 
     Only the main user's face counts: with the head detector, a row whose face is not matched to the main user's box
     (face_in_primary not True) is no face here. The sizes are kept as counts per 0.1 px (SIZE_STEP_PX), so a session of
@@ -632,6 +756,11 @@ class FaceSizeRef(_UserAnchor):
         self.keys = []             # the counted sizes, sorted
         self.n = 0
         self.track = None
+        self.since = None          # t_s of a new main user's start after an earlier one (_UserAnchor), else None
+        self.face_t = None         # t_s of the main user's last face row since the anchor (the walk-up rule)
+        self.small_t = None        # t_s of a row smaller than the reference after a face loss (the walk-up rule)
+        self.walked_up = False     # the last update started the reference again by the walk-up rule
+        self.held = []             # (t_s, size) of the open Settle bin while the user has not settled (_UserAnchor)
 
     def _add(self, value: float):
         key = round(value / SIZE_STEP_PX) * SIZE_STEP_PX
@@ -676,27 +805,68 @@ class FaceSizeRef(_UserAnchor):
         """The size this reference follows: the main user's iod_px."""
         return _finite(row.get("iod_px")) if main_user_face(row) else None
 
-    def update(self, row: dict, collect: bool = True, press_anchor: bool = False) -> float | None:
+    def update(self, row: dict, collect: bool = True, press_anchor: bool = False,
+               press_t: float | None = None) -> float | None:
         """iod_ratio_user of this row. collect False (a touch log without a press in this session yet): nothing is
         compared or collected. press_anchor True (a touch log: the reference starts at the session's first press):
         rows above near_min stay out of the reference, so the lean does not raise it; the reference itself is the
-        same upper-half median with either anchor."""
+        same upper-half median with either anchor. press_t = the latest press of the session at this row (with a
+        press anchor): a new main user after an earlier one waits for a press at or after its start (waits()), so the
+        rows of its walk-up are neither compared nor collected. A row whose user has not settled (stands(): the
+        column main_user_settled not True) is neither compared nor collected either, with or without a press anchor;
+        its value is held, and the held values of the Settle bin that settled the user form the reference as one
+        batch on the first row where the user stands, before that row is compared (the keep-out applies from that row
+        on; _UserAnchor).
+
+        The walk-up rule (with a press anchor and near_min): a new user missed by the anchor - the reference kept
+        through a reacquisition in the same place, or a track that simply goes on - shows as a size that comes back
+        smaller after the main user's face was lost and then grows. A row of this reference that comes while the main
+        user's face has been unseen for longer than max_gap_s (params.track_max_gap_s: the gap after which a head track
+        ends, the anchor's 'nobody seen' bound) with a ratio below 1 / near_min (the camera's approach boundary read in
+        the other direction, [파일럿] reading: smaller than the reference by the factor that marks a lean) marks
+        small_t. A later row above near_min before any press at or after small_t (the face grew past the boundary
+        from below it: a person walking up, not the user leaning in after operating) starts the reference again as for
+        a new main user (walked_up True for this row; the chain starts the other references again too); a press at or
+        after small_t ends the mark (the user at the kiosk operates). Without a touch log it does not apply: the mark
+        would have no end."""
         self._follow(row)
-        iod = self._value(row)
-        if not collect or iod is None or iod <= 0:
+        self.walked_up = False
+        t = _finite(row.get("t_s"))
+        lost = None not in (self.face_t, t, self.max_gap_s) and t - self.face_t > self.max_gap_s
+        if main_user_face(row) and t is not None:
+            self.face_t = t
+        if self.small_t is not None and press_t is not None and press_t >= self.small_t:
+            self.small_t = None                      # the user pressed: an operating user, not a walk-up
+        value = self._value(row)
+        if not collect or value is None or value <= 0 or self.waits(press_anchor, press_t):
+            value = None                             # nothing of this row is compared, collected or held
+        if not self.stands(row):
+            self._hold(row, t, value)
+            return None
+        for held in self._settled_bin(row):          # the user stands from here: the bin that showed it first,
+            self._add(held)                          # taken as one batch
+        if value is None:
             return None
         reference = self.reference()
-        ratio = None if reference is None else iod / reference
-        if not (press_anchor and self.near_min is not None and ratio is not None and ratio > self.near_min):
-            self._add(iod)
+        ratio = None if reference is None else value / reference
+        near = press_anchor and self.near_min is not None and ratio is not None
+        if near and self.small_t is not None and ratio > self.near_min:
+            self._new_user(row)                      # a smaller face grew past the boundary: a new user walking up
+            self.walked_up = True
+            return None
+        if near and lost and self.small_t is None and ratio < 1.0 / self.near_min:
+            self.small_t = t
+        if not (near and ratio > self.near_min):
+            self._add(value)
         return ratio
 
 
 class HeadSizeRef(FaceSizeRef):
     """head_ratio_user per frame: the head-box analogue of iod_ratio_user - the main user's head-box height over the
     same user's reference, from the same anchor and with the same rules as FaceSizeRef (near_min =
-    params.head_approach_ratio_min keeps a lean out of the reference after a press). Rows without the main user's box
-    give None. A lean makes the head bigger; a seated user at operating distance does not."""
+    params.head_approach_ratio_min keeps a lean out of the reference after a press, and is the walk-up rule's
+    boundary on the box height; the rule's face loss is the main user's face, as for FaceSizeRef). Rows without the
+    main user's box give None. A lean makes the head bigger; a seated user at operating distance does not."""
 
     def _value(self, row: dict) -> float | None:
         h = _box_height(row.get("primary_box"))
@@ -704,15 +874,26 @@ class HeadSizeRef(FaceSizeRef):
 
 
 class PitchRef(_UserAnchor):
-    """dpitch_user_deg per frame (module docstring): the main user's pitch_deg minus the pitch of that user's first
-    face row after the anchor - the session-start pitch change of features.py, taken per main user. The anchors are
+    """dpitch_user_deg per frame (module docstring): the main user's pitch_deg minus that user's level, taken once
+    after the anchor (below) - the session-start pitch change of features.py, taken per main user. The anchors are
     FaceSizeRef's (_UserAnchor; a touch-log session change is the chain's reset()), except that a stitched track break
-    (main_user_stitched) keeps the reference: the stitch says the track of the same user broke in place, as in a deep
-    bow, and the first face row of the new track can be that bowed pitch, which would then be the user's level for the
-    rest of the session and hide later bowing from the head-down gate. The size references start again at a stitch
-    because a median of sizes would keep the walk-up's smaller sizes; this reference is one row, so keeping it gives
-    the value an unbroken track gives. collect False (a touch log without a press in this session yet): no reference
-    is taken and the value is None, as for iod_ratio_user."""
+    (main_user_stitched) keeps an established level: the stitch says the track of the same user broke in place, as in
+    a deep bow, and the first face rows of the new track can be that bowed pitch, which would then be the user's level
+    for the rest of the session and hide later bowing from the head-down gate. The size references start again at a
+    stitch because a median of sizes would keep the walk-up's smaller sizes; this level is taken once, so keeping it
+    gives the value an unbroken track gives. collect False (a touch log without a press in this session yet): no reference
+    is taken and the value is None, as for iod_ratio_user. A main user started after an earlier one takes its
+    level only from rows at or after its own press (_UserAnchor.waits), as iod_ratio_user does, so the
+    head-down gate compares that user's pitch with that user's level at the kiosk, not with a walk-up face; a walk-up
+    found by a size reference starts it again too (new_user, chain.FrameChain). It has no walk-up rule of its own: a
+    pitch is no size. It takes the settle gate of the size references (_UserAnchor.stands): the head-down gate is read
+    only in a window whose size ratio grew, and the size ratio exists only on rows where the user stands, so the level
+    is taken where the user stands too; a pitch taken while the user still comes in (looking up at the screen from
+    farther away) would not be the user's level at the kiosk. The level and the size references come from the same
+    rows (_UserAnchor): the median pitch of the user's held rows of the Settle bin that settled the user, or, when
+    that bin has none (a press at or after its end, a track change on the settling row), the first face row where
+    the user stands, as before. A size reference taken from the bin while the level came from the first settled row
+    would read a bow that starts on that row as a grown face with no pitch change (an approach)."""
     KEEP = ("main_user_reacquired", "main_user_stitched")
 
     def __init__(self, max_gap_s: float | None = None):
@@ -720,13 +901,30 @@ class PitchRef(_UserAnchor):
         self.reset()
 
     def reset(self):
-        self.ref = None            # pitch_deg of the main user's first face row since the anchor
+        self.ref = None            # the main user's level (pitch_deg) since the anchor (class docstring)
         self.track = None
+        self.since = None          # t_s of a new main user's start after an earlier one (_UserAnchor), else None
+        self.held = []             # (t_s, pitch) of the open Settle bin while the user has not settled (_UserAnchor)
 
-    def update(self, row: dict, collect: bool = True) -> float | None:
+    def update(self, row: dict, collect: bool = True, press_anchor: bool = False,
+               press_t: float | None = None) -> float | None:
+        """dpitch_user_deg of this row. collect, press_anchor and press_t as FaceSizeRef.update: a new main user
+        after an earlier one takes its level only from rows at or after its own press. On the first row where the user
+        stands the level is the median pitch of the held rows of the bin that settled the user (class docstring), or,
+        when that bin has none, the first face row where the user stands."""
         self._follow(row)
         pitch = _finite(row.get("pitch_deg")) if main_user_face(row) else None
-        if not collect or pitch is None:
+        if not collect or pitch is None or self.waits(press_anchor, press_t):
+            pitch = None                             # nothing of this row is compared, taken or held
+        if not self.stands(row):
+            self._hold(row, _finite(row.get("t_s")), pitch)
+            return None
+        held = self._settled_bin(row)                # the user stands from here: the bin that showed it first
+        if self.ref is None and held:
+            # the median, the statistic the head_pitch event already reads a window's pitch with
+            # (events.observe_scene, dpitch_median); no constant of its own
+            self.ref = float(np.median(held))
+        if pitch is None:
             return None
         if self.ref is None:
             self.ref = pitch
@@ -820,6 +1018,7 @@ class MainUserChange:
                 self.settle.add(t, h)
         if track is not None:                        # the current main user's own Settle, on every row of it
             out["main_user_settled"] = self.settle.settled
+            out["main_user_settle_from_s"] = self.settle.from_s()
         for other in boxes:                          # the other heads, against the main user of this frame
             k = _track_id(other.get("track"))
             if other.get("role") == "primary" or k is None:
