@@ -75,6 +75,8 @@ export function createTouchFeatureTransport(send: Send, read: () => FeatureLog |
   let status: TransmissionState = { state: 'idle', sent: 0, lastWindowEnd: null };
   // The extra check at a window's due moment (tick()): its timer while pending, and the window end it was made for (one per window).
   let dueCheck: ReturnType<typeof setTimeout> | null = null, dueCheckEnd: number | null = null;
+  // Whether the first window of this session was placed yet (tick()).
+  let anchored = false;
   function cancel() {
     generation++; active?.abort(); active = null;
     if (dueCheck !== null) clearTimeout(dueCheck);
@@ -90,7 +92,7 @@ export function createTouchFeatureTransport(send: Send, read: () => FeatureLog |
       offer = nextOffer;
       if (session !== nextSession) {
         cancel(); session = nextSession; sequence = 0; stoppedSession = null;
-        nextWindowEnd = null; lastAttemptedEnd = null;
+        nextWindowEnd = null; lastAttemptedEnd = null; anchored = false;
         status = { state: 'idle', sent: 0, lastWindowEnd: null };
       }
       if (!enabled) { cancel(); status = { ...status, state: 'idle' }; }
@@ -100,6 +102,18 @@ export function createTouchFeatureTransport(send: Send, read: () => FeatureLog |
       offer?.onState?.(status.state);
       if (!allowed || !session || active || stoppedSession === session) return;
       const observedAt = now();
+      // The first window of a session starts where the session's screen was entered (the log's first screen_enter of that session)
+      // when that window is not over yet, so a press made as soon as the session is ready (the start screen's press: useTouchLog)
+      // falls in a window instead of before the first one. A session first seen later keeps the first window ending now.
+      if (nextWindowEnd === null && lastAttemptedEnd === null && !anchored) {
+        const first = read();
+        if (first?.serverSessionId === session) {
+          anchored = true;
+          const entered = first.events.find(event => event.sessionId === first.sessionId && event.kind === 'screen_enter');
+          const firstEnd = entered ? Date.parse(entered.occurredAt) + FEATURE_WINDOW_MS : Number.NaN;
+          if (firstEnd >= observedAt - 1) nextWindowEnd = firstEnd;
+        }
+      }
       const end = nextWindowEnd ?? observedAt - 1;
       // A later event can still receive the current millisecond's timestamp.
       if (end >= observedAt) {

@@ -48,8 +48,22 @@ export const restartCopy = {
     ? `'처음부터 주문하기'를 누르면 담은 메뉴 ${count}개(${money(amount)})가 모두 지워져요.`
     : "'처음부터 주문하기'를 누르면 처음 화면으로 돌아가요.",
   // 고객이 화면 도움에서 고른 설정이 켜져 있을 때만 보입니다. 키오스크가 제안해서 켠 설정은 새 주문에서 끝나므로 말하지 않습니다.
+  // 첫 화면을 켠 화면에서는 보이지 않습니다. 첫 화면이 뜨면 고른 설정도 기본값으로 돌아가기 때문입니다(OrderPage).
   keep: '화면 도움에서 고른 설정은 그대로예요.',
 };
+
+/**
+ * 말로 주문이 켜진 채 키오스크가 소리로 읽는 문장입니다(OrderPage가 VoiceController로 읽음). 그 화면에 이미 있는 말로 씁니다.
+ * review: 주문 확인에 왔을 때 담은 수와 금액을 말하고 이대로 주문할지 묻습니다(주문 확인의 "담은 메뉴 N개", "총 주문 금액", [주문하기]).
+ * done: 말로 한 주문이 끝난 뒤 한 번 읽는 완료 화면의 문장입니다("주문이 끝났어요", "주문번호"와 그 번호).
+ */
+export const voiceOrderCopy = {
+  review: (count: number, amount: number) => `담은 메뉴 ${count}개, 총 주문 금액 ${money(amount)}이에요. 이대로 주문할까요?`,
+  done: (orderNumber: string) => `주문이 끝났어요. 주문번호 ${orderNumberText(orderNumber)}`,
+};
+
+/** 첫 화면의 시작 안내입니다(화면 전체가 누름 자리). */
+export const startCopy = { prompt: '시작하려면 화면을 눌러 주세요' };
 
 /**
  * 처음으로 확인 창의 제목·안내·두 대답입니다. 2-2 새 손님(continue_or_new_order 결정)이 담은 메뉴가 있는 화면에서 연 창은 결정 290의

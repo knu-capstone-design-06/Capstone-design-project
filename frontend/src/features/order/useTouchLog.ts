@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { createTouchLog, distanceToRect } from './touchLog.ts';
-import type { LogContext, Point, Rect, SavedLog } from './touchLog.ts';
+import { createTouchLog, distanceToRect, lastPressOn } from './touchLog.ts';
+import type { LogContext, LogEvent, Point, Rect, SavedLog } from './touchLog.ts';
 import { summarizeTouchLog } from './touchLogSummary.ts';
 import type { RawTouchSummary } from './touchLogSummary.ts';
 import type { Settings } from './model.ts';
@@ -68,8 +68,21 @@ export function useTouchLog(screen: string, category: string, productId: string 
   const previous = useRef<{ screen: string; category: string; productId: string | null; settings: Settings } | null>(null);
   const previousObservation = useRef<TouchLogObservation | null>(null);
   const interruptGestures = useRef<() => void>(() => {});
+  // 서버 세션이 준비되기 전에 첫 화면을 누른 누름(order-start)은 그 누름이 시작한 세션의 기록에 한 번 옮겨 적습니다(heldFrom: 원래 기록의 ID).
+  // 세션이 준비되기 전의 기록은 /features로 가지 않으므로, 옮겨 적지 않으면 backend가 그 세션의 첫 누름을 받지 못해 1-1·1-2를 묻지 않습니다.
+  // 세션 시작 기록과 같은 밀리초에 적으면 그 세션의 첫 구간((화면에 들어온 때, …], touchFeatureTransport.ts)에 들지 않으므로, 그보다 뒤의 첫
+  // 기회(다음 화면 상태 기록이나 전송기의 다음 확인)에 적습니다.
+  const carry = useRef<{ start: LogEvent; end: LogEvent | null; boundAt: number } | null>(null);
+  const flushCarry = () => {
+    const held = carry.current, recorder = tracker.current;
+    if (!held || !recorder || Date.now() <= held.boundAt) return;
+    carry.current = null;
+    const fields = (event: LogEvent) => event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {};
+    const inputId = recorder.record(context.current, 'pointer_start', { ...fields(held.start), overlappingInputIds: [], heldFrom: held.start.id });
+    if (held.end) recorder.record(context.current, held.end.kind, { ...fields(held.end), inputId, overlappingInputIds: [] });
+  };
   const [transport] = useState(() => createTouchFeatureTransport(
-    backendApi.sendFeatureWindow, () => tracker.current?.readForFeatures() ?? null, undefined, engineTouchSend,
+    backendApi.sendFeatureWindow, () => { flushCarry(); return tracker.current?.readForFeatures() ?? null; }, undefined, engineTouchSend,
   ));
 
   // effect에서 초기화하고 StrictMode 재설정에서도 세션·방문을 유지합니다.
@@ -227,6 +240,7 @@ export function useTouchLog(screen: string, category: string, productId: string 
     if (!recorder || !prior) return;
     if (recorder.getServerSessionId() !== serverSessionId) {
       interruptGestures.current();
+      const held = serverSessionId && recorder.getServerSessionId() === null ? lastPressOn(recorder.read(), 'order-start') : null;
       recorder.record(context.current, 'screen_leave', { reason: 'server_session_change' });
       recorder.record(context.current, 'session_end', { reason: 'server_session_change' });
       recorder.newSession(serverSessionId);
@@ -234,6 +248,7 @@ export function useTouchLog(screen: string, category: string, productId: string 
       previousObservation.current = null;
       recorder.record(context.current, 'session_start', { reason: 'server_session_change', server_session_id: serverSessionId });
       recorder.record(context.current, 'screen_enter', { visibility: document.visibilityState });
+      carry.current = held ? { ...held, boundAt: Date.now() } : null;
       prior.screen = screen;
     }
     if (prior.screen !== screen) {
@@ -260,6 +275,7 @@ export function useTouchLog(screen: string, category: string, productId: string 
     }
     previousObservation.current = structuredClone(observation);
     previous.current = { screen, category, productId, settings: { ...settings } };
+    flushCarry();
   }, [screen, category, productId, settings, serverSessionId, observation]);
 
   return { root, transport };

@@ -25,8 +25,10 @@ function screenText(root: HTMLElement): string {
   return parts.map(text => text.trim()).filter(Boolean).join('. ');
 }
 
-export function ReadAloudControls({ root, screenKey, voiceController }: {
+export function ReadAloudControls({ root, screenKey, voiceController, newCustomer = false }: {
   root: RefObject<HTMLDivElement | null>; screenKey: string; voiceController: VoiceController;
+  /** 첫 화면이 떠 있음(새 손님): 그때마다 화면 읽기와 누름 소리를 끕니다(OrderPage). */
+  newCustomer?: boolean;
 }) {
   const voice = useVoiceInput(voiceController);
   const [enabled, setEnabled] = useState(false);
@@ -93,6 +95,10 @@ export function ReadAloudControls({ root, screenKey, voiceController }: {
       audio.current = null;
     };
   }, []);
+  useEffect(() => {
+    if (!newCustomer) return;
+    stop(); stopSounds(); setEnabled(false); setSound(false);
+  }, [newCustomer]);
   useEffect(() => {
     if (!sound || !soundSupported) return;
     const click = (event: MouseEvent) => {
