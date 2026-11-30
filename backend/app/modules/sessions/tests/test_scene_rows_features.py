@@ -566,6 +566,39 @@ class SettingsOnTests(SwitchOn, SceneCase):
         self.assertIsNone(record.inputs["supports_on"], "no block: not known")
 
 
+class BackSpanOnTests(SwitchOn, SceneCase):
+    """backs_recent and misses_recent are summed over touch_span_s like fixes_recent (a slow back and option sheet
+    still meet); the press evidence of a window and the trajectory history keep each window's own counts."""
+
+    def test_a_back_and_the_options_dialog_opened_in_a_later_window_open_the_add_highlight(self):
+        closed, opened = (interaction_block(options_open=state, **PLAIN) for state in (False, True))
+        _, back = self.window(0, 1, backs=1, interaction=closed)
+        self.assertEqual((back.inputs["backs_recent"], back.decision["transition"]), (1, "none"),
+                         "the plain menu: a back points at nothing")
+        response, record = self.window(1, 2, interaction=opened)
+        self.assertEqual((record.inputs["backs_segment"], record.inputs["backs_recent"]), (0, 1))
+        self.assertEqual((response.json()["support"]["name"], response.json()["support"]["target_id"]),
+                         ("highlight_next_action", "cart-add"))
+        other = self.new_session()
+        self.window(0, 1, session_id=other, backs=1, interaction=closed)
+        for start in range(1, 6):
+            self.window(start, start + 1, session_id=other, interaction=closed)
+        response, record = self.window(6, 7, session_id=other, interaction=opened)
+        self.assertEqual((record.inputs["backs_recent"], response.json()["support"]), (0, PLACEHOLDER_SUPPORT),
+                         "the back's window ended 6 s before: out of the span")
+
+    def test_the_press_evidence_and_the_history_read_each_windows_own_back(self):
+        _, first = self.window(0, 1, taps=0, backs=1)
+        _, second = self.window(1, 2, taps=0)
+        _, third = self.window(2, 3, taps=0)
+        self.assertEqual([(r.inputs["backs_recent"], r.inputs["measurable"]) for r in (first, second, third)],
+                         [(1, True), (1, True), (1, False)],
+                         "the window ending 2 s holds no back of its own: no press evidence for the one after it")
+        self.assertEqual([h["touch"]["backs"] for h in self.repository.history(self.session_id)], [1, 0, 0])
+
+
+
+
 class SceneSignalsOffTests(SceneCase):
     def test_with_the_switch_off_a_body_with_the_block_is_accepted_and_not_read(self):
         self.engine_tags(1)

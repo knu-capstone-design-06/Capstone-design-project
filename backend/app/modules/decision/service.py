@@ -24,7 +24,7 @@ from app.infrastructure.external.jev_client import JevClient
 from app.infrastructure.external.jev_schemas import JevRequest, NoulAnswer, ScoreAnswer
 from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, StageInput
 from app.modules.decision.repository import DecisionRepository
-from app.modules.decision.rule_table import apply, decide, tick
+from app.modules.decision.rule_table import apply, decide, react, tick
 from app.modules.decision.schemas import (
     CHANGE_EVENT, CHANGED, PILOT_PARAMS, SCREEN_FLOW, STALE, ChangeNote, Decision, DecisionParams, JevRecord,
     PairedVision, SessionState, VisionWindow, WindowInput, WindowRecord,
@@ -45,14 +45,16 @@ def window_input(window: FeatureWindowRequest, measurable: bool, situation: dict
                  pause_s: float | None = None, **extra) -> WindowInput:
     """One rule-table line from a /features window.
 
-    The contract's five touch counts fill what they can: presses, misses and backs. The screen id gives the steps
+    The contract's five touch counts fill what they can: presses, misses and backs (this window's own as
+    misses_segment and backs_segment; misses_recent and backs_recent are these too unless extra gives the span sums
+    DecisionService._input makes of them). The screen id gives the steps
     left and, against the previous window's screen, whether the order moved forward (cart_progress). The pause and
     the options dialog come from the order screen's pilot block under the demonstration switch only
     (sessions/service.interaction_inputs), None otherwise. The vision situation and gaze come from the AI engine
     window paired with it (paired_vision), None without one. extra: the further WindowInput fields the session
     service gives under the switch (cart_items, the scene-signal counts of this window) and the span sums
-    DecisionService._input makes of them (fixes_recent, zoom_attempt); None otherwise, so near-miss fixes stay None
-    without the switch.
+    DecisionService._input makes of them (fixes_recent, zoom_attempt; misses_recent and backs_recent in both modes);
+    None otherwise, so near-miss fixes stay None without the switch.
     """
     touch = window.touch
     # Progress is known only between two screens of the flow: with a screen id outside it (the voice API's
@@ -63,11 +65,12 @@ def window_input(window: FeatureWindowRequest, measurable: bool, situation: dict
     known = previous_screen in SCREEN_FLOW and window.screen_id in SCREEN_FLOW
     path = [SCREEN_FLOW.index(s) for s in (previous_screen, *between, window.screen_id) if s in SCREEN_FLOW]
     forward = known and any(later > earlier for earlier, later in zip(path, path[1:]))
+    counts = {"misses_recent": touch.miss_tap_count, "backs_recent": touch.back_count, **extra}
     return WindowInput(
         t=window.window_end.timestamp(), measurable=measurable, situation=situation, screen=window.screen_id,
-        steps_left=steps_left(window.screen_id), gaze=gaze, misses_recent=touch.miss_tap_count,
-        backs_recent=touch.back_count, pause_s=pause_s, taps_segment=touch.tap_count,
-        progress_segment=forward if known else None, options_open=options_open, **extra,
+        steps_left=steps_left(window.screen_id), gaze=gaze, pause_s=pause_s, taps_segment=touch.tap_count,
+        progress_segment=forward if known else None, options_open=options_open,
+        misses_segment=touch.miss_tap_count, backs_segment=touch.back_count, **counts,
     )
 
 
@@ -85,12 +88,13 @@ def change_events(scene_tags: Sequence[SceneTag]) -> list[str]:
 
 
 def recent_signals(own: dict, earlier: Sequence[tuple[float, dict]], t: float, span_s: float) -> dict:
-    """fixes_recent (4-1) and zoom_attempt (2-1) of the window ending at t: its own scene-signal counts (own:
-    fixes_segment, zoom_attempts_segment) summed with those of the earlier windows' input lines ((end, inputs) in
-    `earlier`) that ended in (t - span_s, t), span_s = touch_span_s (window-granular: a /features window counts whole
-    when its end lies in the span; with the order screen's 1 s windows that is this window and the four before it,
-    about (t - 5, t]). A sum is None when this window or any of those lacks the count (no block, a malformed one, or
-    null). zoom_attempt is true for a sum of one or more."""
+    """fixes_recent (4-1), zoom_attempt (2-1), misses_recent and backs_recent (4-2) of the window ending at t: its own
+    counts (own: fixes_segment, zoom_attempts_segment from the scene signals; misses_segment, backs_segment from the
+    contract's touch counts) summed with those of the earlier windows' input lines ((end, inputs) in `earlier`) that
+    ended in (t - span_s, t), span_s = touch_span_s (window-granular: a /features window counts whole when its end lies
+    in the span; with the order screen's 1 s windows that is this window and the four before it, about (t - 5, t]). A
+    sum is None when this window or any of those lacks the count (no block, a malformed one, or null). zoom_attempt is
+    true for a sum of one or more."""
     span = [inputs for end, inputs in earlier if t - span_s < end < t]
 
     def total(key: str) -> int | None:
@@ -98,7 +102,8 @@ def recent_signals(own: dict, earlier: Sequence[tuple[float, dict]], t: float, s
         return None if any(count is None for count in counts) else sum(counts)
 
     zooms = total("zoom_attempts_segment")
-    return {"fixes_recent": total("fixes_segment"), "zoom_attempt": None if zooms is None else zooms >= 1}
+    return {"fixes_recent": total("fixes_segment"), "zoom_attempt": None if zooms is None else zooms >= 1,
+            "misses_recent": total("misses_segment"), "backs_recent": total("backs_segment")}
 
 
 # No source. Window times come from the frontend clock, which may run ahead of or behind the server's by a
@@ -286,14 +291,15 @@ class DecisionService:
         windows paired_vision gives this window (sessions/service.measurable_here, under the demonstration switch).
 
         The session's own recorded windows on its current timeline only, as the scene-signal sums in _input read
-        them: judged windows of the current epoch, not those recorded only (STALE). Their input lines hold the taps
-        (taps_segment) and backs (backs_recent), their record time t is their end. Called after place() and before
+        them: judged windows of the current epoch, not those recorded only (STALE). Their input lines hold the window's
+        own taps (taps_segment) and backs (backs_segment; backs_recent is a span sum that would lend an earlier back
+        to a window without one), their record time t is their end. Called after place() and before
         observe() records this window: the epoch is the one this window is placed in (a window that confirms a clock
         move has started the new one), and this window is not among the records."""
         after, t = pairing_after(window).timestamp(), window.window_end.timestamp()
         epoch = self._repository.state(session_id).epoch
         return any(w.epoch == epoch and w.jev != STALE and after < w.t < t
-                   and ((w.inputs.get("taps_segment") or 0) > 0 or (w.inputs.get("backs_recent") or 0) > 0)
+                   and ((w.inputs.get("taps_segment") or 0) > 0 or (w.inputs.get("backs_segment") or 0) > 0)
                    for w in self._repository.windows(session_id))
 
     def _input(self, session_id: str, window: FeatureWindowRequest, measurable: bool, situation, gaze,
@@ -316,9 +322,12 @@ class DecisionService:
         crossed = {id(w) for w, after in zip(recorded, [w.epoch for w in recorded[1:]] + [epoch]) if after > w.epoch}
         windows = [w for w in recorded if w.jev != STALE or id(w) in crossed]
         judged = [w for w in windows if w.epoch < epoch] + [w for w in windows if w.epoch == epoch and w.t <= t]
-        # The scene-signal sums read the judged windows of this epoch only: their times are on this one timeline.
+        # The span sums read the judged windows of this epoch only: their times are on this one timeline. The contract's
+        # misses and backs of this window go with its scene-signal counts.
+        touch = window.touch
+        own = {**extra, "misses_segment": touch.miss_tap_count, "backs_segment": touch.back_count}
         extra = {**extra, **recent_signals(
-            extra, [(w.t, w.inputs) for w in judged if w.epoch == epoch and w.jev != STALE], t, self._params.touch_span_s)}
+            own, [(w.t, w.inputs) for w in judged if w.epoch == epoch and w.jev != STALE], t, self._params.touch_span_s)}
         seen = [i for i, w in enumerate(judged) if w.jev != STALE and w.inputs.get("measurable")
                 and w.inputs.get("screen") in SCREEN_FLOW]
         if not seen:

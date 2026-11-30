@@ -518,17 +518,29 @@ class StartAskTests(unittest.TestCase):
 
 
 class RecentSignalsTests(unittest.TestCase):
-    """The two scene-signal counts summed over touch_span_s, window by window."""
+    """The two scene-signal counts and the contract's misses and backs summed over touch_span_s, window by window."""
 
     @staticmethod
-    def counts(fixes, zooms=0):
-        return {"fixes_segment": fixes, "zoom_attempts_segment": zooms}
+    def counts(fixes, zooms=0, misses=0, backs=0):
+        return {"fixes_segment": fixes, "zoom_attempts_segment": zooms, "misses_segment": misses, "backs_segment": backs}
 
     def test_the_windows_ending_inside_the_span_are_summed_with_this_one(self):
-        earlier = [(4.0, self.counts(5)), (5.0, self.counts(1, 1)), (8.0, self.counts(2, 1)), (10.0, self.counts(7))]
-        self.assertEqual(recent_signals(self.counts(1), earlier, 10.0, P.touch_span_s),
-                         {"fixes_recent": 3, "zoom_attempt": True},
+        earlier = [(4.0, self.counts(5, backs=1)), (5.0, self.counts(1, 1, misses=4)), (8.0, self.counts(2, 1, 1, 1)),
+                   (10.0, self.counts(7, misses=9, backs=9))]
+        self.assertEqual(recent_signals(self.counts(1, misses=2), earlier, 10.0, P.touch_span_s),
+                         {"fixes_recent": 3, "zoom_attempt": True, "misses_recent": 3, "backs_recent": 1},
                          "(5, 10): the window ending at 5 s is out, and one recorded at 10 s is not this one")
+
+    def test_a_back_counts_while_its_window_ends_in_the_span(self):
+        # A back and the options dialog opened in a later 1 s window both reach 4-2 (the back is counted over the span).
+        backs = {6: 1}                                    # the order screen's 1 s windows; a back in the one ending 6 s
+
+        def backs_recent(t):
+            earlier = [(float(end), self.counts(0, backs=backs.get(end, 0))) for end in range(1, t)]
+            return recent_signals(self.counts(0, backs=backs.get(t, 0)), earlier, float(t), P.touch_span_s)["backs_recent"]
+
+        self.assertEqual([backs_recent(t) for t in range(5, 13)], [0, 1, 1, 1, 1, 1, 0, 0],
+                         "counted in the windows ending 6 s to 10 s; out from 11 s (6 s is not after 11 - 5)")
 
     def test_with_1_s_windows_the_sum_covers_this_window_and_the_four_before_it(self):
         def windows(fixes):
@@ -542,10 +554,11 @@ class RecentSignalsTests(unittest.TestCase):
 
     def test_no_zoom_attempt_is_false_and_a_missing_count_unknown(self):
         self.assertEqual(recent_signals(self.counts(0), [(8.0, self.counts(0))], 10.0, P.touch_span_s),
-                         {"fixes_recent": 0, "zoom_attempt": False})
+                         {"fixes_recent": 0, "zoom_attempt": False, "misses_recent": 0, "backs_recent": 0})
         self.assertEqual(recent_signals(self.counts(1), [(8.0, self.counts(None, None))], 10.0, P.touch_span_s),
-                         {"fixes_recent": None, "zoom_attempt": None})
-        self.assertEqual(recent_signals({}, [], 10.0, P.touch_span_s), {"fixes_recent": None, "zoom_attempt": None},
+                         {"fixes_recent": None, "zoom_attempt": None, "misses_recent": 0, "backs_recent": 0})
+        self.assertEqual(recent_signals({}, [], 10.0, P.touch_span_s),
+                         {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None},
                          "no block in this window (the switch off)")
 
 
@@ -557,6 +570,16 @@ def changed_state(*ids):
 
 class NewCustomerRowTests(unittest.TestCase):
     """2-2 continue_or_new_order: a press with a cart after a new-customer event; the first press uses the event."""
+
+    def test_a_press_that_withdraws_a_held_3_2_wait_keeps_the_event_for_the_next_press(self):
+        # The leaving customer's phone opened the 3-2 wait; the new customer's first press only withdraws it.
+        state, (wait,) = play(changed_state(), phone_line(10))
+        self.assertEqual(opened(wait), WAIT)
+        state, (withdrawn,) = play(state, line(12, cart_items=1))
+        self.assertEqual((withdrawn.transition, withdrawn.support, state.user_changed_pending), ("withdraw", WAIT, [A]),
+                         "the withdrawing press does not use the event")
+        _, (asked,) = play(state, line(14, cart_items=1))
+        self.assertEqual(opened(asked), SWAP, "the next press opens 2-2")
 
     def test_a_press_that_withdraws_a_held_4_2_highlight_with_progress_keeps_the_event_for_the_next_press(self):
         # A held 4-2 (or 3-1) withdrawn by a press that moves the order on (cart_progress).
@@ -573,6 +596,7 @@ class NewCustomerRowTests(unittest.TestCase):
                          ("open", SWAP, "2-2", "propose", 0, ("swap", A)))
         self.assertEqual(asked.form(), ("none", True))
         self.assertEqual(state.user_changed_pending, [], "used up")
+
 
     def test_not_without_the_event_the_press_or_the_cart(self):
         _, (none,) = play(SessionState(first_press=True), line(10, cart_items=1))
@@ -780,6 +804,61 @@ class LowVisionRowTests(unittest.TestCase):
                 _, (review, menu) = play(state, line(lapse + 4, screen="review", **second),
                                          line(lapse + 6, **second))
                 self.assertIn(opened(review), (BIG, LARGE_TEXT), "a new screen visit")
+
+
+class JevQuestionRowTests(unittest.TestCase):
+    """Every row that can ask Jev builds its question and the stage state from a decision of today's table (JEV_STAGES
+    state_scores): the five state questions, the row's own question, the 2-1
+    keys in the state for the 2-1 rows, and a state and questions that serialize."""
+
+    def asked(self, inp, state=SessionState(), params=P):
+        import json
+        from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, StageInput
+        decision = decide(inp, state, params)
+        self.assertIsNotNone(decision.jev_request, f"{decision.support} asks Jev")
+        stage_state, questions = ScoreStage().build(StageInput(inp, state, decision, None))
+        self.assertTrue(set(STATE_QUESTIONS) <= set(questions))
+        json.dumps([stage_state, questions])
+        return decision, stage_state, questions
+
+    def test_each_row_that_can_ask_builds_its_question_from_todays_table(self):
+        from app.modules.decision.rule_table import CHOICE_CRITERIA, FIT_CRITERIA
+        queue = lambda inp: replace(inp, situation={**inp.situation, "name": QUEUE})
+        face, lapse = {APPROACH: True}, 10 + P.no_response_s
+        ring_state, _ = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face))
+        ring_state, _ = tick(ring_state, lapse, P)
+        cases = (   # (row, input, state, params, question name, criteria)
+            ("3-1 notice", queue(line(10, tags={})), SessionState(), P, "proposal_fits", FIT_CRITERIA["remaining_steps_notice"]),
+            ("4-1 facing", line(10, tags={}, **FACING_TREMOR), SessionState(), P, "proposal_fits", FIT_CRITERIA[BIG]),
+            ("4-2", line(10, tags={}, backs_recent=P.lost_back_min), SessionState(), P, "proposal_fits", FIT_CRITERIA[HIGHLIGHT]),
+            ("2-1 zoom", line(10, tags={}, zoom_attempt=True), SessionState(), P, "proposal_fits", FIT_CRITERIA[LARGE_TEXT]),
+            ("2-1 face", line(10, tags=face), SessionState(), P, "proposal_fits", FIT_CRITERIA[LARGE_TEXT]),
+            ("2-1 ring", line(lapse, taps=0, tags=face), ring_state, P, "proposal_fits", FIT_CRITERIA[LARGE_VIEW]),
+        )
+        for name, inp, state, params, question, criteria in cases:
+            with self.subTest(name):
+                decision, stage_state, questions = self.asked(inp, state, params)
+                self.assertIn(question, questions)
+                if criteria is not None:
+                    self.assertEqual(questions[question]["criteria"], criteria)
+                else:
+                    self.assertEqual(set(questions[question]["criteria"]), set(decision.cues["options"]))
+                    self.assertTrue(set(decision.cues["options"]) <= set(CHOICE_CRITERIA))
+                if decision.scene == "2-1":
+                    self.assertEqual((stage_state["touch"]["zoom_attempt"], stage_state["vision"]["face_approach"]),
+                                     (inp.zoom_attempt, scene_tag(inp, APPROACH)), "the cues the 2-1 question names reach Jev")
+                else:
+                    self.assertNotIn("face_approach", stage_state["vision"])
+
+    def test_rows_that_do_not_ask_build_only_the_state_questions(self):
+        from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, StageInput
+        for name, inp in (("1-2", line(10, tags={SEATED: True})), ("1-1", line(10, tags={AID_USE: True})),
+                          ("4-1 gaze unknown", line(10, tags={}, fixes_recent=P.tremor_miss_min_no_gaze))):
+            with self.subTest(name):
+                decision = decide(inp, SessionState(), P)
+                self.assertIsNone(decision.jev_request)
+                _, questions = ScoreStage().build(StageInput(inp, SessionState(), decision, None))
+                self.assertEqual(set(questions), set(STATE_QUESTIONS))
 
 
 def queue_line(t, cart, screen="menu", **fields):

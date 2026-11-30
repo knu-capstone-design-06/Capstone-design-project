@@ -342,7 +342,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.last_t, (T0 + timedelta(seconds=6)).timestamp())
         rows = self.repository.windows("s1")
         self.assertEqual([r.jev for r in rows], ["asked", "asked", STALE])
-        self.assertEqual(rows[-1].inputs["backs_recent"], 1, "the late window is still a comparison row")
+        self.assertEqual((rows[-1].inputs["backs_segment"], rows[-1].inputs["backs_recent"]), (1, 2),
+                         "the late window is still a comparison row: its own back, and with the back at 2 s in its span")
         self.assertEqual(len(calls), 2, "Jev is not asked about a late window")
         self.assertEqual(len(self.repository.history("s1")), 2, "the trajectory reads judged windows only")
         # The next window reads its previous screen from the last judged window (review), not the late one.

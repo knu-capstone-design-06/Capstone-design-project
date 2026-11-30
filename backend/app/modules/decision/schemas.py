@@ -128,6 +128,8 @@ class WindowInput:
     screen: str | None = None              # screen id at t
     steps_left: int | None = None          # screens left before the order ends; None = unknown
     gaze: bool | None = None               # facing the screen at the window end; None = the camera cannot tell
+    # misses_recent, backs_recent: this window's own counts (misses_segment, backs_segment) summed with those of the
+    # session's windows that ended in the recent span, as fixes_recent (service.recent_signals)
     misses_recent: int | None = None       # presses outside every button in the recent span
     fixes_recent: int | None = None        # near misses fixed at once in the recent span
     backs_recent: int | None = None        # backs (review -> menu) in the recent span
@@ -154,6 +156,11 @@ class WindowInput:
     # The supports the customer already has on at t (touch.interaction ui_settings and voice_enabled, read under
     # DECISION_SEND_SUPPORT; sessions/service.settings_on): counted as active by the rows. None = not known.
     supports_on: tuple | None = None
+    # This window's own contract counts (touch.miss_tap_count, touch.back_count), the parts misses_recent and
+    # backs_recent are summed from; the press evidence of a window (DecisionService.pressed_before) and the trajectory
+    # history read them.
+    misses_segment: int | None = None
+    backs_segment: int | None = None
 
 
 @dataclass(frozen=True)
@@ -311,7 +318,12 @@ class SessionState:
 RULES_VERSION = "rule_table_v2"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
-QUESTIONS_VERSION = "jev_questions_v2"
+# v3 (2026-12-01): large_text's fit criteria name both of its cues, the zoom attempt and the face close to the screen
+# (the face path of the 2-1 ask), and the stages' state carries the keys the decision's own question adds
+# (jev_questions.with_decision_cues: the 2-1 keys reach Jev with the 2-1 question, which names them).
+# v4 (2026-12-01): the touch counts misses_recent and backs_recent given to Jev are sums over touch_span_s (before: the
+# window's own counts).
+QUESTIONS_VERSION = "jev_questions_v4"
 
 
 @dataclass(frozen=True)

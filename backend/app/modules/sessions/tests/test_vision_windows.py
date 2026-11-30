@@ -67,7 +67,7 @@ class VisionWindowEntryTests(unittest.TestCase):
         self.assertIsNotNone(kept.received_at.tzinfo)
 
     def test_the_body_may_leave_out_its_session_id_and_other_keys_are_not_read(self):
-        # The engine sends no `detectors` (review row 13): the model does not carry it; a key it does not know is
+        # The engine sends no `detectors`: the model does not carry it; a key it does not know is
         # ignored, as for every request model here.
         session_id = self.session()
         body = engine_window(session_id, detectors={"heads": "yes"})
@@ -500,7 +500,7 @@ class PairedFeaturesTests(FeaturesAppCase):
                                                      "face_seen", "scene_tags", "situation_window_end"})
         self.assertEqual(record.vision_window["situation_window_end"], at(2), "one window gave both")
         self.assertEqual(record.vision_window["scene_tags"], ENGINE_WINDOW["observations"]["scene_tags"],
-                         "the paired window's scene tags, for the later rows (review row 13)")
+                         "the paired window's scene tags, for the later rows")
         self.assertEqual((record.vision_window["window_start"], record.vision_window["window_end"]), (at(1), at(2)))
 
     def test_a_tag_in_the_earlier_of_two_segments_opens_3_1(self):
@@ -562,18 +562,21 @@ class PairedFeaturesTests(FeaturesAppCase):
 
     def test_without_an_engine_window_record_and_answer_are_those_of_the_pre_integration_backend(self):
         # Fixed values: the same window (menu, one tap and one back, 10:00:00-10:00:02) through the backend of the base
-        # commit 1a8852c, before this integration, with the same ai-engine stub (review row 11).
+        # commit 1a8852c, before this integration, with the same ai-engine stub, so the integration is shown to leave
+        # them unchanged.
         response, record = self.features(0, 2, backs=1)
         self.assertEqual(response.content, b'{"session_id":"' + self.session_id.encode()
                          + b'","ai_available":true,"states":{"normal":0.167,"touch_difficulty":0.833,'
                            b'"navigation_difficulty":0.0,"visual_difficulty":0.056,"hesitation":0.1},'
                            b'"model_version":"dummy-0.1"' + PLACEHOLDER_BYTES)
-        # The input fields the scene rows added after it are None without the switch.
+        # The input fields the scene rows added after it are None without the switch, but for the window's own contract
+        # counts that misses_recent and backs_recent are summed from (misses_segment, backs_segment).
         self.assertEqual(record.inputs, {
             "t": 1795600802.0, "measurable": True, "situation": None, "screen": "menu", "steps_left": 2, "gaze": None,
             "misses_recent": 0, "fixes_recent": None, "backs_recent": 1, "pause_s": None, "taps_segment": 1,
             "progress_segment": None, "options_open": None, "cart_items": None, "fixes_segment": None,
-            "zoom_attempts_segment": None, "zoom_attempt": None, "can_offer": None, "supports_on": None})
+            "zoom_attempts_segment": None, "zoom_attempt": None, "can_offer": None, "supports_on": None,
+            "voice_inputs": None, "misses_segment": 0, "backs_segment": 1})
         self.assertEqual(record.decision, {
             "transition": "open", "support": "highlight_next_action", "scene": "4-2", "action": "apply",
             "decision_id": "d0001", "reason": "row 4-2 rank 7", "tag": None,
