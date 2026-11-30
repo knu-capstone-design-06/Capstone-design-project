@@ -129,6 +129,14 @@ class VoiceRepository:
             self._keys[(session_id, key)] = record.request_id
             return record, True
 
+    def request_ids(self, session_id: str, accepted_by: datetime | None = None) -> frozenset[str]:
+        """The ids of the session's kept voice requests (each accepted request once; a replay of the same key is no
+        new request). With accepted_by, only those accepted at or before it (accepted_at, this repository's clock: the
+        server's UTC wall clock by default)."""
+        with self._lock:
+            return frozenset(rid for rid, r in self._records.items() if r.session_id == session_id
+                             and (accepted_by is None or r.accepted_at <= accepted_by))
+
     def get(self, session_id: str, request_id: str) -> VoiceRequestStatus | None:
         with self._lock:
             record = self._records.get(request_id)

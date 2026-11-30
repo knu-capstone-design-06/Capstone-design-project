@@ -67,6 +67,15 @@ class PilotSettings(BaseModel):
     voice_enabled: StrictBool | None = None
 
 
+class PilotVoiceCommands(BaseModel):
+    """touch.interaction.voice_command_ids (schema touch-interaction-pilot-v1): one id per utterance the order screen
+    handled itself in this session so far (go to the review screen, confirm the order, back to the menu), for which
+    no voice request was made. The list only grows and its ids are unique within the session; absent, null or empty:
+    none. Read apart from the other parts of the block, under DECISION_SEND_SUPPORT only; a list that fails this model
+    is not read."""
+
+    schema_version: Literal["touch-interaction-pilot-v1"]
+    voice_command_ids: list[Name] | None = None
 
 
 class SceneSignalsPilot(BaseModel):

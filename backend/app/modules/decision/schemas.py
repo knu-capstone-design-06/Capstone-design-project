@@ -138,7 +138,6 @@ class WindowInput:
     progress_segment: bool | None = None   # a screen forward in this window; None = not known
     options_open: bool | None = None       # the options dialog is open at t
     cart_items: int | None = None          # items in the session's cart at t (its total quantity, the backend's own
-                                           # cart; read under DECISION_SEND_SUPPORT for a window with a press); None = not read
                                            # cart; read under DECISION_SEND_SUPPORT in every window: 2-2 on a press
                                            # or a voice input, 4-2 on the plain menu, 3-1's withdrawal once it grew);
                                            # None = not read
@@ -264,6 +263,9 @@ class SessionState:
     # window of its bound; from then on the session gets 1-2 only, whatever class a later window names
     # (rule_table.candidate_rows).
     wheelchair_seen: bool = False
+    # 2-2: the session's voice request ids (the voice API's) that a placed, measurable window has used as voice inputs
+    # (DecisionService.voice_inputs); kept here so they expire with the session's other records.
+    voice_used: list = field(default_factory=list)
 
     def snapshot(self) -> dict:
         held = None if self.held is None else {

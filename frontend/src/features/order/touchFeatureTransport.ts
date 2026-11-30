@@ -17,6 +17,8 @@ type FeatureOfferContext = {
   onState?: (state: TransmissionState['state']) => void;
   /** The screen's own gate for showing an ask (OrderPage canOfferSupport) when a window is built: its touch.scene_signals.can_offer (null without it). */
   askGate?: boolean;
+  /** Utterances the screen handled itself in this session (OrderPage), sent as touch.interaction.voice_command_ids when not empty. */
+  voiceCommandIds?: readonly string[];
 };
 export type TransmissionState = { state: 'idle' | 'skipped' | 'sending' | 'sent' | 'error' | 'stopped'; sent: number; lastWindowEnd: string | null };
 /**
@@ -143,7 +145,9 @@ export function createTouchFeatureTransport(send: Send, read: () => FeatureLog |
       // The two pilot blocks (interaction, scene_signals) go only with the pilot flag; the base request keeps the five counts.
       const { interaction, scene_signals: _sceneSignals, ...baseTouch } = window.touch;
       const visitId = interaction?.visit_id;
-      const body = offer?.includeInteraction === false ? { ...window, touch: baseTouch } : window;
+      const ids = offer?.voiceCommandIds ?? [];
+      const withIds = interaction && ids.length ? { ...window, touch: { ...window.touch, interaction: { ...interaction, voice_command_ids: [...ids] } } } : window;
+      const body = offer?.includeInteraction === false ? { ...window, touch: baseTouch } : withIds;
       active = controller; status = { ...status, state: 'sending' };
       if (notifyEngine) {
         // The engine answers after handing on the windows this touch window releases when it can within its window interval,

@@ -21,6 +21,10 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
   onVoiceAsk?: () => void;
   /** 1-1 말로 주문을 지금 물을 수 있는지(backendSupport.ts의 voiceOrderAskable)입니다. */
   voiceOrder?: boolean;
+  /** 말로 주문이 지금 켜져 있는지입니다. 다른 화면 모드가 켜져 있으면 모드 묻기를 띄우지도 받아들이지도 않는 데 씁니다(otherModeOn). */
+  voiceOn?: boolean;
+  /** 이 세션에서 화면이 스스로 처리한 말의 ID입니다. 전송기가 touch.interaction.voice_command_ids로 보냅니다. */
+  voiceCommandIds?: readonly string[];
   transport: ReturnType<typeof createTouchFeatureTransport>; includeInteraction: boolean;
   onApply: (key: keyof Settings) => void;
   /** 1-1 말로 주문 질문의 대답: 예(on true)는 마이크 버튼과 같이 말로 주문을 켜고, 아니요(false)는 끕니다. */
@@ -99,6 +103,7 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     latest.current = { settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer: canOffer && current === null, askGate: canOffer,
       enlarge: enlargeOnly && current === null, enlargeGate: enlargeOnly };
     decision.current = { onDecision, onTransportState };
+    commandIds.current = voiceCommandIds;
     syncContext();
     if (offer && !current) setOffer(null);
   });

@@ -250,6 +250,21 @@ test('1-1 질문의 첫 대답: 혼자 쓰는 거절 "아니오"·"아닙니다"
   }
 });
 
+test('세 화면 모드는 하나가 켜져 있으면(손님이 켰든 키오스크가 켰든) 다른 두 모드의 묻기를 띄우지도 받아들이지도 않는다', () => {
+  const on = values => ({ ...initialSettings, ...values });
+  assert.equal(otherModeOn('voice_order', initialSettings, true), false, '말로 주문 카드는 자신이 켠 말로 주문을 다른 모드로 보지 않음');
+  for (const values of [{ lowScreen: true }, { largeText: true }, { largeButton: true }]) assert.equal(otherModeOn('voice_order', on(values), false), true, JSON.stringify(values));
+  assert.equal(otherModeOn('lower_screen', initialSettings, false), false);
+  assert.equal(otherModeOn('lower_screen', initialSettings, true), true, '말로 주문');
+  for (const values of [{ largeText: true }, { largeButton: true }]) assert.equal(otherModeOn('lower_screen', on(values), false), true, JSON.stringify(values));
+  for (const ask of ['enlarge', 'large_text', 'large_button']) {
+    assert.equal(otherModeOn(ask, on({ largeText: true }), false), false, `${ask}: 같은 모드(크게 보기)의 한쪽`);
+    assert.equal(otherModeOn(ask, on({ lowScreen: true }), false), true, `${ask}: 낮은 화면`);
+    assert.equal(otherModeOn(ask, initialSettings, true), true, `${ask}: 말로 주문`);
+  }
+  for (const ask of ['simple_screen', 'step_guide']) assert.equal(otherModeOn(ask, on({ lowScreen: true, largeText: true }), true), false, ask);
+});
+
 test('말로 주문: 메뉴에서 담은 메뉴가 있을 때 주문으로 나아가자는 말뿐이면 [주문 확인]이고, 다른 내용이 든 말이나 빈 장바구니는 지금처럼 서버로 보낸다', () => {
   const menu = { screen: 'menu', cartCount: 2 };
   for (const said of ['주문 확인', '주문 확인해 줘', '주문 확인해 주세요', '네, 주문 확인해 주세요', '주문할게요', '주문해 주세요', '결제할게요', '결제해 주세요', '주문확인!', '주문 하기']) {

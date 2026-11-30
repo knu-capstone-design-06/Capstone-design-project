@@ -235,6 +235,22 @@ class DecisionService:
     def in_flight(self, session_id: str) -> bool:
         return session_id in self._in_flight
 
+    def change_pending(self, session_id: str) -> bool:
+        """Whether the session holds a new-customer event no press or voice input has used yet (2-2)."""
+        return bool(self._repository.state(session_id).user_changed_pending)
+
+    def voice_inputs(self, session_id: str, accepted: frozenset[str], use: bool) -> int:
+        """How many of the session's accepted voice requests (`accepted`, the voice API's ids) no window has used yet;
+        use=True marks them used by this window (sessions/service, under the switch, once the decision showed it used
+        them). The used ids live in the session state (SessionState.voice_used), so they expire with it
+        (DecisionRepository's retention)."""
+        state = self._repository.state(session_id)
+        waiting = sorted(set(accepted) - set(state.voice_used))
+        if use and waiting:
+            state.voice_used.extend(waiting)
+            self._repository.save_state(session_id, state)
+        return len(waiting)
+
     def add_vision(self, session_id: str, window: VisionWindowRequest, received_at: datetime | None = None
                    ) -> ChangeNote | None:
         """Keep a window the AI engine posted for the session, for the /features windows that read it.

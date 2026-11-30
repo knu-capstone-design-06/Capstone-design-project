@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -136,6 +137,24 @@ def settings_on(touch: TouchFeatures) -> tuple | None:
     return (*on, VOICE) if block.voice_enabled is True else tuple(on)
 
 
+# The utterances the order screen handled itself are counted with the voice API's request ids under this prefix, so
+# an id of the screen's can never equal a request id.
+VOICE_COMMAND_PREFIX = "page:"
+
+
+def voice_command_ids(touch: TouchFeatures) -> frozenset[str]:
+    """The utterances the order screen handled itself (touch.interaction voice_command_ids, PilotVoiceCommands), read
+    with DECISION_SEND_SUPPORT only, as ids beside the voice API's request ids (VOICE_COMMAND_PREFIX). Empty when the
+    block or the list is absent or malformed."""
+    if touch.interaction is None:
+        return frozenset()
+    try:
+        block = PilotVoiceCommands.model_validate(touch.interaction)
+    except ValidationError:
+        return frozenset()
+    return frozenset(VOICE_COMMAND_PREFIX + cid for cid in block.voice_command_ids or ())
+
+
 def scene_signal_inputs(touch: TouchFeatures) -> dict:
     """fixes_segment, zoom_attempts_segment and can_offer for the rule table from the order screen's block
     touch.scene_signals (SceneSignalsPilot), read with DECISION_SEND_SUPPORT only: this window's two counts and the
@@ -155,9 +174,16 @@ def scene_signal_inputs(touch: TouchFeatures) -> dict:
 
 class SessionService:
     def __init__(self, repository: SessionRepository, ordering: OrderingRepository,
-                 decision: DecisionService | None = None, send_support: bool = False):
+                 decision: DecisionService | None = None, send_support: bool = False,
+                 voice_requests: Callable[[str, datetime], frozenset[str]] | None = None):
         self._repository = repository
         self._ordering = ordering
+        # The voice API's accepted requests of a session (VoiceRepository.request_ids), read under the switch: a voice
+        # request that no placed, measurable /features window has used yet is the new customer's first action for 2-2
+        # as a press is, and so is an utterance the order screen handled itself (touch.interaction voice_command_ids).
+        # The ids such a window has used are kept in the session's decision state
+        # (DecisionService.voice_inputs), so they expire with the session's other records.
+        self._voice_requests = voice_requests
         # Shadow judgment layer: runs beside the response and never changes it (docs/Jev-Integration.md), unless
         # send_support (DECISION_SEND_SUPPORT, the demonstration switch) puts the rule table's decision in support.
         self._decision = decision
@@ -248,6 +274,20 @@ class SessionService:
                     measurable = measurable_here(window, paired, self._decision.pressed_before(session_id, window))
                 else:
                     measurable = valid and (result.measurable or seen_without_touch(window, paired))
+                voice_ids, change_waits = None, False
+                commands = voice_command_ids(window.touch) if self._send_support else frozenset()
+                if self._send_support and (self._voice_requests is not None or commands):
+                    # The session's voice requests the server accepted, and the utterances the order screen handled
+                    # itself without one, that no window has used yet: counted here and used up after the decision
+                    # below (no await between the read and the update). A window reads only the requests accepted at
+                    # or before its own request arrived (received_at, taken before any await; the voice repository's
+                    # accepted_at, both the server's UTC wall clock): a window that waited in analysis cannot use an
+                    # utterance made after it arrived, which may belong to a customer whose change event has not
+                    # reached the backend yet. The screen's own ids need no time: they come in this window's body.
+                    voice_ids = (self._voice_requests(session_id, received_at) if self._voice_requests is not None
+                                 else frozenset()) | commands
+                    pilot["voice_inputs"] = self._decision.voice_inputs(session_id, voice_ids, use=False)
+                    change_waits = self._decision.change_pending(session_id)
                 situation = paired.situation if paired is not None else None
                 if self._send_support and paired is not None:
                     # The scene tags of every engine window in the bound, for the scene rows (true when any says true).
@@ -257,11 +297,19 @@ class SessionService:
                     gaze=paired.gaze if paired is not None else None,
                     ai_model_version=result.model_version if result is not None else None,
                     received_at=received_at, vision=paired, placed=placed, **pilot)
+                if voice_ids is not None and placed and measurable and pilot["voice_inputs"]:
+                    # Only a placed, measurable window uses a voice input (2-2 reads one there only); a window that is
+                    # not measurable or is recorded only (late, off the timeline) leaves it for the next one. Such a
+                    # window uses it unless its decision left a pending new-customer event for later (a held ask kept
+                    # 2-2 shut, or the window only withdrew something): then the input waits with the event. With no
+                    # event pending it is used here, as a press is, so it cannot open 2-2 for a later customer.
+                    if not (change_waits and "user_changed_used" not in decision.meta):
+                        self._decision.voice_inputs(session_id, voice_ids, use=True)
                 if self._send_support:
                     # This window's input line for the answer's execution fields (what execution() reads: the
                     # screen, its steps left and the options dialog).
                     now = window_input(window, measurable, **pilot)
-                    # One line per window, so a demonstration run can be read afterwards (review row 9).
+                    # One line per window, so a demonstration run can be read afterwards.
                     # The situation's own engine window is named too when it is not the latest one (the gaze's).
                     situation_from = "" if paired is None or paired.situation_window_end == paired.window_end \
                         else f" situation_window_end={paired.situation_window_end.isoformat()}"

@@ -25,7 +25,9 @@ Thresholds come from DecisionParams only; this file holds none.
                                                 window with the first press) that no press has used
                                                 (SessionState.user_changed_pending); the first press
                                                 after the event uses it, row or not, unless a held ask
-                                                keeps the row shut; asked once per event
+                                                keeps the row shut; asked once per event. A voice input
+                                                (WindowInput.voice_inputs: voice ordering has no press)
+                                                counts as that press in a measurable window
   1-2    lower_screen            propose  1     scene tag seated_height, or aid_use with the class       none
                                                 wheelchair; the session has had a press, the options
                                                 dialog not open, the screen's ask gate not false
@@ -100,6 +102,9 @@ from app.modules.decision.schemas import (
 )
 
 SESSION_SCOPE = ("session",)   # the scope of an ask made at most once per session (1-1, 1-2)
+# The supports that change the screen's mode: voice ordering, the low screen and 크게 보기 (two code names). They are not
+# to be on together (the owner, 2026-12-01), so while one of them is on the asks of the other two stay shut.
+MODES = (frozenset({VOICE}), frozenset({LOWER}), BIG_VIEW)
 
 WHAT = {   # one English line per support for Jev (names and English only)
     WAIT: "Wait and show nothing while the user talks with a companion",
@@ -190,6 +195,18 @@ def _withdraw_met(held: Held, inp: WindowInput) -> bool:
     return False
 
 
+def _other_mode_on(mode: frozenset, inp: WindowInput, state: SessionState) -> bool:
+    """Another of the three modes is on (the page's settings or accepted here); settings not known: none."""
+    on = set(inp.supports_on or ()) | set(state.active)
+    return any(other & on for other in MODES if other != mode)
+
+
+def _mode_shut(held: Held, inp: WindowInput, state: SessionState) -> bool:
+    """The held decision is an ask of one of the three screen modes, or the 2-1 help ring (which follows the 크게 보기
+    asks), and another mode is now on: its own gate (_other_mode_on) is shut, so it is withdrawn rather than left to
+    show over the other mode."""
+    mode = BIG_VIEW if held.support == LARGE_VIEW else next((m for m in MODES if held.support in m), None)
+    return mode is not None and _other_mode_on(mode, inp, state)
 
 
 def scene_tag(inp: WindowInput, name: str) -> bool | None:
@@ -238,9 +255,14 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     def free(support: str, scope: tuple) -> bool:
         return support not in excluded and not _withdrawn(state, support, scope)
 
+    def other_mode_on(mode: frozenset) -> bool:
+        return _other_mode_on(mode, inp, state)
+
     rows: list[Row] = []
     changes = state.user_changed_pending                         # 2-2: a press with a cart after a new customer came
-    if inp.taps_segment and inp.cart_items and changes:
+    # A voice input (a request the session's voice API accepted since the previous window) is the new customer's first
+    # action as a press is: voice ordering has no press. Only measurable windows reach this row.
+    if (inp.taps_segment or inp.voice_inputs) and inp.cart_items and changes:
         swap_scope = ("swap", changes[-1])                       # one ask per event: the id received last
         if free(SWAP, swap_scope):
             rows.append(Row(SWAP, "2-2", "propose", 0, False, None, False,
@@ -251,13 +273,13 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     offerable = dialog_closed and inp.can_offer is not False
     if pressed and offerable:                                    # 1-2, then 1-1 (equal rank: the first listed opens)
         seated, wheelchair = scene_tag(inp, SEATED), aid_class(inp) == WHEELCHAIR   # a wheelchair: 1-2, never 1-1
-        if (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE):
+        if (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE) and not other_mode_on(MODES[1]):
             rows.append(Row(LOWER, "1-2", "propose", 1, False, None, False,
                             cues={SEATED: seated, "aid_class": aid_class(inp)}, scope=SESSION_SCOPE))
         # voice ordering exists on the menu screen only; a wheelchair read in any window of this bound, whatever class
         # the freshest one names, or earlier in the session: 1-2 only
         if (scene_tag(inp, AID_USE) is True and not wheelchair_seen(inp) and not state.wheelchair_seen
-                and inp.screen == "menu" and free(VOICE, SESSION_SCOPE)):
+                and inp.screen == "menu" and free(VOICE, SESSION_SCOPE) and not other_mode_on(MODES[0])):
             rows.append(Row(VOICE, "1-1", "propose", 1, False, None, False, cues={AID_USE: True}, scope=SESSION_SCOPE))
     phone = phone_path(inp)
     if (tag == BUSY or phone) and WAIT not in excluded:          # 3-2: a session action, re-opened at every trigger
@@ -268,7 +290,8 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     steps_open = inp.steps_left is None or inp.steps_left > 0
     tremor = None                                                                    # 4-1 (steps left)
     deferred = _withdrawn(state, DEFER, tag_scope)
-    big_view_free = free(BIG, screen_scope) and free(LARGE_TEXT, screen_scope)     # 크게 보기: either code name
+    big_view_free = (free(BIG, screen_scope) and free(LARGE_TEXT, screen_scope)    # 크게 보기: either code name
+                     and not other_mode_on(BIG_VIEW))
     if steps_open and inp.fixes_recent is not None and not deferred and big_view_free:
         cues = {"misses_recent": inp.misses_recent, "fixes_recent": inp.fixes_recent, "facing_screen": inp.gaze}
         if inp.gaze is True and inp.fixes_recent >= p.tremor_miss_min:
@@ -427,16 +450,19 @@ def _transition(held: Held | None, row: Row) -> str:
 
 
 def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Decision:
-    """One decision for one window (JP 0-3 order: not measurable -> keep / none, except that the phone path may open or
+    """One decision for one window (JP 0-3 order, after a held mode ask or help ring whose gate another screen mode
+    now shuts is withdrawn, measurable or not: not measurable -> keep / none, except that the phone path may open or
     keep the 3-2 wait there; withdraw; no row -> keep / none;
     nothing held -> open; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks
     ahead or a shown quiet notice meets an ask; else keep)."""
     known, name, tag_scope, screen_scope, meta = _window_scopes(inp, state)
     if inp.taps_segment:                                    # a press, measurable or not
         meta["pressed"] = True
-        # The first press after a change uses it, row or not: 2-2 opens with a cart, an empty or unknown cart uses it up.
-        # A held ask keeps every row but a 3-2 wait ranked ahead of it shut (_transition): the event waits for a press
-        # after that ask has ended.
+    # The first press after a change uses it, row or not: 2-2 opens with a cart, an empty or unknown cart uses it up.
+    # A held ask keeps every row but a 3-2 wait ranked ahead of it shut (_transition): the event waits for a press
+    # after that ask has ended. A voice input counts as that press, in a measurable window only (where the 2-2 row can
+    # open; a voice input does not count as the session's first press).
+    if inp.taps_segment or (inp.voice_inputs and inp.measurable):
         asking = state.held is not None and state.held.action == "propose"
         if state.user_changed_pending and not asking:
             meta["user_changed_used"] = list(state.user_changed_pending)
@@ -445,6 +471,13 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
     if wheelchair_seen(inp):
         meta["wheelchair_seen"] = True
     held = state.held
+    if held is not None and _mode_shut(held, inp, state):
+        # Another screen mode was turned on while a mode ask (or the help ring) was held, e.g. by hand while a sheet hid
+        # the ask: it goes now, in its scope like the other withdrawals, so it never shows over the other mode. In a
+        # window that is not measurable too: the settings are the order screen's own, not a camera cue.
+        meta.pop("user_changed_used", None)
+        return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
+                        decision_id=held.decision_id, reason="withdraw condition other_mode_on")
     if not inp.measurable:
         # The phone path (phone_use true) is a camera observation of the main user, often with the face lost: it counts
         # for the 3-2 row and its hold only, never for the other rows (the vision rule table's decide 0'').
