@@ -344,8 +344,8 @@ Capstone-design/
 
 현재 명세 파일:
 
-- [`contract/frontend-backend.openapi.yaml`](contract/frontend-backend.openapi.yaml): 프론트엔드 ↔ 백엔드 0.4.1. 기존 네 API 형식 유지 및 상품·장바구니·모의 주문 API 초안 추가
-- [`contract/backend-ai.openapi.yaml`](contract/backend-ai.openapi.yaml): 백엔드 ↔ ai-engine
+- [`contract/frontend-backend.openapi.yaml`](contract/frontend-backend.openapi.yaml) 0.5.0은 프론트엔드 ↔ 백엔드 계약입니다. 백엔드는 `/features`의 선택형 `touch.interaction`을 검증해 판단 계층까지 전달합니다. 규칙표 평가, 창 기록, Jev 질문은 기존 입력을 사용합니다.
+- [`contract/backend-ai.openapi.yaml`](contract/backend-ai.openapi.yaml)은 백엔드 ↔ ai-engine 계약입니다. 내부 `/v1/analyze`의 터치 입력은 기존 지표 5개로 구성합니다.
 - [`contract/voice.openapi.yaml`](contract/voice.openapi.yaml): 프론트엔드 ↔ 백엔드 음성 요청. 팀 검토 전 제안(판 번호는 파일의 `info.version`)
 
 신규 주문 API 6개는 `x-contract-status: draft`로 표시한 팀 검토용 명세입니다. 설계 이유·미정 정책은 [`docs/Product-Cart-Order-API-Draft.md`](docs/Product-Cart-Order-API-Draft.md)에 기록합니다. 명세 반영은 서버 구현이나 실제 주문·결제 연결 완료를 의미하지 않습니다. 프론트 호출 함수·타입·화면은 초안에 맞춰 준비했으며 `x-frontend-status: prepared`, 서버 주문 API는 `x-backend-status: implemented`로 구분합니다. 백엔드 라우터·서비스·메모리 저장소·시연 상품 데이터는 PR #40에서 구현했습니다. 프론트의 주요 주문 흐름·응답 유실 재확인은 2026-10-14 실제 백엔드를 연결해 검증했습니다. 미정 계약·정책은 팀에서 합의합니다. 구체적인 담당자·일정은 팀에서 정하고 PR에 기록합니다.
