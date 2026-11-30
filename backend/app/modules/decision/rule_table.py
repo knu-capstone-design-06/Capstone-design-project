@@ -523,10 +523,10 @@ def react(state: SessionState, reaction: str, decision_id: str | None = None, su
 
 def choose(state: SessionState, decision_id: str, support: str, inp: WindowInput, decided_by: str) -> SessionState:
     """The 3-1 choice held one window for Jev (JEV_CHOICE_APPLY; DecisionService) opens as `support`, in the window
-    `inp`. The notice or the encouragement line: the held decision becomes that support, shown from this window on
-    (decided_by: jev when Jev chose it). The defer shows nothing: the decision ends and the defer is recorded as
-    withdrawn in its tag scope (reason defer), which keeps 4-1 and 3-1 shut there (candidate_rows). A decision no
-    longer held changes nothing."""
+    `inp` (a measurable one). The notice or the encouragement line: the held decision becomes that support, shown from
+    this window on (status shown; decided_by: jev when Jev chose it). The defer shows nothing: the decision ends and
+    the defer is recorded as withdrawn in its tag scope (reason defer), which keeps 4-1 and 3-1 shut there
+    (candidate_rows). A decision no longer held changes nothing."""
     held = state.held
     if held is None or held.decision_id != decision_id:
         return state
@@ -537,5 +537,5 @@ def choose(state: SessionState, decision_id: str, support: str, inp: WindowInput
         s.held = None
         return s
     decision = replace(held.decision, support=support, execution=execution(support, inp), decided_by=decided_by)
-    s.held = replace(held, support=support, shown_t=inp.t, decision=decision)
+    s.held = replace(held, support=support, status="shown", shown_t=inp.t, decision=decision)
     return s

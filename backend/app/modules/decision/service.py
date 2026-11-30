@@ -6,8 +6,8 @@ waits for Jev; the answers are attached to the window's record as they arrive (j
 next_segment). Nothing here reaches the screen unless the demonstration switch DECISION_SEND_SUPPORT puts
 observe()'s decision in the /features answer (sessions/service.support_answer); Jev answers never do, with one
 exception: under JEV_CHOICE_APPLY (with that switch, a client and the state_scores stage) the 3-1 choice is held one
-window and opens at the session's next placed window as Jev chose, when a valid answer came by then, else as the
-rule table's default (JP 0-7).
+window: the session's next placed window fixes it as Jev chose, when a valid answer came by then, else as the rule
+table's default (JP 0-7), and it opens in that window when it is measurable, else in the first measurable one after it.
 """
 
 from __future__ import annotations
@@ -227,10 +227,10 @@ class DecisionService:
             logger.warning("JEV_CHOICE_APPLY needs a Jev client and the state_scores stage: the 3-1 choice stays the rule's")
         if self._choice_apply:
             self._params = dataclasses.replace(params, jev_choice_on=True)
-        # The 3-1 choice held for Jev, per session: {"decision_id", "options" (default first), "choice" (Jev's valid
-        # answer once it came)}. Opened by observe(), resolved and dropped by the session's next placed window.
-        self._awaiting: dict[str, dict] = {}
-        self._chosen: dict[str, dict] = {}   # what that resolution did, for the record of the window that did it
+        # The 3-1 choice held for Jev is kept per session in the repository (hold_choice), so it expires with the
+        # session: {"decision_id", "options" (default first), "choice" (Jev's valid answer once it came), and from the
+        # session's next placed window on "support" and "decided_by"}. Opened by observe(), dropped by _resolve_choice.
+        self._chosen: dict[str, dict] = {}   # what the opening did, for the record of the window that did it
 
     @property
     def shadow(self) -> bool:
@@ -245,23 +245,34 @@ class DecisionService:
         return session_id in self._in_flight
 
     def awaiting(self, session_id: str) -> str | None:
-        """The decision id of the session's 3-1 choice held for Jev (JEV_CHOICE_APPLY): the /features answer of the
-        window that opened it sends no support (sessions/service). None when nothing is held."""
-        held = self._awaiting.get(session_id)
+        """The decision id of the session's 3-1 choice held for Jev (JEV_CHOICE_APPLY) until a measurable window opens
+        it: the /features answer of the window that opened it sends no support (sessions/service). None when nothing is
+        held or the session expired (the hold expires with the session's records)."""
+        held = self._repository.held_choice(session_id)
         return held["decision_id"] if held else None
 
     def _resolve_choice(self, session_id: str, inp: WindowInput) -> None:
-        """At the session's next placed window, the held 3-1 choice opens: as Jev chose when a valid answer for that
-        decision came by now, otherwise as the rule table's default (the first option). Whatever the window's tag is."""
-        held = self._awaiting.pop(session_id, None)
+        """The held 3-1 choice at the session's placed windows after the one that opened it, whatever their tag is.
+
+        The answer deadline is the next placed window, measurable or not: it fixes the support, Jev's choice when a
+        valid answer for that decision came by then, otherwise the rule table's default (the first option). Showing it
+        needs a measurable window, that one or a later one: a window that is not measurable keeps only what is already
+        shown (rule_table.decide), and the held choice is not shown yet (status awaiting_jev), so nothing new opens
+        there."""
+        held = self._repository.held_choice(session_id)
         if held is None:
             return
-        choice = held.get("choice")
-        support = choice if choice is not None else held["options"][0]
-        by = "jev" if choice is not None else "rule_placeholder"
+        if "support" not in held:                # the deadline: an answer after it stays a record only
+            choice = held.get("choice")
+            held["support"] = choice if choice is not None else held["options"][0]
+            held["decided_by"] = "jev" if choice is not None else "rule_placeholder"
+        if not inp.measurable:
+            return
+        self._repository.drop_choice(session_id)
+        support, by = held["support"], held["decided_by"]
         state = self._repository.state(session_id)
         chosen = choose(state, held["decision_id"], support, inp, by)
-        if chosen is not state:                  # the decision was still held (not lost to the retention)
+        if chosen is not state:                  # still held (a 3-2 wait on the phone path may have replaced it)
             self._repository.save_state(session_id, chosen)
             self._chosen[session_id] = {"decision_id": held["decision_id"], "support": support, "decided_by": by}
 
@@ -475,11 +486,19 @@ class DecisionService:
         history = self._repository.history(session_id, epoch)
         decision, before, timed_out = self._decide(session_id, inp) if placed else (None, None, None)
         chosen = self._chosen.pop(session_id, None) if placed else None
+        # A window whose Jev call cannot be made (the session's previous call is still in flight: skipped_in_flight
+        # below) does not wait for an answer that was never asked: the rule table's default shows in this window.
         awaiting = (self._choice_apply and decision is not None and decision.transition in ("open", "replace")
-                    and decision.scene == "3-1" and (decision.policy or {}).get("kind") == "choice")
+                    and decision.scene == "3-1" and (decision.policy or {}).get("kind") == "choice"
+                    and session_id not in self._in_flight)
         if awaiting:
-            # The 3-1 choice waits one window for Jev (JP 0-7): this window's answer sends no support.
-            self._awaiting[session_id] = {"decision_id": decision.decision_id, "options": list(decision.cues["options"])}
+            # The 3-1 choice waits one window for Jev (JP 0-7): this window's answer sends no support, and the decision
+            # is not on the screen until _resolve_choice opens it.
+            self._repository.hold_choice(session_id, {"decision_id": decision.decision_id,
+                                                      "options": list(decision.cues["options"])})
+            state = self._repository.state(session_id)
+            state.held = dataclasses.replace(state.held, status="awaiting_jev")
+            self._repository.save_state(session_id, state)
         if decision is None:
             decision, why = stale_decision(), STALE
         elif not self.shadow:
@@ -601,11 +620,12 @@ class DecisionService:
 
     def _take_choice(self, session_id: str, decision: Decision, asked: dict) -> None:
         """Keep Jev's valid 3-1 choice (answers that fit what was asked) while the decision it answers is still held
-        for it. An answer for another decision, or one that comes after the next placed window, stays a record only."""
-        held = self._awaiting.get(session_id)
+        for it. An answer for another decision, one that comes after the next placed window, or one that comes after
+        the session expired stays a record only."""
+        held = self._repository.held_choice(session_id)
         answer = asked.get("queue_support")
-        if (held is not None and held["decision_id"] == decision.decision_id and isinstance(answer, ChoiceAnswer)
-                and answer.choice in held["options"]):
+        if (held is not None and "support" not in held and held["decision_id"] == decision.decision_id
+                and isinstance(answer, ChoiceAnswer) and answer.choice in held["options"]):
             held["choice"] = answer.choice
 
     async def drain(self) -> None:

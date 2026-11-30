@@ -73,7 +73,7 @@
 | `questions` (`choice`) | `queue_support`: `type: choice`, `instructions` 문자열, `criteria{선택지: 설명}` (규칙표 행의 `options`, 예: `remaining_steps_notice`·`defer_big_button_question`) | `choice`, `criteria` 필수 1~255개 | 맞음 |
 | 언어 | 질문·설명 영어, 값은 코드 이름 | 제한 없음 | 테스트(`test_vision_chain.py`)가 한글 없음을 확인함 |
 
-답의 소비처는 `Decision.policy`입니다. `kind`(`fit`/`choice`), `lowered_action`, `default_choice`, `choice_actions`, `jev_deadline: next_segment`, 그리고 지금은 모두 `None`인 `T_LOWER`·`T_AID`·`T_CHOICE`. 임계값이 `None`이면 "기준 없음"이라 답을 받아도 결정을 바꾸지 않습니다(그림자 모드). `fit`의 답은 `answers.proposal_fits.noul`(0~1), `choice`의 답은 `answers.queue_support.choice`와 `probabilities`입니다.
+답의 소비처는 `Decision.policy`입니다. `kind`(`fit`/`choice`), `lowered_action`, `default_choice`, `choice_actions`, `jev_deadline: next_segment`, 그리고 지금은 모두 `None`인 `T_LOWER`·`T_AID`·`T_CHOICE`. 임계값이 `None`이면 "기준 없음"이라 답을 받아도 결정을 바꾸지 않습니다(그림자 모드). 예외: 시연 스위치 `JEV_CHOICE_APPLY`를 켠 3-1은 임계값 없이 유효한 choice를 그대로 적용합니다. `fit`의 답은 `answers.proposal_fits.noul`(0~1), `choice`의 답은 `answers.queue_support.choice`와 `probabilities`입니다.
 
 ## 5. backend 구현 항목
 

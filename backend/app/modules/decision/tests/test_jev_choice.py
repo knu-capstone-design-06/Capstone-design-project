@@ -1,10 +1,13 @@
 """Scene 3-1 with JEV_CHOICE_APPLY: Jev chooses among the remaining-steps notice, the encouragement line and the defer;
-the choice opens at the session's next placed window (JP 0-7), the rule table's default when no valid
-answer came by then. With the switch off nothing changes."""
+the session's next placed window fixes the choice (JP 0-7), the rule table's default when no valid answer came by
+then, and it opens there, or in the first measurable window after it when that one is not measurable. The hold expires
+with the session. With the switch off nothing changes."""
 
+import asyncio
 import json
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -12,11 +15,11 @@ import httpx
 from app.common.config.settings import Settings
 from app.infrastructure.external.jev_client import JevClient
 from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, SupportChoiceStage
-from app.modules.decision.repository import DecisionRepository
+from app.modules.decision.repository import RETENTION, DecisionRepository
 from app.modules.decision.rule_table import CHOICE_CRITERIA, decide
 from app.modules.decision.schemas import BIG, DEFER, DELAY, NOTICE, PILOT_PARAMS, QUEUE, SessionState
 from app.modules.decision.service import DecisionService, window_input
-from app.modules.decision.tests.test_decision import ending_at, situation, window
+from app.modules.decision.tests.test_decision import T0, ending_at, situation, window
 from app.modules.sessions.tests.test_vision_windows import PLACEHOLDER_SUPPORT, FeaturesAppCase
 
 CHOICE_P = replace(PILOT_PARAMS, jev_choice_on=True)
@@ -54,7 +57,7 @@ class ChoiceRowTests(unittest.TestCase):
 
 
 class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
-    def service(self, handler, choice_apply=True, stages=(ScoreStage(),)):
+    def service(self, handler, choice_apply=True, stages=(ScoreStage(),), repository=None):
         self.bodies = []
 
         def capture(request):
@@ -63,7 +66,7 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.http = httpx.AsyncClient(base_url="https://api.typesafe.ai", transport=httpx.MockTransport(capture))
         self.addAsyncCleanup(self.http.aclose)
-        self.repository = DecisionRepository()
+        self.repository = repository or DecisionRepository()
         return DecisionService(self.repository, PILOT_PARAMS, JevClient(self.http, "jev-1.13.0", 3.0), stages=stages,
                                choice_apply=choice_apply)
 
@@ -99,6 +102,24 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)))
         first = self.observe(service, 2)
         self.assertEqual((first.transition, first.support, service.awaiting("s1")), ("open", NOTICE, "d0001"))
+        await service.drain()
+
+    async def test_a_window_whose_call_cannot_be_made_shows_the_default_notice_without_waiting(self):
+        # The session's previous call is still in flight, so the window that opens the choice asks nothing
+        # (skipped_in_flight) and does not wait for an answer: the default notice shows in this window.
+        release = asyncio.Event()
+
+        async def slow(request):
+            await release.wait()
+            return httpx.Response(200, json=jev_answer(DELAY))
+
+        service = self.service(slow)
+        self.observe(service, 2, tag="none")                  # asks Jev; the answer does not come yet
+        first = self.observe(service, 4)
+        record = self.repository.windows("s1")[-1]
+        self.assertEqual((first.transition, first.support, service.awaiting("s1")), ("open", NOTICE, None))
+        self.assertEqual((record.jev, record.decision.get("awaiting_jev")), ("skipped_in_flight", None))
+        release.set()
         await service.drain()
 
     async def test_a_chosen_defer_shows_nothing_and_keeps_4_1_and_3_1_shut_in_the_tag_scope(self):
@@ -159,6 +180,76 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((following.support, following.decided_by), (NOTICE, "rule_placeholder"))
         await service.drain()
 
+    def unmeasurable(self, service, seconds):
+        """A 2 s window ending `seconds` after T0 without a press, not measurable, the tag still in its situation."""
+        return service.observe("s1", ending_at(seconds, tap_count=0), measurable=False, situation=situation(QUEUE),
+                               gaze=True)
+
+    async def test_a_next_window_that_is_not_measurable_shows_no_new_support(self):
+        # Backend review of #112 [P2]: Jev chose the encouragement line and the next window is not measurable. Such a
+        # window keeps only what is already shown (the rule table's keep rule), and the held choice is not shown yet.
+        service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)))
+        self.observe(service, 2)
+        await service.drain()
+        unmeasurable = self.unmeasurable(service, 4)
+        self.assertEqual((unmeasurable.transition, unmeasurable.support, unmeasurable.decided_by),
+                         ("none", None, "rule_placeholder"))
+        self.assertEqual(service.awaiting("s1"), "d0001", "still held, not shown")
+        following = self.observe(service, 6, tag="none")       # the first measurable window opens what Jev chose
+        await service.drain()
+        self.assertEqual((following.transition, following.support, following.decided_by, following.decision_id),
+                         ("keep", DELAY, "jev", "d0001"))
+        self.assertIsNone(service.awaiting("s1"))
+        _, skipped, opened = self.repository.windows("s1")
+        self.assertNotIn("jev_choice", skipped.decision)
+        self.assertEqual(opened.decision["jev_choice"], {"decision_id": "d0001", "support": DELAY, "decided_by": "jev"})
+        self.assertEqual(self.repository.state("s1").held.shown_t, opened.t, "shown from the window that showed it")
+
+    async def test_the_answer_deadline_stays_the_next_window_when_that_window_is_not_measurable(self):
+        # Backend review of #112 [P2]: the answer deadline and the showing are apart. The next placed window ends the
+        # wait for Jev, measurable or not; an answer after it is a record only, and the default opens.
+        service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)))
+        self.observe(service, 2)                                # its call has not run yet
+        unmeasurable = self.unmeasurable(service, 4)
+        await service.drain()                                   # Jev answers after the next window
+        following = self.observe(service, 6, tag="none")
+        await service.drain()
+        self.assertEqual(unmeasurable.transition, "none")
+        self.assertEqual((following.transition, following.support, following.decided_by),
+                         ("keep", NOTICE, "rule_placeholder"))
+        record = self.repository.records("s1")[0]
+        self.assertEqual((record.outcome, record.answers["queue_support"]["choice"]), ("answered", DELAY))
+
+    async def test_a_held_choice_expires_with_the_session(self):
+        # Backend review of #112 [P3]: no next window comes (the order ended, the screen closed). Past the store's
+        # retention the window records are gone, and so is the choice held for Jev.
+        now = [T0]
+        service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)),
+                               repository=DecisionRepository(clock=lambda: now[0]))
+        self.observe(service, 2)
+        await service.drain()
+        self.assertEqual(service.awaiting("s1"), "d0001")
+        now[0] = T0 + RETENTION + timedelta(seconds=1)
+        self.assertEqual(self.repository.windows("s1"), [])
+        self.assertIsNone(service.awaiting("s1"))
+
+    async def test_a_late_answer_after_the_session_stopped_holds_nothing(self):
+        # Backend review of #112 [P3]: Jev's answer arrives after the session expired; it keeps nothing for the session.
+        now, gate = [T0], asyncio.Event()
+
+        async def slow(request):
+            await gate.wait()
+            return httpx.Response(200, json=jev_answer(DELAY))
+
+        service = self.service(slow, repository=DecisionRepository(clock=lambda: now[0]))
+        self.observe(service, 2)                                # held for Jev; its call waits
+        await asyncio.sleep(0)
+        now[0] = T0 + RETENTION + timedelta(seconds=1)          # no next window: the session expires
+        gate.set()
+        await service.drain()
+        self.assertIsNone(service.awaiting("s1"))
+        self.assertEqual((self.repository.records("s1"), self.repository.windows("s1")), ([], []))
+
     async def test_off_nothing_changes(self):
         for name, kwargs in (("switch off", {"choice_apply": False}),
                              ("no state_scores stage", {"stages": (SupportChoiceStage(),)})):
@@ -194,10 +285,10 @@ class ChoiceFeaturesTests(FeaturesAppCase):
         return Settings(_env_file=None, openai_api_key=None, decision_send_support=self.send_support,
                         jev_api_key="jev-secret-value", jev_stages="state_scores", jev_choice_apply=self.choice_apply)
 
-    def drained(self, start_s, end_s, engine=None):
+    def drained(self, start_s, end_s, engine=None, **touch):
         if engine is not None:
             self.engine(end_s, engine)
-        response, record = self.features(start_s, end_s)
+        response, record = self.features(start_s, end_s, **touch)
         self.client.portal.call(self.client.app.state.decision_service.drain)
         return response.json()["support"], record
 
@@ -206,6 +297,19 @@ class ChoiceFeaturesTests(FeaturesAppCase):
         held, record = self.drained(2, 4, QUEUE)
         self.assertEqual((held, record.decision["awaiting_jev"]), (PLACEHOLDER_SUPPORT, True), "the window waits for Jev")
         opened, _ = self.drained(4, 6, "none")
+        self.assertEqual(opened, {"preset": "step_guide", "requires_confirmation": False, "decided_by": "jev",
+                                  "name": DELAY, "decision_id": "d0001", "steps_left": 2, "target_id": "cart_progress",
+                                  "message_id": "delay_responsibility_notice"})
+
+    def test_a_next_window_that_is_not_measurable_answers_no_support(self):
+        # Backend review of #112 [P2], through /features: the window after the held 3-1 has no press and no engine
+        # window in its span (not measurable). It answers no support; the measurable window after it opens Jev's choice.
+        self.drained(0, 2)
+        held, _ = self.drained(2, 4, QUEUE)
+        unmeasurable, record = self.drained(6, 8, taps=0)
+        opened, _ = self.drained(8, 10)
+        self.assertEqual((held, unmeasurable, record.inputs["measurable"]),
+                         (PLACEHOLDER_SUPPORT, PLACEHOLDER_SUPPORT, False))
         self.assertEqual(opened, {"preset": "step_guide", "requires_confirmation": False, "decided_by": "jev",
                                   "name": DELAY, "decision_id": "d0001", "steps_left": 2, "target_id": "cart_progress",
                                   "message_id": "delay_responsibility_notice"})
@@ -221,6 +325,14 @@ class ChoiceOffFeaturesTests(ChoiceFeaturesTests):
                          (NOTICE, "steps_left_notice", "rule_placeholder"), "today: the notice at once")
         self.assertEqual(set(record.decision), RECORD_KEYS)
 
+    def test_a_next_window_that_is_not_measurable_answers_no_support(self):
+        self.drained(0, 2)
+        notice, _ = self.drained(2, 4, QUEUE)
+        kept, record = self.drained(6, 8, taps=0)
+        self.assertEqual(record.inputs["measurable"], False)
+        self.assertEqual((notice["name"], kept["name"], kept["decision_id"]), (NOTICE, NOTICE, "d0001"),
+                         "today: the notice shown at once stays in a window that is not measurable")
+
 
 class ChoiceWithoutSendSupportTests(ChoiceFeaturesTests):
     send_support = False
@@ -230,6 +342,11 @@ class ChoiceWithoutSendSupportTests(ChoiceFeaturesTests):
         support, _ = self.drained(2, 4, QUEUE)
         self.assertEqual(support, PLACEHOLDER_SUPPORT)
         self.assertFalse(self.client.app.state.decision_service._params.jev_choice_on)
+
+    def test_a_next_window_that_is_not_measurable_answers_no_support(self):
+        self.drained(0, 2)
+        supports = [self.drained(2, 4, QUEUE)[0], self.drained(6, 8, taps=0)[0], self.drained(8, 10)[0]]
+        self.assertEqual(supports, [PLACEHOLDER_SUPPORT] * 3)
 
 
 if __name__ == "__main__":

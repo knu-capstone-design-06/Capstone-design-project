@@ -217,7 +217,9 @@ class Held:
     rank: int
     scope: tuple
     withdraw_on: str | None
-    status: str          # 'shown'
+    # 'shown', or 'awaiting_jev' while a 3-1 choice is held for Jev and not on the screen yet (JEV_CHOICE_APPLY,
+    # DecisionService): a window that is not measurable keeps a shown decision only (rule_table.decide)
+    status: str
     shown_t: float
     decision: Decision   # the applied decision with its id (held keeps the whole decision)
 
