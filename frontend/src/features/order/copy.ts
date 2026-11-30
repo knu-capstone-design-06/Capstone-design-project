@@ -1,4 +1,4 @@
-import { money } from './model.ts';
+import { money, orderNumberText } from './model.ts';
 
 /** 고객 화면의 안내 문구입니다. 서버 오류 상세는 고객에게 그대로 표시하지 않습니다. */
 export const orderCopy = {

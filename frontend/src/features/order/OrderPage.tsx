@@ -4,13 +4,13 @@ import type { CartItem, Product, Temperature } from '../../shared/api/index.ts';
 import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
 import type { AutomaticSettings, Settings } from './model.ts';
 import { OrderController } from './orderController.ts';
-import { hintCopy, orderCopy, restartCopy, restartWords, supportCopy } from './copy.ts';
+import { hintCopy, orderCopy, restartCopy, restartWords, supportCopy, voiceOrderCopy } from './copy.ts';
 import type { HintKind } from './copy.ts';
 import { createSampleOrderApi } from './sampleOrderApi.ts';
 import { useTouchLog } from './useTouchLog.ts';
 import { captureTouchLogObservation } from './touchLogObservation.ts';
 import { TouchLogPanel } from './TouchLogPanel.tsx';
-import { VoiceButton, VoicePanel, voiceAutoOffNotice } from './VoiceModeToggle.tsx';
+import { VoiceButton, VoicePanel, voiceAutoOffNotice, voiceCheckedCopy } from './VoiceModeToggle.tsx';
 import { ReadAloudControls } from './ReadAloudControls.tsx';
 import { createReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
 import './components/tokens.css';
@@ -39,7 +39,8 @@ import { useEnlargementPreview, useSupportDraft } from './hook/useSupportOffer.t
 import { OfferCard } from './components/OfferCard.tsx';
 import { SupportConfirmSheet } from './components/SupportConfirmSheet.tsx';
 import { useBackendSupport } from './hook/useBackendSupport.ts';
-import { askAppliedNotice, cardHoldsRestart, restartForDecision, voiceOrderAskable } from './backendSupport.ts';
+import { askAppliedNotice, askDismissalDeclines, askedSupports, askReaction, askSettings, cardHoldsRestart, declinesVoiceOrder, restartForDecision, revertsFor, supportDecisionNames, voiceOrderAskable, voiceOrderCommand, withAccepted } from './backendSupport.ts';
+import type { AcceptedSupports } from './backendSupport.ts';
 import { useSupportDecision } from './hook/useSupportDecision.ts';
 import { SupportStatusLine } from './components/SupportStatusLine.tsx';
 import { StartScreen } from './components/StartScreen.tsx';
@@ -67,10 +68,25 @@ export function OrderPage() {
     if (import.meta.env.DEV) console.warn('주문 응답 검증 실패 필드:', fields);
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  // 말로 주문이 켜진 화면에서 서버에 보내기 전에 들은 말을 읽는 곳입니다(아래 voiceCommand가 화면마다 채움). false면 보내지 않습니다.
+  const voiceCommand = useRef<(text: string) => boolean | 'listen'>(() => true);
+  // 키오스크가 주문 확인에서 마지막으로 물은 "이대로 주문할까요?"와 그때의 장바구니 버전입니다. 대답 하나("네")는 이 질문에 바로 한 대답이고
+  // 장바구니가 그대로일 때만 주문입니다(voiceOrderCommand의 yesConfirms). backend가 질문하면(담을지 묻기 등) 지웁니다.
+  const reviewAsked = useRef<{ version: number | undefined } | null>(null);
+  // 처음으로 창이 열린 동안 결과를 기다린 음성 요청이 결과를 냈는지입니다(냈으면 장바구니 반영은 그 결과가 맡음, closeRestart).
+  const settledResult = useRef(false);
   const [voiceController] = useState(() => new VoiceController({
     api: createVoiceApi(), recognitionOnly: sampleMode, replySpeaker: createReplySpeaker(),
     // tool_calls are only an explanation. The backend marks a completed Cart write with this action.
-    onResult: result => { if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice(); },
+    onResult: result => {
+      settledResult.current = true;
+      if (result.status === 'needs_confirmation' || result.status === 'needs_clarification') reviewAsked.current = null;
+      if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice();
+    },
+    beforeSubmit: text => voiceCommand.current(text),
+    // 서버 안내 없이 끝난 주문(completed)에 읽고 다시 들을 확인 문장: 화면이 그때 보이는 문장입니다(장바구니를 바꿨으면 안내 자리의
+    // '음성 주문을 장바구니에 반영했어요.', 바꾸지 않았으면 말로 주문 영역의 '말씀을 확인했어요.').
+    completedReply: result => result.actions.includes('cart_updated') ? orderCopy.voiceCartUpdated : voiceCheckedCopy,
   }));
   const voice = useSyncExternalStore(voiceController.subscribe, voiceController.getSnapshot);
   const [manualSettings, setManualSettings] = useState(() => {
@@ -108,6 +124,12 @@ export function OrderPage() {
   const restartArmed = useArmedAfter(restartOpens);
   // 처음으로 확인 창을 2-2 결정이 열었는지: 열었으면 결정 290의 문구를 씁니다(copy.ts의 restartWords).
   const [restartByDecision, setRestartByDecision] = useState(false);
+  // 처음으로 확인 창을 열 때 말로 주문이 켜져 있었는지: 새 주문 없이 닫으면([계속 주문하기]·[이어서 주문]·Esc) 다시 켭니다.
+  const restartVoice = useRef(false);
+  // 처음으로 확인 창을 열 때 음성 요청이 처리 중이었는지: 창을 열면 말로 주문을 꺼 그 요청의 결과를 더 기다리지 않으므로, 새 주문 없이 닫으면
+  // 장바구니를 서버에서 다시 읽은 뒤에 이어 갑니다(그동안 backend가 그 요청으로 장바구니를 바꿨을 수 있음).
+  const restartCartCheck = useRef(false);
+  const restartCartVersion = useRef<number | undefined>(undefined);
   // 서버 제안을 받아들였을 때와 [원래대로]로 되돌렸을 때 잠깐 뜨는 알림: 그 세션에서만 보입니다. 알림을 띄운 누름이 그 알림을 닫지 않게,
   // 알림이 뜬 시각과 마지막으로 시작된 누름의 시각을 적어 두고 그 누름보다 먼저 뜬 알림만 '다음 터치'로 닫습니다.
   const [supportNotice, setSupportNotice] = useState<{ sessionId: string; text: string; at: number } | null>(null);
@@ -153,8 +175,9 @@ export function OrderPage() {
     voiceController.setEnabled(false);
     voiceController.setContext({ sessionId: state.session?.session_id ?? '', screenId: 'menu_list' });
   }, [voiceController, state.session?.session_id]);
+  // 말로 주문은 메뉴와 주문 확인에서 이어집니다([주문 확인]·[메뉴 더 고르기]로 오가도 그대로). 주문을 마치면(완료 화면) 끕니다.
   useEffect(() => {
-    if (screen !== 'menu' || (state.status !== 'ready' && state.status !== 'saving') || state.order) voiceController.setEnabled(false);
+    if (screen === 'complete' || (state.status !== 'ready' && state.status !== 'saving') || state.order) voiceController.setEnabled(false);
   }, [voiceController, screen, state.status, state.order]);
   useEffect(() => () => voiceController.dispose(), [voiceController]);
   useEffect(() => {
@@ -226,7 +249,10 @@ export function OrderPage() {
     if (state.message) feedbackRef.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
   }, [state.message, selected]);
   useEffect(() => {
-    if (state.order) { setOrderNumber(state.order.order_number); setScreen('complete'); }
+    if (!state.order) return;
+    setOrderNumber(state.order.order_number); setScreen('complete');
+    // 말로 한 주문이 끝나면 말로 주문을 끄고 완료 화면의 주문번호 문장을 한 번 읽습니다(읽은 뒤에도 듣지 않음).
+    if (voiceOrderPlaced.current) { voiceOrderPlaced.current = false; voiceController.announce(voiceOrderCopy.done(state.order.order_number)); }
   }, [state.order]);
 
   const busy = state.status === 'loading' || state.status === 'saving';
@@ -272,6 +298,71 @@ export function OrderPage() {
     // 첫 화면이 내려간 뒤에 실행합니다.
     onDecision: startShown ? undefined : supportDecision.act, onTransportState: supportDecision.onTransportState,
   });
+  // 1-1 말로 주문 질문(지팡이·목발 손님)은 뜰 때 소리로 묻고 바로 말로 주문을 켭니다. 화면을 누를 수 없는 손님일 수 있어서입니다.
+  // 질문을 읽은 뒤 처음 들은 말이 거절하는 말(declinesVoiceOrder)이면 카드를 [아니요]로 닫고 말로 주문을 끄며 그 말은 서버에
+  // 보내지 않습니다. 그 밖의 말("네", 주문)은 카드를 '말로 주문하기'로 닫고 지금처럼 서버에 보냅니다. 카드의 버튼을 먼저 누르면 그 대답이 정합니다.
+  const voiceAnswerOpen = useRef(false);
+  // 1-1 질문에 대답하지 않은 채 카드 밖을 누르거나(카드의 대답 보호 뒤) 옵션 창을 열면 [아니요]입니다(askDismissalDeclines).
+  // 카드 밖 누름은 그 누름이 누른 조작을 그대로 누르도록 말로 주문을 그 누름의 click이 끝난 뒤에 끕니다. 말로 주문을 끄면 메뉴 한 쪽의
+  // 상품 수가 바뀌어(utils/paging.ts) 누름이 끝나기 전에 끄면 손가락 아래의 조작이 바뀌기 때문입니다. 그 사이에 들린 첫 말은 서버에
+  // 보내지 않습니다(voiceRefused).
+  const voiceRefused = useRef(false);
+  const voiceOffAfterPress = useRef(false);
+  const latestSupport = useRef(backendSupport);
+  useLayoutEffect(() => { latestSupport.current = backendSupport; });
+  function dismissAsk(by: 'press' | 'key') {
+    if (!backendSupport.ask || !askDismissalDeclines(backendSupport.ask)) { backendSupport.dismiss(); return; }
+    voiceOffAfterPress.current = by === 'press';
+    backendSupport.decline();
+    voiceOffAfterPress.current = false;
+  }
+  // 지금 누르고 있는 누름의 click을 모든 처리기가 받은 뒤(다음 작업에서) run을 부릅니다. click 없이 끝난 누름(pointercancel)은 바로 부릅니다.
+  function afterThisClick(run: () => void) {
+    const done = () => { window.removeEventListener('click', clicked, true); window.removeEventListener('pointercancel', done, true); run(); };
+    const clicked = () => { setTimeout(done); };
+    window.addEventListener('click', clicked, true);
+    window.addEventListener('pointercancel', done, true);
+  }
+  // 손님의 대답을 backend에 알립니다(시연 스위치, POST /api/v1/sessions/{session_id}/support-reactions, SupportReactionRequest): 기다리지 않고, 실패해도 화면은 그대로입니다.
+  // 한 세션의 대답은 한 줄로 보냅니다: 앞의 요청이 끝난 뒤(성공이든 실패든) 다음 요청을 보내 backend가 한 순서대로 받게 합니다(받아들인 뒤 곧바로
+  // 되돌린 크게 보기가 되돌림보다 늦게 닿은 받아들임으로 다시 켜지지 않게). 화면은 이 줄을 기다리지 않습니다.
+  const reactionQueues = useRef(new Map<string, Promise<void>>());
+  function sendReaction(body: SupportReactionRequest, session = sessionId) {
+    if (sampleMode || !session) return;
+    const queues = reactionQueues.current;
+    const next = (queues.get(session) ?? Promise.resolve()).then(() => backendApi.sendSupportReaction(session, body)).then(() => {}, () => {});
+    queues.set(session, next);
+    void next.then(() => { if (queues.get(session) === next) queues.delete(session); });
+  }
+  // 받아들인 대답이 켠 화면 설정(낮은 화면·크게 보기)과 그 결정입니다. [원래대로]·[화면 도움]의 타일·[화면 위로 올리기]로 끄면 그 결정 이름으로
+  // 되돌림을 알립니다(revertsFor: 결정마다 한 번).
+  const accepted = useRef<AcceptedSupports>({ sessionId: '', keys: {} });
+  function revertSupports(keys: (keyof Settings)[]) {
+    if (!sessionId) return;
+    const result = revertsFor(accepted.current, sessionId, keys, automaticSettings);
+    accepted.current = result.accepted;
+    for (const reaction of result.reverts) sendReaction(reaction);
+  }
+  // 1-1 질문으로 받아들인 말로 주문: 어떤 길로든 꺼지면(마이크 버튼, 말이 없어 꺼짐, 처음으로 창, 화면 읽기, 페이지 숨김, 주문 완료, 세션 변경)
+  // 받아들임마다 한 번 되돌림을 알립니다. backend는 되돌림을 받을 때까지 그 모드를 켜진 것으로 보고 다른 두 모드를 묻지 않기 때문입니다.
+  // 마이크 버튼으로만 켠 말로 주문은 알리지 않습니다.
+  const voiceAccepted = useRef<{ sessionId: string; decisionId: string | null } | null>(null);
+  useEffect(() => voiceController.subscribe(() => {
+    const held = voiceAccepted.current;
+    if (!held || voiceController.getSnapshot().enabled) return;
+    voiceAccepted.current = null;
+    sendReaction({ decision_id: held.decisionId, support: 'voice_order', reaction: 'revert' }, held.sessionId);
+  }), [voiceController]);
+  function askVoiceOrder() {
+    voiceAnswerOpen.current = true; voiceRefused.current = false;
+    voiceController.ask(askedSupports.voice_order.question, text => {
+      if (!voiceAnswerOpen.current) return !voiceRefused.current;
+      voiceAnswerOpen.current = false;
+      if (!declinesVoiceOrder(text)) { latestSupport.current.accept(); return true; }
+      latestSupport.current.decline(); voiceController.setEnabled(false);
+      return false;
+    });
+  }
   const count = state.cart?.total_quantity ?? 0;
   const sum = state.cart?.total_amount ?? 0;
   const remaining = MAX_QUANTITY - (state.cart?.items.find(item => item.product_id === selected?.product_id && item.temperature === temperature)?.quantity ?? 0);
@@ -291,10 +382,59 @@ export function OrderPage() {
     setAutomaticSettings(current => withoutAutomatic(current, keys));
   }
   function closeOptions() { setSelected(null); opener.current?.focus(); }
-  function closeRestart() { setRestartOpen(false); restartTrigger.current?.focus(); }
+  // 새 주문 없이 닫기([계속 주문하기]·[이어서 주문]·Esc): 창을 열 때 켜져 있던 말로 주문을 마이크 버튼과 같은 호출로 다시 켭니다.
+  function closeRestart() {
+    setRestartOpen(false); restartTrigger.current?.focus(); restartDecision.current = null;
+    const reread = restartCartCheck.current, voiceBack = restartVoice.current, version = restartCartVersion.current;
+    restartCartCheck.current = false; restartVoice.current = false;
+    // 창을 열 때 처리 중이던 음성 요청은 그 결과를 기다립니다(VoiceController settle: 그동안 주문 조작을 받지 않음, writeDisabled). 끝난 뒤에
+    // 말로 주문을 다시 켜고, 그 결과로 장바구니가 바뀌지 않았으면 서버에서 한 번 더 읽습니다(결과 없이 요청의 시간 제한으로 끝났을 때).
+    // 기다리는 동안 창을 다시 열거나 새 주문을 시작하면 이 이어 가기는 거둡니다(cancelContinue). 그 세션의 것일 때만 합니다.
+    const session = sessionId;
+    const resume = () => {
+      pendingContinue.current = null;
+      if (controller.getSnapshot().session?.session_id !== session) return;
+      if (reread && !settledResult.current && controller.getSnapshot().cart?.version === version) rereadCartAfterVoice();
+      if (voiceBack) voiceController.setEnabled(true);
+    };
+    if (!voiceController.getSnapshot().settling) { resume(); return; }
+    const stop = voiceController.subscribe(() => { if (!voiceController.getSnapshot().settling) { stop(); resume(); } });
+    pendingContinue.current = { stop, voiceBack, reread, version };
+  }
+  // 처음으로 창을 닫은 뒤 음성 요청이 끝나기를 기다리는 이어 가기입니다(closeRestart). 창을 다시 열면 그 창이 이어받고, 새 주문이면 버립니다.
+  const pendingContinue = useRef<{ stop: () => void; voiceBack: boolean; reread: boolean; version: number | undefined } | null>(null);
+  function cancelContinue() {
+    const pending = pendingContinue.current;
+    pendingContinue.current = null;
+    pending?.stop();
+    return pending;
+  }
+  // 음성 요청의 장바구니 반영과 같은 길(OrderController.refreshCartAfterVoice: 읽는 동안 처리 중이라 주문 조작을 받지 않음)로 장바구니를 다시
+  // 읽습니다. 바뀐 것이 없으면 그 길이 띄우는 '음성 주문을 장바구니에 반영했어요.' 알림은 지웁니다.
+  function rereadCartAfterVoice() {
+    const version = state.cart?.version;
+    void controller.refreshCartAfterVoice().then(done => { if (done && controller.getSnapshot().cart?.version === version) controller.clearNotice(); });
+  }
+  // 2-2 결정이 연(또는 이미 열려 있던 창을 연 것으로 친) 처음으로 창의 결정 ID입니다. 두 대답 중 하나를 누르면 answered로 알립니다
+  // (backend는 그 결정의 붙잡음만 끝냄). Esc로 닫으면 대답이 아니라 알리지 않습니다.
+  const restartDecision = useRef<string | null>(null);
+  function answerRestart() {
+    const decisionId = restartDecision.current;
+    restartDecision.current = null;
+    if (decisionId) sendReaction({ decision_id: decisionId, support: supportDecisionNames.restart, reaction: 'answered' });
+  }
   // [처음으로]의 처리: 말로 주문을 끄고 처음부터 주문할지 묻는 창을 엽니다. 2-2 결정이 여는 창도 이 처리라서, 닫힌 옵션 창을 누르던
   // 손가락 아래에서 뜬 창도 같은 보호(restartArmed)를 받습니다.
-  function openRestart() { voiceController.setEnabled(false); setRestartOpens(count => count + 1); setRestartByDecision(false); setRestartOpen(true); }
+  function openRestart() {
+    // 앞 창을 닫은 뒤 아직 음성 요청을 기다리던 이어 가기는 이 창이 이어받습니다(이 창을 새 주문 없이 닫을 때 같은 일을 함).
+    const pending = cancelContinue();
+    restartDecision.current = null;
+    restartVoice.current = voiceController.getSnapshot().enabled || Boolean(pending?.voiceBack);
+    restartCartCheck.current = voiceController.getSnapshot().phase === 'processing' || Boolean(pending?.reread);
+    restartCartVersion.current = pending ? pending.version : state.cart?.version;
+    settledResult.current = false;
+    voiceController.setEnabled(false, { settle: true }); setRestartOpens(count => count + 1); setRestartByDecision(false); setRestartOpen(true);
+  }
   // 2-2 새 손님(continue_or_new_order): [처음으로]와 같은 처리로 같은 창을 엽니다. 옵션 창은 담지 않고 먼저 닫고, 다른 창이나 제안 카드가
   // 열려 있거나 [처음으로]를 누를 수 없는 동안은 열지 않아(false) 같은 결정을 실은 다음 응답을 기다립니다. 처음으로 창이 이미 열려 있으면
   // 연 것으로 칩니다(backendSupport.ts의 restartPlan·restartForDecision). 결정 ID로 연 카드는 이 결정을 실은 같은 응답이 내리므로
@@ -313,6 +453,7 @@ export function OrderPage() {
     if (await controller.retry()) closeOptions();
   }
   async function startNewOrder(resetCurrent = false) {
+    cancelContinue();
     voiceController.setEnabled(false);
     closeOptions(); setCartSheetOpen(false);
     setScreen('menu'); setOrderNumber(''); setCategory('all'); setMenuPaging({ key: '', page: 0 });
@@ -320,11 +461,51 @@ export function OrderPage() {
     else await controller.startNewOrder();
   }
   function openReview() {
-    voiceController.setEnabled(false);
     setCartSheetOpen(false);
     setReviewPage(0);
     setScreen('review');
   }
+  // 말로 주문: 화면이 처리하는 말은 같은 일을 하는 버튼과 같은 처리를 하고 서버에 보내지 않습니다(backendSupport.ts의 voiceOrderCommand).
+  // 버튼의 막음도 같습니다: 처리 중이거나 주문을 마쳤으면(writeDisabled), [주문하기]는 담은 메뉴가 없어도 아무것도 하지 않습니다.
+  // 옵션·화면 도움 창이 열려 있으면 그 버튼을 누를 수 없으므로 지금처럼 서버에 보냅니다.
+  const voiceOrderPlaced = useRef(false);
+  useLayoutEffect(() => {
+    voiceCommand.current = text => {
+      if (selected !== null || supportOpen || restartOpen || startShown) return true;
+      const yesConfirms = screen === 'review' && reviewAsked.current !== null && reviewAsked.current.version === state.cart?.version;
+      const command = voiceOrderCommand(text, { screen, cartCount: count, yesConfirms });
+      if (!command) return true;
+      const commandId = crypto.randomUUID();
+      setVoiceCommands(current => ({ sessionId, ids: current.sessionId === sessionId ? [...current.ids, commandId] : [commandId] }));
+      if (command === 'review-open') { if (!writeDisabled) openReview(); }
+      else if (command === 'order-submit') {
+        if (count > 0 && !writeDisabled) {
+          // 말로 한 주문이 끝나면 완료 화면의 주문번호 문장을 한 번 읽습니다(아래 주문 완료 처리).
+          voiceOrderPlaced.current = true;
+          void controller.checkout().then(done => { if (!done) voiceOrderPlaced.current = false; });
+        }
+      } else {
+        // [메뉴 더 고르기]: 메뉴로 돌아가면 이 마이크가 닫힌 뒤 다시 들어, 말로만 주문하는 손님이 화면을 누르지 않고 이어 갑니다.
+        setScreen('menu');
+        return 'listen';
+      }
+      return false;
+    };
+  });
+  // 말로 주문이 꺼지면 그 질문도 끝난 것으로 봅니다(다시 켠 뒤의 "네"는 물은 것이 없어 서버로 보냄).
+  useEffect(() => { if (!voice.enabled) reviewAsked.current = null; }, [voice.enabled]);
+  // 말로 주문이 켜진 채 주문 확인에 오면 담은 수와 금액을 말하고 이대로 주문할지 묻고 대답을 듣습니다(1-1 질문과 같은 VoiceController.ask).
+  // 대답은 위의 voiceCommand가 읽습니다("네" → [주문하기], "아니요"·"메뉴 더 고를게요" → [메뉴 더 고르기], 그 밖의 말은 서버로).
+  useEffect(() => {
+    // 주문 확인에서 장바구니가 바뀌면(수량·빼기·음성 반영) 바뀐 수와 금액으로 다시 묻습니다. 앞의 질문에 한 "네"는 그 장바구니에만 맞습니다.
+    if (screen !== 'review') { reviewAsked.current = null; return; }
+    if (!voiceController.getSnapshot().enabled) return;
+    // "네"로 주문하게 하는 허락은 질문을 끝까지 읽은 뒤에만 줍니다. 읽지 못하면(음성 합성 없음·재생 실패) 듣기만 하고, 그때는 주문하자는 말을
+    // 분명히 한 말("주문해 주세요")만 주문입니다.
+    reviewAsked.current = null;
+    const version = state.cart?.version;
+    voiceController.ask(voiceOrderCopy.review(count, sum), () => true, () => { reviewAsked.current = { version }; });
+  }, [screen, state.cart?.version]);
   async function restartAfterUncertain() {
     if (!controller.abandonPending()) return;
     setScreen('menu'); setOrderNumber(''); setCategory('all');
@@ -420,6 +601,9 @@ export function OrderPage() {
   const sheetOpen = selected !== null || cartSheetOpen;
   // 말로 주문이 켜진 메뉴: 주문 안내는 말로 주문 영역 안에 보이고, 장바구니는 한 줄만 보입니다.
   const voiceOn = screen === 'menu' && voice.enabled;
+  // 말로 주문 영역(상태 줄·들은 말·안내·버튼)과 듣는 동안의 가장자리 빛은 메뉴와 주문 확인에서 보입니다. 주문 확인에서는 주문 묶음 아래,
+  // 하단 주문 바 바로 위에 섭니다(메뉴와 같은 자리).
+  const voicePanelOn = (screen === 'menu' || screen === 'review') && voice.enabled;
   // 늘 서 있는 줄: 단계별 안내를 켰을 때의 그 화면 안내입니다.
   const standing = settings.stepGuide ? guideLines[screen] : null;
   // 잠깐 뜨는 알림의 시간: 힌트 한 줄과 말로 주문이 꺼진 알림은 다음 터치(힌트는 그 조작)까지 남습니다.
@@ -433,7 +617,7 @@ export function OrderPage() {
   // 키오스크의 제안은 시트가 열려 있거나 오류·처리 중 안내가 있는 동안 기다리고, 그 밖의 다음 터치에 닫힙니다.
   const offerCard = enlargementPreview.offer && !sheetOpen && !supportOpen && !restartOpen && !feedback ? <OfferCard onAccept={enlargementPreview.accept} onDecline={enlargementPreview.decline} /> : null;
   useNextTouch(offerCard !== null, touchLog.root, enlargementPreview.decline, '.offer-card');
-  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text, at: performance.now() }); }} onDecline={backendSupport.decline} onDismiss={backendSupport.dismiss} /> : null;
+  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text, at: performance.now() }); }} onDecline={backendSupport.decline} onDismiss={dismissAsk} /> : null;
   const messagePlace = <MessagePlace feedback={sheetOpen ? null : feedback} offer={null} notice={notice} noticeUnits={supportDecision.noticeParts} kiosk={noticeIcon} standing={standingTop ? null : standing} />;
   const pageProducts = pageItems(menuProducts, menuPage, menuSize);
   // 메뉴 화면에는 비워 두는 안내 영역이 없습니다. 안내와 버튼이 있는 카드는 상품 목록 위에 뜨는 자리(쪽 넘김 줄 18 px 위)에 섭니다.
@@ -483,10 +667,12 @@ export function OrderPage() {
       {screen === 'complete' ? <><div className="done-area"><DoneBlock orderNumber={orderNumber} items={state.order?.items ?? []} total={state.order?.total_amount ?? 0} /></div>{messagePlace}</>
         : screen === 'review' ? <div className="order-layout">{messagePlace}
           <ReviewBlock lines={cartLines} count={count} products={state.products} page={reviewPageNow} pages={reviewPages} size={reviewSize}
-            actions={lineActions} onBack={() => setScreen('menu')} onPage={setReviewPage} /></div>
+            actions={lineActions} onBack={() => setScreen('menu')} onPage={setReviewPage} />
+          {voicePanelOn && <VoicePanel controller={voiceController} sampleMode={sampleMode} />}</div>
         : <div className="order-layout"><section className="menu-section" aria-label="상품 목록">
           <div className="tabs-row"><CategoryTabs category={category} onChange={setCategory} />
-            <VoiceButton controller={voiceController} ready={(state.status === 'ready' || state.status === 'saving') && state.session !== null && state.order === null} sampleMode={sampleMode} /></div>
+            {/* 결과를 기다리는 음성 요청이 있는 동안(voice.settling)은 마이크 버튼을 누를 수 없습니다. 켜면 그 요청을 버려 결과를 놓치기 때문입니다. */}
+            <VoiceButton controller={voiceController} ready={(state.status === 'ready' || state.status === 'saving') && state.session !== null && state.order === null && !voice.settling} sampleMode={sampleMode} /></div>
           <ProductGrid products={pageProducts} page={menuPage} pages={menuPages} rows={Math.ceil(menuSize / menuColumns(settings))} disabled={writeDisabled} asRows={settings.simpleScreen}
             popup={popup}
             onSelect={(product, button) => { if (backendSupport.ask && askDismissalDeclines(backendSupport.ask)) backendSupport.decline();

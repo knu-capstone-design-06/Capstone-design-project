@@ -20,14 +20,16 @@ export type SupportPreset = keyof typeof supportSettings;
  * 화면 내리기의 예는 낮은 화면(lowScreen)을 키오스크가 켠 설정으로 켜고, 설명 문장은 명세 6.1·6.4의 적용 알림 "메뉴와 버튼을 아래로
  * 내렸어요."를 바탕으로 씁니다. 말로 주문의 예는 마이크 버튼과 같이 말로 주문을 켜고(켜는 화면 설정 없음), 설명 문장은 마이크 버튼의
  * 설명 문장(VoiceModeToggle.tsx)과 같습니다.
+ * decline: 아니요 쪽 버튼의 글입니다. 말로 주문은 카드가 뜰 때 이미 켜져 있어 그 버튼이 말로 주문을 끄므로 [아니요]이고("아니요"라고
+ * 말해 끄는 것과 같은 말), 다른 카드는 지금처럼 [이대로 두기]입니다.
  */
 export const askedSupports = {
   enlarge: { keys: ['largeText', 'largeButton'], memory: ['large_text', 'large_button'],
-    question: supportCopy.enlarge.question, description: '글자와 버튼을 크게 보여 드려요.', accept: supportCopy.accept, applied: supportCopy.enlarge.applied },
+    question: supportCopy.enlarge.question, description: '글자와 버튼을 크게 보여 드려요.', accept: supportCopy.accept, decline: supportCopy.decline, applied: supportCopy.enlarge.applied },
   lower_screen: { keys: ['lowScreen'], memory: ['lower_screen'],
-    question: '화면을 내려 드릴까요?', description: '메뉴와 버튼을 아래로 내려 드려요.', accept: '내리기', applied: '메뉴와 버튼을 아래로 내렸어요.' },
+    question: '화면을 내려 드릴까요?', description: '메뉴와 버튼을 아래로 내려 드려요.', accept: '내리기', decline: supportCopy.decline, applied: '메뉴와 버튼을 아래로 내렸어요.' },
   voice_order: { keys: [], memory: ['voice_order'],
-    question: '말로 주문하시겠어요?', description: '켜면 한 문장을 듣고 마이크를 닫아요. 마이크 사용을 허용해 주세요.', accept: '말로 주문하기', applied: null },
+    question: '말로 주문하시겠어요?', description: '켜면 한 문장을 듣고 마이크를 닫아요. 마이크 사용을 허용해 주세요.', accept: '말로 주문하기', decline: '아니요', applied: null },
 } as const;
 /** 이름으로 묻는 결정입니다(preset none, requires_confirmation true). */
 const namedAsks: readonly string[] = ['lower_screen', 'voice_order'];
@@ -69,6 +71,109 @@ export function askSettled(ask: SupportAsk, settings: Settings, voiceOrder = fal
  */
 export const voiceOrderAskable = (screen: string, voice: { supported: boolean; enabled: boolean }) =>
   screen === 'menu' && voice.supported && !voice.enabled;
+/**
+ * 대답하지 않은 채 카드 밖을 누르거나(카드의 대답 보호 뒤, Esc 포함) 옵션 창을 열면 [아니요]로 보는 묻기입니다: 1-1 말로 주문.
+ * 이 카드는 뜰 때 말로 주문을 켜므로, 묻기를 지나쳐 화면을 누르는 손님에게 마이크를 켜 둔 채 두지 않습니다. 다른 카드는 지금처럼
+ * 같은 화면 상태에서만 닫습니다(useBackendSupport의 dismiss).
+ */
+export const askDismissalDeclines = (ask: SupportAsk) => ask === 'voice_order';
+/**
+ * 묻기가 켜려는 화면 모드(말로 주문, 낮은 화면, 크게 보기) 말고 다른 모드가 지금 켜져 있는지입니다(손님이 화면 도움에서 켠 것과 키오스크가
+ * 켠 것 모두, settings는 지금 화면의 설정). 세 모드는 하나가 켜져 있으면 다른 둘을 묻지 않습니다(backend 규칙표의 MODES와 같음). 화면은 카드를
+ * 띄울 때와 예를 받을 때 이것을 다시 봅니다: backend가 다른 모드가 켜지기 전부터 붙잡고 있던 묻기가 뒤늦게 뜨거나 받아들여져 두 모드가
+ * 함께 켜지지 않게 합니다. 크게 보기는 큰 글씨나 큰 버튼 하나만 켜져 있어도 켜진 것으로 봅니다(같은 모드라 그 묻기 자체는 막지 않음).
+ */
+export function otherModeOn(ask: SupportAsk, settings: Settings, voiceOn: boolean) {
+  const enlarged = settings.largeText || settings.largeButton;
+  if (ask === 'voice_order') return settings.lowScreen || enlarged;
+  if (ask === 'lower_screen') return voiceOn || enlarged;
+  if (isEnlargeAsk(ask)) return voiceOn || settings.lowScreen;
+  return false;
+}
+
+/**
+ * 1-1 말로 주문 질문을 소리로 물은 뒤 처음 들은 말이 거절 하나뿐인지입니다. 서버에 보내기 전에 그 말만 보고 정하므로, 서버가 답하지
+ * 못해도 거절은 말로 주문을 끕니다. 말 전체(글자와 숫자만 남긴 말)가 거절하는 말 표시와 그 바로 뒤의 끝맺음으로만 이루어져 있을 때만
+ * 거절입니다("아니요", "아니오", "아닙니다", "아니요 괜찮아요", "싫어요", "됐어요", "싫어", "괜찮습니다"). 다른 내용이 하나라도 있으면("얼음 빼고 아메리카노 주세요", "아니요,
+ * 아메리카노 주세요") 주문이고, "네"와 함께 말로 주문을 이어 가는 대답으로 지금처럼 서버에 보냅니다.
+ * - 표시: backend/app/modules/voice/service.py 58-59행의 REJECT_MARKS에 화면이 '아닙니다' 하나를 더했습니다(backend에서는 대답 문장만 고르고 실행 여부는
+ *   정하지 않으므로, 말 안에 표시가 있다는 것만으로는 거절로 보지 않습니다).
+ * - 말 전체를 보는 방법: 같은 파일 67-76행 is_acceptance처럼 글자와 숫자만 남긴 말 전체를 봅니다.
+ * - 끝맺음: refusalEndings(이 파일이 정한 최소 목록).
+ */
+const voiceOrderRejectMarks = ['아니', '아뇨', '말고', '싫', '취소', '다시', '빼', '안돼', '안되', '안해', '안할', '않', '못',
+  '됐어', '괜찮', '그만', '하지마', '마세요', '말아',
+  // 화면이 더한 표시: 혼자 쓰는 거절 '아닙니다'(backend 목록의 '아니'를 품지 않는 꼴)
+  '아닙니다'];
+// 표시 바로 뒤에 한 번 붙을 수 있는 끝맺음입니다. 표시가 든 낱말을 반말·해요체·합쇼체로 맺는 끝만 둡니다: 아니+요·오·야·에요,
+// 싫+어·어요·습니다, 괜찮+아·아요·습니다, 됐어+요. 그 밖의 끝(예: '래요')이 붙은 말은 거절로 보지 않고 서버에 보냅니다.
+const refusalEndings = ['습니다', '어요', '아요', '에요', '요', '오', '어', '아', '야'];
+export function declinesVoiceOrder(text: string) {
+  let rest = [...text].filter(ch => /[\p{L}\p{N}]/u.test(ch)).join('');
+  const longest = (words: readonly string[]) => words.filter(word => rest.startsWith(word)).sort((a, b) => b.length - a.length)[0];
+  let marks = 0;
+  while (rest) {
+    const mark = longest(voiceOrderRejectMarks);
+    if (!mark) return false;
+    rest = rest.slice(mark.length);
+    marks += 1;
+    const ending = longest(refusalEndings);
+    if (ending) rest = rest.slice(ending.length);
+  }
+  return marks > 0;
+}
+
+/*
+ * 말로 주문이 켜진 메뉴·주문 확인 화면에서 서버에 보내기 전에 읽는 말입니다(OrderPage가 VoiceController의 beforeSubmit으로 부름).
+ * declinesVoiceOrder와 같은 방법으로 말 전체(글자와 숫자만 남긴 말)를 보고, 말 전체가 표시와 그 바로 뒤의 끝맺음으로만 이루어져 있을
+ * 때만 맞습니다. 다른 내용이 하나라도 있으면("아메리카노 주문할게요", "라떼 하나 더 주문", "주문 취소") 맞지 않고 지금처럼 서버에 보냅니다.
+ */
+const compactUtterance = (text: string) => [...text].filter(ch => /[\p{L}\p{N}]/u.test(ch)).join('');
+/** 표시 하나와 그 바로 뒤의 끝맺음 하나로만 된 말인지 봅니다. bare는 끝맺음 없이도 맞는 말입니다. */
+const wholePhrase = (rest: string, marks: readonly string[], endings: readonly string[], bare: readonly string[] = []) =>
+  bare.includes(rest) || marks.some(mark => rest.startsWith(mark) && endings.includes(rest.slice(mark.length)));
+// 주문으로 나아가는 말의 표시와 끝맺음입니다(이 파일이 정한 최소 목록): 주문·결제·이대로 주문 + 해 주세요·해 줘·할게요·하기.
+// '이대로 주문'은 주문 확인 화면에서만 씁니다(주문 확인의 질문 "이대로 주문할까요?"의 대답).
+const orderMarks = ['주문', '결제'];
+const reviewOrderMarks = [...orderMarks, '이대로주문'];
+const orderEndings = ['해주세요', '해줘', '할게요', '하기'];
+// 주문 확인으로 가는 말에만 쓰는 표시입니다: "주문 확인"(끝맺음 없이도), "주문 확인해 주세요".
+const reviewMark = '주문확인';
+// 메뉴를 더 고르겠다는 말입니다(이 파일이 정한 최소 목록): (메뉴) 더 + 고를게요·고르기.
+const moreMenuMarks = ['메뉴더', '더'];
+const moreMenuEndings = ['고를게요', '고르기'];
+// 대답 하나입니다: backend/app/modules/voice/service.py의 BARE_YES(37행) 그대로입니다.
+const bareYes = ['네', '넵', '예', '응', '그래', '그래요', '좋아요', '맞아요'];
+/** 앞에 붙은 대답 하나("네")를 뗍니다(긴 것부터, backend is_acceptance와 같은 방법). */
+const withoutYes = (rest: string) => {
+  const yes = [...bareYes].sort((a, b) => b.length - a.length).find(word => rest.startsWith(word));
+  return yes ? rest.slice(yes.length) : rest;
+};
+/** 말 전체가 대답 하나("네", "예", "응" …)뿐인지입니다. */
+export const isBareYes = (text: string) => bareYes.includes(compactUtterance(text));
+/** 메뉴 화면: 주문 확인으로 나아가자는 말뿐인지("주문 확인", "주문 확인해 주세요", "네, 주문 확인해 주세요", "주문할게요", "결제해 주세요"). */
+export const asksForOrderReview = (text: string) => wholePhrase(withoutYes(compactUtterance(text)), [reviewMark, ...orderMarks], orderEndings, [reviewMark]);
+/** 주문 확인 화면: 주문하자는 말을 분명히 한 것인지. 앞의 대답 하나 뒤에 주문하는 말 하나("주문해 주세요", "네 주문해 주세요", "주문하기", "이대로 주문해 주세요"). */
+export const ordersExplicitly = (text: string) => wholePhrase(withoutYes(compactUtterance(text)), reviewOrderMarks, orderEndings);
+/** 주문 확인 화면: 메뉴를 더 고르겠다는 말뿐인지("메뉴 더 고를게요", "네, 메뉴 더 고를게요", "더 고를게요", "메뉴 더 고르기"). */
+export const asksForMoreMenu = (text: string) => wholePhrase(withoutYes(compactUtterance(text)), moreMenuMarks, moreMenuEndings);
+/** 화면에서 처리하는 말의 동작입니다. 이름은 같은 일을 하는 버튼의 자리와 같습니다([주문 확인], [주문하기], [메뉴 더 고르기]). */
+export type VoiceOrderCommand = 'review-open' | 'order-submit' | 'review-back';
+/**
+ * 말로 주문이 켜진 화면에서 서버에 보내지 않고 화면이 처리할 말입니다(없으면 null: 지금처럼 서버에 보냄).
+ * - 메뉴, 담은 메뉴가 있음: 주문 확인으로 나아가자는 말뿐이면 [주문 확인]. 담은 메뉴가 없으면 지금처럼 보냅니다.
+ * - 주문 확인: 주문하자는 말을 분명히 하면(ordersExplicitly) 언제든 [주문하기]입니다. 대답 하나("네")는 키오스크가 방금 물은 주문 확인의
+ *   질문("이대로 주문할까요?")에 바로 한 대답이고 장바구니가 그 질문이 말한 그대로일 때만(yesConfirms) [주문하기]이고, 그 밖에는(backend가
+ *   담을지 묻는 질문에 한 대답 등) 지금처럼 서버에 보냅니다. 거절뿐(declinesVoiceOrder)이거나 메뉴를 더 고르겠다는 말뿐이면 [메뉴 더 고르기].
+ *   "담아 주세요"·"그걸로"처럼 담을지 묻는 질문에 하는 대답은 주문으로 보지 않습니다.
+ *   버튼의 막음(처리 중·빈 장바구니)은 부르는 쪽이 버튼과 같이 지킵니다.
+ */
+export function voiceOrderCommand(text: string, { screen, cartCount, yesConfirms = false }: { screen: string; cartCount: number; yesConfirms?: boolean }): VoiceOrderCommand | null {
+  if (screen === 'menu') return cartCount > 0 && asksForOrderReview(text) ? 'review-open' : null;
+  if (screen !== 'review') return null;
+  if (ordersExplicitly(text) || (yesConfirms && isBareYes(text))) return 'order-submit';
+  return declinesVoiceOrder(text) || asksForMoreMenu(text) ? 'review-back' : null;
+}
 
 function validSupport(response: unknown, sessionId: string, requireAi = true): SupportDecision | null {
   if (!response || typeof response !== 'object') return null;
@@ -157,8 +262,44 @@ export function readOfferedSupport(response: unknown, sessionId: string, setting
   return offeredPreset(support, settings);
 }
 
-/** 안내 바에 떠 있는 묻기 카드입니다. decisionId는 카드를 연 응답의 결정 ID(시연 스위치)이고, 팀의 프리셋 제안은 null입니다. */
-export type HeldAsk = { ask: SupportAsk; context: string; decisionId: string | null };
+/**
+ * 안내 바에 떠 있는 묻기 카드입니다. decisionId는 카드를 연 응답의 결정 ID(시연 스위치)이고, 팀의 프리셋 제안은 null입니다.
+ * name은 그 결정의 이름입니다(크게 보기는 large_text나 large_button). 손님의 대답을 backend에 알릴 때 씁니다(askReaction).
+ */
+export type HeldAsk = { ask: SupportAsk; context: string; decisionId: string | null; name?: string | null };
+
+/**
+ * 손님이 카드에 한 대답을 backend에 알리는 본문입니다(POST /api/v1/sessions/{session_id}/support-reactions: 예 쪽 버튼·말 → accept, 아니요 쪽 버튼([이대로 두기], 1-1은 [아니요])·거절하는 말·1-1 카드 밖 누름 → refuse).
+ * 시연 스위치의 결정으로 연 카드(이름 있음)만 알리고, 팀의 프리셋 제안은 null입니다. 대답 없이 닫은 카드는 부르지 않습니다.
+ */
+export function askReaction(card: HeldAsk, accept: boolean): SupportReactionRequest | null {
+  return card.name ? { decision_id: card.decisionId, support: card.name, reaction: accept ? 'accept' : 'refuse' } : null;
+}
+/** 키오스크가 켠 설정마다 그 설정을 켠 대답(결정 이름과 ID)입니다. 그 세션에서만 씁니다. */
+export type AcceptedSupports = { sessionId: string; keys: Partial<Record<keyof Settings, { decision_id: string | null; support: string }>> };
+/** 받아들인 대답이 켠 설정(keys)을 그 결정으로 적어 둡니다. 다른 세션의 기록은 버립니다. */
+export function withAccepted(accepted: AcceptedSupports, sessionId: string, keys: readonly (keyof Settings)[], reaction: SupportReactionRequest): AcceptedSupports {
+  const kept = accepted.sessionId === sessionId ? accepted.keys : {};
+  const added = Object.fromEntries(keys.map(key => [key, { decision_id: reaction.decision_id, support: reaction.support }]));
+  return { sessionId, keys: { ...kept, ...added } };
+}
+/**
+ * 키오스크가 켠 설정을 끌 때([원래대로], [화면 도움]의 타일, [화면 위로 올리기]) backend에 알릴 되돌림입니다: 끄는 설정(keys) 가운데
+ * 이 세션에서 키오스크가 켠 채인 것(automatic)을 켠 결정마다 한 번. 알린 결정의 기록은 지워, 그 결정이 함께 켠 다른 설정(크게 보기의
+ * 큰 글씨·큰 버튼)을 나중에 꺼도 다시 알리지 않습니다.
+ */
+export function revertsFor(accepted: AcceptedSupports, sessionId: string, keys: readonly (keyof Settings)[], automatic: AutomaticSettings) {
+  if (accepted.sessionId !== sessionId || automatic.sessionId !== sessionId) return { reverts: [] as SupportReactionRequest[], accepted };
+  const same = (a: { decision_id: string | null; support: string }, b: { decision_id: string | null; support: string }) =>
+    a.support === b.support && a.decision_id === b.decision_id;
+  const reverts: SupportReactionRequest[] = [];
+  for (const key of keys) {
+    const under = accepted.keys[key];
+    if (under && automatic.values[key] && !reverts.some(revert => same(revert, under))) reverts.push({ ...under, reaction: 'revert' });
+  }
+  const left = Object.fromEntries(Object.entries(accepted.keys).filter(([, under]) => under && !reverts.some(revert => same(revert, under))));
+  return { reverts, accepted: { sessionId, keys: left } as AcceptedSupports };
+}
 /**
  * 받아들인 응답 하나 뒤의 카드입니다(useBackendSupport가 받아들인 응답마다 부름). backend는 묻기를 붙잡는 동안 매 응답에 같은 결정 ID를
  * 싣습니다. 결정 ID로 연 카드는 이 세션의 응답이 그 결정 ID를 싣지 않으면(거둠·다른 결정·결정 없음) 내립니다(null). 결정 ID 없이 연

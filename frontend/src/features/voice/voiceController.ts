@@ -29,6 +29,11 @@ export type VoiceSnapshot = {
   autoOff: VoiceAutoOffReason | null;
   /** 재생 실패 시 화면의 질문을 유지하고 수동 재청취를 제공합니다. */
   replyAudioError: boolean;
+  /**
+   * 모드를 끈 뒤에도 결과를 기다리는 음성 요청이 있는지입니다(setEnabled(false, { settle: true })). 그 결과는 읽거나 다시 듣지 않고
+   * onResult로만 넘깁니다. 끝나거나(요청의 시간 제한 포함) 다른 끄기·세션 변경이 그 요청을 버리면 false입니다.
+   */
+  settling: boolean;
 };
 export type VoiceControllerOptions = {
   api: VoiceApi;
@@ -40,6 +45,17 @@ export type VoiceControllerOptions = {
   onResult?: (result: VoiceRequestStatus) => void;
   /** 주입한 경우 reply_text를 읽고, 성공적으로 끝난 질문 뒤에만 다시 듣습니다. */
   replySpeaker?: ReplySpeaker;
+  /**
+   * 들은 말을 서버에 보내기 전에 부르는 쪽이 읽습니다(예: 주문 확인·주문하기를 말로 받는 주문 화면). false를 돌려주면 보내지 않고,
+   * 'listen'을 돌려주면 보내지 않은 채 이 마이크가 닫힌 뒤 다시 듣습니다.
+   * 화면이 소리로 물은 질문(ask)의 첫 대답은 그 대답을 받는 곳이 먼저 읽고, 받아들인 말만 여기에 옵니다.
+   */
+  beforeSubmit?: (text: string) => boolean | 'listen';
+  /**
+   * 서버 안내(reply_text) 없이 끝난 주문(completed)에 읽을 확인 문장입니다(부르는 쪽 화면이 그때 보이는 문장, 예: 장바구니에 반영했어요).
+   * 없으면 읽지 않고 바로 다시 듣습니다.
+   */
+  completedReply?: (result: VoiceRequestStatus) => string | null;
   silenceMs?: number;
   /** 마이크가 무음으로 이 횟수만큼 연달아 닫히면 음성 모드를 끕니다. 0이면 끄지 않습니다. */
   autoOffSilences?: number;
@@ -91,6 +107,8 @@ export class VoiceController {
   private readonly recognition: RecognitionFactory | null;
   private readonly onResult: (result: VoiceRequestStatus) => void;
   private readonly replySpeaker: ReplySpeaker | undefined;
+  private readonly beforeSubmit: (text: string) => boolean | 'listen';
+  private readonly completedReply: (result: VoiceRequestStatus) => string | null;
   private readonly minConfidence: number;
   private readonly pollIntervalMs: number;
   private readonly pollTimeoutMs: number;
@@ -114,10 +132,18 @@ export class VoiceController {
   private context = { sessionId: '', screenId: '' };
   // 확인·질문 결과 뒤 대답을 기다리는 중. 마이크가 닫혀도 다음 결과가 나올 때까지 유지합니다.
   private awaitingAnswer = false;
+  // 주문이 진행된 결과(completed) 뒤: 질문은 아니지만 손님이 이어 말할 차례라 확인을 읽은 뒤 다시 듣습니다(같은 문장이어도 막지 않음).
+  private continueAfterResult = false;
   private autoRelistenCount = 0;
   private lastAutoRelistenQuestion: string | null = null;
   // backend가 이 세션의 새 음성 요청을 410으로 거절함. 세션이 바뀔 때까지 다시 듣지 않습니다.
   private sessionExpired = false;
+  // 화면이 스스로 소리로 물은 질문(ask)의 대답을 받을 곳. 그 뒤 처음 받은 말 하나에만 쓰고, 모드를 끄거나 세션이 바뀌면 버립니다.
+  private pendingAnswer: ((text: string) => boolean) | null = null;
+  // 화면이 소리로 물은 질문과 그 질문을 끝까지 읽었을 때 부를 곳(ask의 played). 같은 질문을 '마지막 안내 다시 듣기'로 끝까지 읽어도 부릅니다.
+  private askPlayed: { text: string; played: () => void } | null = null;
+  // 모드를 끈 뒤 한 번 읽는 안내(announce). 모드를 다시 켜거나 소리로 묻거나 세션이 바뀌면 멈춥니다.
+  private announcement: AbortController | null = null;
 
   constructor(options: VoiceControllerOptions) {
     this.api = options.api;
@@ -125,6 +151,8 @@ export class VoiceController {
     this.recognition = options.recognition === undefined ? findRecognition() : options.recognition;
     this.onResult = options.onResult ?? (() => {});
     this.replySpeaker = options.replySpeaker;
+    this.beforeSubmit = options.beforeSubmit ?? (() => true);
+    this.completedReply = options.completedReply ?? (() => null);
     this.silenceMs = options.silenceMs ?? VOICE_SILENCE_MS;
     this.autoOffSilences = options.autoOffSilences ?? VOICE_AUTO_OFF_SILENCES;
     this.autoOffMs = options.autoOffMs ?? VOICE_AUTO_OFF_MS;
@@ -132,7 +160,7 @@ export class VoiceController {
     this.pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.pollTimeoutMs = options.pollTimeoutMs ?? POLL_TIMEOUT_MS;
     this.createKey = options.createKey ?? (() => crypto.randomUUID());
-    this.state = { supported: this.recognition !== null, enabled: false, microphoneActive: false, phase: 'idle', partialText: '', lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false };
+    this.state = { supported: this.recognition !== null, enabled: false, microphoneActive: false, phase: 'idle', partialText: '', lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false, settling: false };
   }
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -144,8 +172,11 @@ export class VoiceController {
   /** 세션이 바뀌면 진행 중인 듣기·처리를 버립니다. screen_id는 다음 발화부터 적용됩니다. */
   setContext(context: { sessionId: string; screenId: string }) {
     if (context.sessionId !== this.context.sessionId) {
+      this.askPlayed = null;
+      this.endAnnouncement();
       this.halt();
       this.awaitingAnswer = false;
+      this.continueAfterResult = false;
       this.sessionExpired = false;
       this.silentEnds = 0;
       this.set({ lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false });
@@ -153,21 +184,80 @@ export class VoiceController {
     this.context = { ...context };
   }
 
-  /** 판단 모델이나 손님이 음성 모드를 켜고 끕니다. 켜면 바로 듣기 시작합니다. */
-  setEnabled(enabled: boolean): boolean {
+  /**
+   * 판단 모델이나 손님이 음성 모드를 켜고 끕니다. 켜면 바로 듣기 시작합니다.
+   * settle: 끌 때 이미 서버가 받은 음성 요청은 버리지 않고 결과를 기다려 onResult로 넘깁니다(읽거나 다시 듣지 않음, 예: 처음으로 창이 열릴 때).
+   */
+  setEnabled(enabled: boolean, options: { settle?: boolean } = {}): boolean {
     if (!enabled) {
-      this.halt();
+      this.askPlayed = null;
+      const settling = Boolean(options.settle && this.processing);
+      this.halt(settling);
       this.awaitingAnswer = false;
+      this.continueAfterResult = false;
       this.silentEnds = 0;
-      this.set({ enabled: false, lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false });
+      this.set({ enabled: false, lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false, settling });
       return true;
     }
     if (!this.recognition) { this.set({ error: 'not_supported' }); return false; }
+    this.endAnnouncement();
+    // 다시 켜면 결과를 기다리던 요청은 버립니다(그 결과가 새로 여는 마이크와 겹치지 않게). 부르는 쪽은 보통 그 요청이 끝난 뒤에 켭니다.
+    if (this.state.settling) { this.processing?.abort(); this.processing = null; this.set({ settling: false }); }
     if (!this.state.enabled) {
       this.silentEnds = 0;
       this.set({ enabled: true, lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false });
     }
     return this.listen();
+  }
+
+  /**
+   * 화면이 스스로 묻는 질문을 소리로 읽으며 음성 모드를 켭니다(예: 화면을 누르기 어려울 수 있는 손님에게 묻는 1-1 말로 주문 질문).
+   * 서버의 질문처럼 끝까지 읽고, 마이크 종료와 끝소리 시간(POST_REPLY_MIC_DELAY_MS)을 기다린 뒤 대답을 듣습니다(짧은 대답도 받음).
+   * 그 뒤 처음 받은 말을 answer에 넘기고, answer가 false를 돌려주면 그 말은 서버에 보내지 않습니다. 읽을 수 없으면(읽기 보류,
+   * 합성 없음) 읽지 않고 바로 듣습니다.
+   */
+  /** played: 질문을 끝까지 읽었을 때(읽는 장치가 성공으로 끝났을 때)만 한 번 부릅니다. 읽지 못하고 듣기만 하면 부르지 않습니다. */
+  ask(question: string, answer: (text: string) => boolean, played?: () => void): boolean {
+    if (!this.recognition) { this.set({ error: 'not_supported' }); return false; }
+    this.endAnnouncement();
+    this.halt();
+    this.awaitingAnswer = true;
+    this.continueAfterResult = false;
+    this.silentEnds = 0;
+    this.pendingAnswer = answer;
+    this.askPlayed = played ? { text: question, played } : null;
+    this.set({ enabled: true, lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: question, error: null, autoOff: null, replyAudioError: false });
+    if (this.replyBlocked || !this.replySpeaker) return this.open(true);
+    this.clearIdle();
+    const reply = new AbortController();
+    this.reply = reply;
+    this.set({ phase: 'speaking' });
+    void this.readReply(question, reply, true, true, played);
+    return true;
+  }
+
+  /**
+   * 음성 모드를 끄고(켜져 있으면 setEnabled(false)와 같이) 문장 하나를 읽습니다. 다 읽어도 듣지 않습니다(예: 말로 한 주문이 끝난 뒤의
+   * 주문번호). 서버 안내처럼 마이크가 실제로 닫힌 뒤(waitForMicrophoneEnd) 읽고, 모드를 다시 켜거나(setEnabled·ask) 세션이 바뀌면
+   * 멈춥니다. 모드가 꺼져 있으므로 읽는 동안 마이크는 열리지 않습니다.
+   */
+  announce(text: string): boolean {
+    if (this.state.enabled) this.setEnabled(false);
+    this.endAnnouncement();
+    const speaker = this.replySpeaker;
+    if (!speaker || !text.trim()) return false;
+    const announcement = new AbortController();
+    this.announcement = announcement;
+    void this.waitForMicrophoneEnd(announcement.signal)
+      .then(closed => closed && !announcement.signal.aborted && speaker(text, announcement.signal))
+      .catch(() => false)
+      .finally(() => { if (this.announcement === announcement) this.announcement = null; });
+    return true;
+  }
+
+  private endAnnouncement() {
+    this.announcement?.abort();
+    this.announcement = null;
   }
 
   /** 모드가 켜져 있고 쉬는 중일 때 한 문장을 듣습니다(예: 부르는 쪽의 마이크 버튼). */
@@ -182,13 +272,14 @@ export class VoiceController {
   }
 
   private canAutoRelisten(question: string | null): boolean {
-    return this.state.enabled && this.awaitingAnswer && !this.replyBlocked
+    return this.state.enabled && (this.awaitingAnswer || this.continueAfterResult) && !this.replyBlocked
       && this.autoRelistenCount < MAX_AUTO_RELISTENS
-      && (question === null || question !== this.lastAutoRelistenQuestion);
+      && (question === null || question !== this.lastAutoRelistenQuestion || this.continueAfterResult);
   }
 
   private autoRelisten(question: string | null): boolean {
-    if (!this.canAutoRelisten(question) || this.state.phase !== 'idle' || !this.open(true)) return false;
+    // 질문의 대답은 짧은 말도 받고(answering), 주문이 진행된 뒤 이어 말하는 차례는 보통처럼 거릅니다.
+    if (!this.canAutoRelisten(question) || this.state.phase !== 'idle' || !this.open(this.awaitingAnswer)) return false;
     this.autoRelistenCount++;
     this.lastAutoRelistenQuestion = question;
     return true;
@@ -222,7 +313,9 @@ export class VoiceController {
       this.cancelled.add(this.capture);
       this.capture.abort();
     }
-    void this.readReply(text, reply, false);
+    // 화면이 물은 그 질문을 다시 읽는 것이면, 끝까지 읽었을 때 처음 읽었을 때와 같이 played를 부릅니다. 다른 안내를 다시 읽으면 부르지 않습니다.
+    const played = this.askPlayed?.text === text ? this.askPlayed.played : undefined;
+    void this.readReply(text, reply, false, false, played);
     return true;
   }
 
@@ -264,6 +357,7 @@ export class VoiceController {
   private turnOffUnused(reason: VoiceAutoOffReason) {
     this.halt();
     this.awaitingAnswer = false;
+    this.continueAfterResult = false;
     this.silentEnds = 0;
     this.set({ enabled: false, lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: reason, replyAudioError: false });
   }
@@ -285,16 +379,21 @@ export class VoiceController {
 
   dispose() {
     this.setEnabled(false);
+    this.endAnnouncement();
     this.clearIdle();
     this.listeners.clear();
   }
 
-  private halt() {
+  private halt(keepProcessing = false) {
     this.clearIdle();
     this.pendingListen = null;
+    this.pendingAnswer = null;
     this.resetAutoRelisten();
-    this.processing?.abort();
-    this.processing = null;
+    if (!keepProcessing) {
+      this.processing?.abort();
+      this.processing = null;
+      if (this.state.settling) this.set({ settling: false });
+    }
     this.reply?.abort();
     this.reply = null;
     if (this.state.phase !== 'idle' || this.state.partialText) this.set({ phase: 'idle', partialText: '' });
@@ -320,6 +419,16 @@ export class VoiceController {
     }
     if (this.looksLikeNoise(result, answering)) return;
     this.silentEnds = 0;
+    // 화면이 소리로 물은 질문의 첫 대답: 부르는 쪽이 받지 않겠다고 하면(예: 아니요) 서버에 보내지 않습니다.
+    const answer = this.pendingAnswer;
+    this.pendingAnswer = null;
+    if (answer && !answer(result.text)) return;
+    // 부르는 쪽이 화면에서 처리한 말(예: 주문 확인)도 서버에 보내지 않습니다.
+    const local = this.beforeSubmit(result.text);
+    // 'listen': 화면이 처리했고 손님이 이어서 말할 차례입니다(예: 주문 확인에서 메뉴로 돌아감). 이 마이크가 실제로 닫힌 뒤 다시 듣습니다
+    // (다음 인식을 기다리는 길과 같음: onEnd의 pendingListen).
+    if (local === 'listen') { if (this.capture) this.pendingListen = false; return; }
+    if (!local) return;
     const controller = new AbortController();
     this.processing = controller;
     this.set({ phase: 'processing', partialText: result.text, lastTranscript: result.text, failureReplyText: null });
@@ -338,9 +447,18 @@ export class VoiceController {
     }
     if (signal.aborted || this.processing?.signal !== signal) return;
     this.processing = null;
+    if (this.state.settling) {
+      // 모드를 끈 뒤 결과를 기다린 요청: 장바구니 반영 같은 결과만 넘기고 읽거나 다시 듣지 않습니다.
+      if (outcome === 'session_expired') this.sessionExpired = true;
+      // 결과를 먼저 넘긴 뒤 끝났다고 알립니다(끝을 기다리는 쪽이 그 결과를 본 뒤에 이어 가도록).
+      if (typeof outcome !== 'string') this.onResult(outcome);
+      this.set({ settling: false, phase: 'idle', partialText: '' });
+      return;
+    }
     if (outcome === 'session_expired') {
       // 끝난 세션의 질문에는 더 대답할 수 없으므로 대기를 풀고, 새 주문은 부르는 쪽이 안내합니다.
       this.awaitingAnswer = false;
+      this.continueAfterResult = false;
       this.sessionExpired = true;
       this.set({ phase: 'idle', partialText: '', lastResult: null, lastReplyText: null, error: outcome });
       return;
@@ -357,7 +475,7 @@ export class VoiceController {
     }
     if (outcome.status === 'failed') {
       // 서버도 실패한 발화를 대화 맥락에 넣지 않으므로 이전 질문과 대답 대기를 유지합니다.
-      const reply = this.prepareReply(outcome);
+      const reply = this.prepareReply(outcome.reply_text);
       this.set({ phase: reply ? 'speaking' : 'idle', partialText: '', lastResult: this.awaitingAnswer ? this.state.lastResult : outcome, failureReplyText: outcome.reply_text?.trim() || null, lastReplyText: outcome.reply_text?.trim() || null, error: 'request_failed', replyAudioError: false });
       this.onResult(outcome);
       if (reply) await this.readReply(outcome.reply_text!, reply, false);
@@ -365,22 +483,31 @@ export class VoiceController {
     }
     // 구독자·onResult가 세션을 바꾸거나 모드를 끄면 그 초기화가 남도록, 알리기 전에 대기 상태를 정합니다.
     this.awaitingAnswer = ASKS_USER.has(outcome.status);
-    const reply = this.prepareReply(outcome);
-    const question = outcome.reply_text?.trim() || null;
+    // 주문이 진행된 결과(completed): 서버 안내가 있으면 그것을, 없으면 화면이 그때 보이는 확인 문장(completedReply)을 읽고 다시 듣습니다.
+    // 말로만 주문하는 손님이 이어서("주문 확인해 주세요") 말할 수 있게 하려는 것입니다. 손님이 나아간 결과라 자동 재청취 횟수와 같은 문장
+    // 막기를 새로 셉니다. 무음·쉼 꺼짐, 창이 열린 동안의 보류, 읽는 동안 듣지 않기는 그대로입니다.
+    this.continueAfterResult = outcome.status === 'completed';
+    if (this.continueAfterResult) this.resetAutoRelisten();
+    const question = outcome.reply_text?.trim() || (this.continueAfterResult ? this.completedReply(outcome)?.trim() || null : null);
+    const reply = this.prepareReply(question);
     this.set({ phase: reply ? 'speaking' : 'idle', partialText: '', lastResult: outcome, lastReplyText: question, error: null, replyAudioError: false });
     this.onResult(outcome);
-    if (reply) await this.readReply(outcome.reply_text!, reply, this.awaitingAnswer);
+    if (reply) await this.readReply(question!, reply, this.awaitingAnswer || this.continueAfterResult);
     else if (this.context.sessionId === sessionId) this.autoRelisten(question);
   }
 
-  private prepareReply(result: VoiceRequestStatus): AbortController | null {
-    if (this.replyBlocked || !this.replySpeaker || !result.reply_text?.trim()) return null;
+  private prepareReply(text: string | null | undefined): AbortController | null {
+    if (this.replyBlocked || !this.replySpeaker || !text?.trim()) return null;
     this.clearIdle();
     this.reply = new AbortController();
     return this.reply;
   }
 
-  private async readReply(text: string, reply: AbortController, listenAfter: boolean) {
+  /**
+   * listenUnplayed: 화면이 스스로 물은 질문(ask)입니다. 읽지 못해도(합성 없음, 재생 실패) 마이크가 실제로 닫힌 것을 확인했으면 읽은 뒤와
+   * 같은 길로 대답을 듣습니다. 말로 주문은 켜졌는데 마이크가 닫힌 채 남지 않게 하려는 것입니다. 서버 안내는 지금처럼 수동 재청취입니다.
+   */
+  private async readReply(text: string, reply: AbortController, listenAfter: boolean, listenUnplayed = false, onPlayed?: () => void) {
     const live = () => this.reply === reply && !reply.signal.aborted && this.state.enabled;
     if (!live()) return;
     const question = text.trim() || null;
@@ -389,8 +516,11 @@ export class VoiceController {
     try {
       // stop() 뒤에도 실제 onend까지 마이크가 살아 있으므로 재생을 기다립니다.
       const closed = await this.waitForMicrophoneEnd(reply.signal);
-      if (closed && live()) played = await this.replySpeaker!(text, reply.signal);
-      if (played && live() && listenAfter && this.canAutoRelisten(question)) {
+      if (closed && live()) {
+        try { played = await this.replySpeaker!(text, reply.signal); } catch { played = false; }
+        if (played && live()) onPlayed?.();
+      }
+      if ((played || (closed && listenUnplayed)) && live() && listenAfter && this.canAutoRelisten(question)) {
         // 합성 종료 이벤트 뒤에도 스피커에 남을 수 있는 끝소리가 지나기를 기다립니다.
         await wait(POST_REPLY_MIC_DELAY_MS, reply.signal);
         resume = true;

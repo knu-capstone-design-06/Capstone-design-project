@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { askedSupports, isAskedSupport, supportSettings } from '../backendSupport.ts';
+import { supportCopy } from '../copy.ts';
 import type { SupportAsk } from '../backendSupport.ts';
 import { doubleClickMs } from '../utils/timing.ts';
 import { Icon } from './icons.tsx';
@@ -12,7 +13,9 @@ import './supportConfirm.css';
  * vertical_align_bottom, 말로 주문: 마이크 버튼과 같은 mic).
  */
 export function SupportConfirmSheet({ ask, onAccept, onDecline, onDismiss }: {
-  ask: SupportAsk; onAccept: () => void; onDecline: () => void; onDismiss: () => void;
+  ask: SupportAsk; onAccept: () => void; onDecline: () => void;
+  /** 대답 없이 닫음: 카드 밖 누름(press, 대답 보호 뒤)이나 Esc(key)입니다. */
+  onDismiss: (by: 'press' | 'key') => void;
 }) {
   const card = useRef<HTMLElement>(null);
   const [armed, setArmed] = useState(false);
@@ -27,14 +30,14 @@ export function SupportConfirmSheet({ ask, onAccept, onDecline, onDismiss }: {
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       // 바깥의 조작도 그대로 전달합니다. 닫기 때문에 입력을 소비하거나 배경을 덮지 않습니다.
-      if (armed && event.target instanceof Node && !card.current?.contains(event.target)) onDismiss();
+      if (armed && event.target instanceof Node && !card.current?.contains(event.target)) onDismiss('press');
     };
-    const escape = (event: KeyboardEvent) => { if (armed && event.key === 'Escape' && !event.defaultPrevented) onDismiss(); };
+    const escape = (event: KeyboardEvent) => { if (armed && event.key === 'Escape' && !event.defaultPrevented) onDismiss('key'); };
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', escape);
     return () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape); };
   }, [armed, onDismiss]);
-  const copy = isAskedSupport(ask) ? askedSupports[ask] : { ...supportSettings[ask], accept: '적용하기' };
+  const copy = isAskedSupport(ask) ? askedSupports[ask] : { ...supportSettings[ask], accept: '적용하기', decline: supportCopy.decline };
   return <section ref={card} className="support-confirm-sheet" aria-labelledby="support-confirm-title" aria-describedby="support-confirm-description" data-log-target="support-confirm">
     <div className="support-confirm-copy">
       <span className="support-confirm-symbol"><Icon name={ask === 'large_text' || ask === 'enlarge' ? 'text_increase' : ask === 'large_button' ? 'touch_app' : ask === 'simple_screen' ? 'grid_view'
@@ -46,7 +49,7 @@ export function SupportConfirmSheet({ ask, onAccept, onDecline, onDismiss }: {
     </div>
     <div className="support-confirm-actions" data-armed={armed}>
       <button type="button" data-log-target="support-confirm:accept" className="support-confirm-accept" onClick={() => { if (armed) onAccept(); }}>{copy.accept}</button>
-      <button type="button" data-log-target="support-confirm:decline" onClick={() => { if (armed) onDecline(); }}>이대로 두기</button>
+      <button type="button" data-log-target="support-confirm:decline" onClick={() => { if (armed) onDecline(); }}>{copy.decline}</button>
     </div>
   </section>;
 }

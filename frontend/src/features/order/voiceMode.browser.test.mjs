@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bootstrap, cartResponse, iced, installOrderResponses, mutation } from './orderApiFixture.mjs';
+import { bootstrap, cartResponse, iced, installOrderResponses, mutation, orderResponse } from './orderApiFixture.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
 const url = process.env.ORDER_BROWSER_URL ?? 'http://127.0.0.1:5173';
@@ -97,11 +97,16 @@ test('개발 샘플에서 짧은 말도 인식하고 다시 듣기·오류·화�
     // 창이 닫힌 뒤 두 번 클릭 간격 동안 하단 바는 누름을 받지 않습니다.
     await page.locator('[data-log-target="review-open"][data-armed="true"]').waitFor();
     await page.locator('[data-log-target="voice-listen"]').click();
+    const listened = await page.evaluate(() => window.voiceFakes.length);
     await page.locator('[data-log-target="review-open"]').click();
-    assert.equal(await page.evaluate(() => window.voiceFakes.at(-1).aborted), true);
+    // 말로 주문은 주문 확인에서도 이어집니다: 듣던 마이크를 닫고 주문 확인의 질문을 읽습니다.
+    await page.locator('.voice-mode-control').waitFor();
+    assert.equal(await page.evaluate(count => window.voiceFakes[count - 1].aborted, listened), true);
     await page.locator('[data-log-target="review-back"]').click();
-    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
     assert.equal(await page.locator('.voice-mode-transcript').count(), 0);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
     const voiceLog = await page.evaluate(() => window.kioskTouchLogDraft.read());
     assert.equal(voiceLog.events.filter(event => event.kind === 'voice_state_change').at(-1).data.after.enabled, false);
     assert(voiceLog.events.some(event => event.kind === 'pointer_start' && event.voiceMode === true));
@@ -153,7 +158,7 @@ for (const settings of [[], ['lowScreen'], ['largeText'], ['largeText', 'largeBu
       assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), []);
       await page.locator('[data-log-target="review-open"]').click();
       await page.locator('[data-log-target="review-back"]').click();
-      assert.equal(await page.locator('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked'), 'false');
+      assert.equal(await page.locator('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked'), 'true', '주문 확인을 오가도 말로 주문은 그대로');
       fixture.verify(); assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   });
@@ -407,7 +412,7 @@ for (const [sheet, timing, settings] of [
   });
 }
 
-test('메뉴에서 마이크·질문·해석 결과를 표시하고 주문 확인으로 이동하면 듣기를 중단한다', async () => {
+test('메뉴에서 마이크·질문·해석 결과를 표시하고, 주문 확인으로 오가도 말로 주문을 이어 가며 주문 확인에서는 담은 수와 금액을 읽고 묻는다', async () => {
   const session = 'voice-screen', cart = cartResponse(session, 1, [iced()]);
   const { browser, page, errors, fixture } = await open([
     ...bootstrap(session),
@@ -446,10 +451,14 @@ test('메뉴에서 마이크·질문·해석 결과를 표시하고 주문 확�
     await page.locator('dialog[open]').waitFor({ state: 'hidden' });
     await page.locator('[data-log-target="review-open"][data-armed="true"]').waitFor();
     await page.locator('[data-log-target="review-open"]').click();
-    assert.equal(await page.locator('.voice-mode-control').count(), 0);
-    assert.equal(await page.evaluate(() => window.voiceFakes.at(-1).aborted), true);
+    // 말로 주문은 주문 확인에서도 이어집니다: 듣던 마이크를 닫고, 담은 수와 금액을 읽은 뒤 이대로 주문할지 대답을 듣습니다.
+    await page.locator('.voice-mode-control').waitFor();
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '담은 메뉴 2개, 총 주문 금액 7,000원이에요. 이대로 주문할까요?'));
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    assert.equal(await page.evaluate(() => window.voiceFakes.at(-2).aborted), true, '주문 확인에 오기 전 듣던 마이크는 닫음');
+    assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), [], '읽는 동안 마이크를 열지 않음');
     await page.locator('[data-log-target="review-back"]').click();
-    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true', '[메뉴 더 고르기]로 돌아와도 말로 주문은 그대로');
     assert.equal(await page.locator('.voice-mode-transcript').count(), 0);
     fixture.verify();
     assert.deepEqual(errors, []);
@@ -697,6 +706,743 @@ test('3-1 남은 단계 안내 중 말로 주문이 말이 없어 꺼지면 꺼�
     await page.locator('.header .store-name').click();
     await stepsLeft.waitFor({ timeout: 5000 });
     assert.equal(await notice.filter({ hasText: '말씀이 없어' }).count(), 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+// 1-1 말로 주문 질문(지팡이·목발 손님): 시연 스위치의 결정(이름과 결정 ID가 있는 응답)으로 옵니다.
+const decided = (session, name, preset = 'none', decisionId = 'd0001') => ({ session_id: session, ai_available: false, states: null, model_version: null,
+  support: { preset, requires_confirmation: true, decided_by: 'rule_placeholder', name, decision_id: decisionId, steps_left: 2 } });
+async function answerFeatures(page, reply) {
+  const bodies = [];
+  await page.route('**/api/v1/sessions/*/features', async route => {
+    bodies.push(route.request().postDataJSON());
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(reply(bodies.length)) }).catch(() => {});
+  });
+  return bodies;
+}
+async function untilMore(page, bodies, count) {
+  const goal = bodies.length + count;
+  for (let i = 0; i < 60 && bodies.length < goal; i++) await page.waitForTimeout(100);
+  assert(bodies.length >= goal, `/features 응답 ${count}개를 더 기다림`);
+}
+const askCard = page => page.locator('section.support-confirm-sheet');
+const voiceOn = page => page.locator('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked');
+const spoken = page => page.evaluate(() => window.ttsFakes.utterances.map(utterance => utterance.text));
+const voicePosts = fixture => fixture.requests.filter(request => request.method === 'POST' && request.path.endsWith('/voice/requests'));
+// 질문을 끝까지 읽은 뒤 마이크가 열리기를 기다립니다(안내와 마이크가 겹치지 않음).
+async function askedAndListening(page) {
+  await askCard(page).waitFor();
+  assert.match(await askCard(page).innerText(), /말로 주문하시겠어요\?/);
+  await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+  assert.deepEqual(await spoken(page), ['말로 주문하시겠어요?'], '질문을 한 번 소리로 읽음');
+  assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), [], '질문을 읽는 동안 마이크를 열지 않음');
+  assert.equal(await voiceOn(page), 'true', '말로 주문이 이미 켜져 있음');
+}
+
+// 서버의 해석: 주문이 든 말의 확인 질문(도구 입력 있음), 되묻기(도구 입력 없음), 메뉴를 묻는 대답입니다.
+const addIced = { tool: 'add_cart_item', arguments: { product_id: 'americano', temperature: 'iced', quantity: 1 } };
+const proposal = voiceStatus('needs_confirmation', { reply_text: '아이스 아메리카노 1잔 담을까요?', tool_calls: [addIced] });
+const clarify = voiceStatus('needs_clarification', { reply_text: '아이스와 따뜻한 것 중 무엇으로 드릴까요?' });
+const noOrder = voiceStatus('needs_clarification', { reply_text: '어떤 메뉴를 주문할까요?' });
+
+test('1-1 말로 주문 질문은 소리로 묻고 바로 말로 주문을 켜며, 거절 하나뿐인 말은 서버 없이 끄고 카드를 닫고 다시 묻지 않는다', async () => {
+  for (const [index, said] of ['아니요', '아니요 괜찮아요', '싫어요', '됐어요', '싫어', '아니야', '아니에요', '괜찮아', '괜찮습니다', '아니오', '아닙니다'].entries()) {
+    const session = `voice-ask-no-${index}`;
+    const { browser, page, errors, fixture } = await open(bootstrap(session));
+    try {
+      // 음성 서버가 답하지 못하는 경우: 보내면 503입니다. 거절은 보내지 않고 정하므로 요청이 없어야 합니다.
+      let sent = 0;
+      await page.route('**/voice/requests**', async route => { sent += 1; await route.fulfill({ status: 503, contentType: 'application/json', body: '{"detail":"unavailable"}' }); });
+      const bodies = await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.evaluate(text => window.voiceFakes.at(-1).final(text), said);
+      await askCard(page).waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'false');
+      await untilMore(page, bodies, 2);
+      assert.equal(await askCard(page).count(), 0, '같은 결정을 실은 응답이 와도 이 세션에서 다시 묻지 않음');
+      assert.deepEqual(await spoken(page), ['말로 주문하시겠어요?']);
+      assert.equal(sent, 0, '거절은 서버에 보내지 않음');
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('1-1 말로 주문 질문의 [아니요]는 말로 주문을 끄고, [말로 주문하기]는 켠 채로 둔다', async () => {
+  for (const [answer, on] of [['decline', 'false'], ['accept', 'true']]) {
+    const session = `voice-ask-${answer}`;
+    const { browser, page, errors, fixture } = await open(bootstrap(session));
+    try {
+      await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+      // 말로 주문은 카드가 뜰 때 이미 켜져 있으므로 끄는 버튼의 글은 [이대로 두기]가 아니라 [아니요]입니다.
+      assert.equal(await page.locator('[data-log-target="support-confirm:decline"]').innerText(), '아니요');
+      await page.locator(`[data-log-target="support-confirm:${answer}"]`).click();
+      await askCard(page).waitFor({ state: 'hidden' });
+      await page.waitForFunction(value => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === value, on);
+      if (on === 'true') assert.match(await page.locator('.voice-state').innerText(), /듣고 있어요/, '마이크는 계속 들음');
+      assert.equal(voicePosts(fixture).length, 0);
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('1-1 말로 주문 질문에 말로 네라고 하면 켠 채로 카드를 닫고, 주문하는 말은 지금처럼 음성 주문으로 보낸다', async () => {
+  for (const [said, reply] of [['네', noOrder], ['아이스 아메리카노 한 잔 주세요', voiceStatus('completed')]]) {
+    const session = `voice-ask-${said.length}`;
+    const { browser, page, errors, fixture } = await open([...bootstrap(session), voicePost(session), voiceGet(session, reply)]);
+    try {
+      await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.evaluate(text => window.voiceFakes.at(-1).final(text), said);
+      await askCard(page).waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => window.kioskTouchLogDraft && document.querySelector('.voice-mode-transcript'));
+      for (let i = 0; i < 50 && voicePosts(fixture).length < 1; i++) await page.waitForTimeout(100);
+      assert.deepEqual(voicePosts(fixture).map(request => request.body.text), [said], '서버에 보낸 말');
+      if (reply.status === 'needs_clarification') await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '어떤 메뉴를 주문할까요?'));
+      assert.equal(await voiceOn(page), 'true', '말로 주문은 그대로 켜져 있음');
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('1-1 말로 주문 질문에 다른 내용이 든 말은 거절하는 말이 들어 있어도 주문으로 보내고, 서버가 되물어도 말로 주문을 이어 간다', async () => {
+  for (const [said, reply] of [['얼음 빼고 아메리카노 주세요', clarify], ['뜨거운 거 말고 아이스 아메리카노 주세요', proposal],
+    ['뜨거운 거 말고 아이스로', noOrder], ['아니요, 아메리카노 주세요', proposal], ['아니오, 아메리카노 주세요', proposal]]) {
+    const session = `voice-ask-order-${said.length}`;
+    const { browser, page, errors, fixture } = await open([...bootstrap(session), voicePost(session), voiceGet(session, reply)]);
+    try {
+      await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.evaluate(text => window.voiceFakes.at(-1).final(text), said);
+      await askCard(page).waitFor({ state: 'hidden' });
+      await page.waitForFunction(text => window.ttsFakes.utterances.some(utterance => utterance.text === text), reply.reply_text);
+      await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+      assert.deepEqual(voicePosts(fixture).map(request => request.body.text), [said], '주문으로 서버에 보냄');
+      assert.equal(await voiceOn(page), 'true', '말로 주문은 그대로 켜져 있고, 서버의 질문에 대답을 들음');
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('화면 내리기와 크게 보기 묻기는 말로 주문을 켜거나 소리로 묻지 않는다', async () => {
+  const session = 'voice-ask-others';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    let reply = decided(session, 'lower_screen');
+    const bodies = await answerFeatures(page, () => reply);
+    for (const [question, next] of [[/화면을 내려 드릴까요\?/, decided(session, 'large_text', 'large_text', 'd0002')], [/글자와 버튼을 크게 해 드릴까요\?/, null]]) {
+      await askCard(page).waitFor();
+      assert.match(await askCard(page).innerText(), question);
+      await untilMore(page, bodies, 1);
+      assert.equal(await voiceOn(page), 'false');
+      assert.deepEqual(await spoken(page), []);
+      assert.equal(await page.locator('[data-log-target="support-confirm:decline"]').innerText(), '이대로 두기', '다른 카드는 지금처럼');
+      await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+      if (next) reply = next;
+      await page.locator('[data-log-target="support-confirm:decline"]').click();
+      await askCard(page).waitFor({ state: 'hidden' });
+    }
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 주문이 켜져 있어도 새 손님 결정(2-2)은 처음부터 주문할까요? 창을 열고, 열면 [처음으로]처럼 말로 주문을 끈다', async () => {
+  const session = 'voice-new-customer';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open(steps);
+  try {
+    let swap = false;
+    const none = { session_id: session, ai_available: false, states: null, model_version: null,
+      support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+    const bodies = await answerFeatures(page, () => swap ? decided(session, 'continue_or_new_order') : none);
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await untilMore(page, bodies, 2);
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    assert.equal(await restart.count(), 0, '결정이 없으면 아무것도 열지 않음');
+    assert.equal(await voiceOn(page), 'true');
+    swap = true;
+    await restart.waitFor();
+    assert.equal(await voiceOn(page), 'false', '창을 열 때 [처음으로]처럼 말로 주문을 끔');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('대답하지 않은 1-1 말로 주문 카드 밖의 상품을 누르면 [아니요]로 닫고 말로 주문을 끄며, 그 상품의 옵션 창은 그대로 열린다', async () => {
+  const session = 'voice-ask-pass-by';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    const bodies = await answerFeatures(page, () => decided(session, 'voice_order'));
+    await askedAndListening(page);
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    // 말로 주문이 켜진 메뉴는 한 쪽에 3개입니다. 셋째 상품을 누르는 동안 쪽 크기가 바뀌지 않아야 그 상품이 열립니다.
+    await page.locator('[data-log-target="product:tea"]').click();
+    await askCard(page).waitFor({ state: 'hidden' });
+    await page.locator('dialog[open] #option-title').getByText('레몬 티').waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'false');
+    assert.equal(await page.evaluate(() => window.voiceFakes.at(-1).aborted), true, '듣던 마이크를 닫음');
+    await untilMore(page, bodies, 2);
+    assert.equal(await askCard(page).count(), 0, '같은 결정을 실은 응답이 와도 이 세션에서 다시 묻지 않음');
+    assert.equal(voicePosts(fixture).length, 0, '음성 API에 보내지 않음');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('대답하지 않은 1-1 말로 주문 카드가 떠 있는 동안 옵션 창을 열면(대답 보호 중 포함) [아니요]로 닫고 말로 주문을 끈다', async () => {
+  const session = 'voice-ask-options';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    await answerFeatures(page, () => decided(session, 'voice_order'));
+    await askedAndListening(page);
+    // 키로 연 옵션 창: 카드 밖 누름(pointerdown)이 없어도 옵션 창을 여는 것만으로 [아니요]입니다.
+    await page.locator('[data-log-target="product:americano"]').press('Enter');
+    await page.locator('dialog[open] #option-title').getByText('아메리카노').waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'false');
+    await page.locator('[data-log-target="options-close"]').click();
+    assert.equal(await askCard(page).count(), 0);
+    assert.equal(voicePosts(fixture).length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('대답하지 않은 1-1 말로 주문 카드 밖에서 담은 메뉴의 [+]를 누르면 [아니요]로 닫고 그 누름은 수량을 바꾼다', async () => {
+  const session = 'voice-ask-pass-by-cart';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps,
+    mutation(session, '/cart/items/item-iced', cartResponse(session, 2, [iced(2)]), { method: 'PATCH' })]);
+  try {
+    await answerFeatures(page, () => decided(session, 'voice_order'));
+    await askedAndListening(page);
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    // 말로 주문을 끄면 상품 목록이 3개에서 9개로 늘어 담은 메뉴 줄이 아래로 내려갑니다. 그 누름이 끝난 뒤에 꺼야 [+]가 눌립니다.
+    await page.locator('[data-log-target="cart:americano:아이스:increase"]').click();
+    await askCard(page).waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'false');
+    await page.locator('.total').getByText('7,000원').waitFor();
+    assert.equal(voicePosts(fixture).length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 주문 중 [처음으로] 창을 새 주문 없이 닫으면([계속 주문하기]·Esc) 말로 주문을 다시 켜고, [처음부터 주문하기]는 끈 채로 둔다', async () => {
+  const session = 'voice-restart';
+  const { browser, page, errors, fixture } = await open([...bootstrap(session), ...bootstrap('voice-restart-2')]);
+  try {
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    for (const close of ['cancel', 'escape']) {
+      await page.locator('[data-log-target="order-restart"][data-armed="true"]').click();
+      await restart.waitFor();
+      assert.equal(await voiceOn(page), 'false', `${close}: 창을 열 때 말로 주문을 끔`);
+      await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').waitFor();
+      if (close === 'cancel') await page.locator('[data-log-target="order-restart-cancel"]').click();
+      else await page.keyboard.press('Escape');
+      await restart.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'true');
+      await listening();
+    }
+    await page.locator('[data-log-target="order-restart"][data-armed="true"]').click();
+    await page.locator('[data-log-target="order-restart-confirm"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.kioskTouchLogDraft.read().serverSessionId === 'voice-restart-2');
+    await page.locator('[data-log-target="voice-mode-toggle"]:not([disabled])').waitFor();
+    assert.equal(await voiceOn(page), 'false', '새 주문은 말로 주문을 끈 채로 둠');
+    assert.equal(voicePosts(fixture).length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 주문 중 새 손님 결정(2-2)이 연 창을 [이어서 주문]으로 닫으면 말로 주문을 다시 켠다', async () => {
+  const session = 'voice-new-customer-continue';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open(steps);
+  try {
+    let swap = false;
+    const none = { session_id: session, ai_available: false, states: null, model_version: null,
+      support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+    await answerFeatures(page, () => swap ? decided(session, 'continue_or_new_order') : none);
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    swap = true;
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    await restart.waitFor();
+    assert.match(await restart.innerText(), /이어서 주문할까요\?/);
+    assert.equal(await voiceOn(page), 'false');
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'true');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 주문으로 주문까지: 메뉴에서 "주문 확인해 주세요" → 주문 확인에서 담은 수와 금액을 읽고 묻고 → "네" → 주문 완료의 주문번호를 한 번 읽는다', async () => {
+  const session = 'voice-confirm';
+  const cart = cartResponse(session, 1, [iced()]);
+  const steps = bootstrap(session); steps[2].body = cart;
+  const { browser, page, errors, fixture } = await open([...steps, mutation(session, '/orders', orderResponse(cart), { status: 201 })]);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('주문 확인해 주세요'));
+    await page.locator('[data-log-target="simulate-payment"]').waitFor();
+    assert.equal(await page.locator('main h1').innerText(), '주문 확인');
+    await page.locator('.voice-mode-control').waitFor();
+    const question = '담은 메뉴 1개, 총 주문 금액 3,500원이에요. 이대로 주문할까요?';
+    await page.waitForFunction(text => window.ttsFakes.utterances.some(utterance => utterance.text === text), question);
+    await listening();
+    assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), [], '읽는 동안 마이크를 열지 않음');
+    await screenshot(page, 'voice-review-question');
+    await page.evaluate(() => window.voiceFakes.at(-1).final('네'));
+    await page.locator('.order-number').getByText('DEMO-042').waitFor();
+    const done = '주문이 끝났어요. 주문번호 DEMO-042';
+    await page.waitForFunction(text => window.ttsFakes.utterances.some(utterance => utterance.text === text), done);
+    const microphones = await page.evaluate(() => window.voiceFakes.length);
+    await page.waitForTimeout(600);
+    assert.equal(await page.evaluate(() => window.voiceFakes.length), microphones, '주문번호를 읽은 뒤 듣지 않음');
+    assert.deepEqual(await spoken(page), [question, done], '주문 확인의 질문과 완료 문장을 한 번씩 읽음');
+    assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), []);
+    assert.equal(await page.locator('.voice-mode-control').count(), 0, '주문을 마치면 말로 주문을 끔');
+    assert.equal(voicePosts(fixture).length, 0, '주문 확인·네는 음성 API에 보내지 않음');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 주문의 주문 확인에서 거절이나 "메뉴 더 고를게요"는 [메뉴 더 고르기]처럼 메뉴로 돌아가고 말로 주문을 이어 가며, 다른 말은 지금처럼 서버에 보낸다', async () => {
+  for (const said of ['아니요', '메뉴 더 고를게요']) {
+    const session = `voice-review-back-${said.length}`;
+    const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+    const { browser, page, errors, fixture } = await open([...steps, voicePost(session), voiceGet(session, noOrder)]);
+    try {
+      const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+      await page.locator('[data-log-target="voice-mode-toggle"]').click();
+      await listening();
+      await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+      await page.locator('[data-log-target="simulate-payment"]').waitFor();
+      await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text.includes('이대로 주문할까요?')));
+      await listening();
+      const spokenBefore = await page.evaluate(() => window.ttsFakes.utterances.length);
+      await page.evaluate(text => window.voiceFakes.at(-1).final(text), said);
+      await page.locator('[data-log-target="review-open"]').waitFor();
+      assert.equal(await voiceOn(page), 'true', `${said}: 메뉴로 돌아와도 말로 주문은 그대로`);
+      assert.equal(voicePosts(fixture).length, 0, `${said}: 서버에 보내지 않음`);
+      // 메뉴로 돌아가면 화면을 누르지 않아도 다시 듣습니다. 메뉴에서 주문 확인으로 나아가는 말이 아닌 주문은 지금처럼 서버에 보냅니다.
+      await listening();
+      assert.equal(await page.evaluate(() => window.ttsFakes.utterances.length), spokenBefore, '새 문장 없이 듣기만 함');
+      await page.evaluate(() => window.voiceFakes.at(-1).final('아메리카노 주문할게요'));
+      for (let i = 0; i < 50 && voicePosts(fixture).length < 1; i++) await page.waitForTimeout(100);
+      assert.deepEqual(voicePosts(fixture).map(request => request.body.text), ['아메리카노 주문할게요']);
+      await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '어떤 메뉴를 주문할까요?'));
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('1-1 말로 주문 카드의 대답은 backend에 알린다: [말로 주문하기]·"네"는 accept, [아니요]·"아니요"·카드 밖 누름은 refuse', async () => {
+  for (const [how, reaction] of [['accept', 'accept'], ['decline', 'refuse'], ['네', 'accept'], ['아니요', 'refuse'], ['press', 'refuse']]) {
+    const session = `voice-react-${reaction}-${how.length}`;
+    const steps = how === '네' ? [...bootstrap(session), voicePost(session), voiceGet(session, noOrder)] : bootstrap(session);
+    const { browser, page, errors, fixture } = await open(steps);
+    try {
+      const bodies = await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      if (how === 'accept' || how === 'decline' || how === 'press') await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+      if (how === 'accept' || how === 'decline') await page.locator(`[data-log-target="support-confirm:${how}"]`).click();
+      else if (how === 'press') await page.locator('[data-log-target="category:커피"]').click();
+      else await page.evaluate(text => window.voiceFakes.at(-1).final(text), how);
+      await askCard(page).waitFor({ state: 'hidden' });
+      assert.deepEqual(await reactionsAtLeast(fixture, 1), [{ path: `${session}/support-reactions`, decision_id: 'd0001', support: 'voice_order', reaction }], how);
+      if (how === '네') await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '어떤 메뉴를 주문할까요?'));
+      await untilMore(page, bodies, 1);
+      assert.equal(fixture.reactions.length, 1, `${how}: 한 번만 알림`);
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('화면 도움이 가린 동안 backend가 붙잡은 크게 보기 묻기는, 그사이 손님이 낮은 화면을 켜면 창을 닫은 뒤에도 띄우지 않고, 낮은 화면을 끄면 띄운다', async () => {
+  const session = 'mode-held-ask';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    await page.locator('[data-log-target="support-toggle"]').click();
+    const bodies = await answerFeatures(page, () => decided(session, 'large_text', 'large_text', 'd0001'));
+    await untilMore(page, bodies, 1);
+    assert.equal(await askCard(page).count(), 0, '화면 도움이 열린 동안은 묻지 않음');
+    await page.locator('[data-log-target="support:lowScreen"]').click();
+    await page.locator('[data-log-target="support-close"]').click();
+    await untilMore(page, bodies, 3);
+    assert.equal(await askCard(page).count(), 0, '낮은 화면이 켜져 있어 크게 보기를 묻지 않음');
+    assert.doesNotMatch(await page.locator('.kiosk').getAttribute('class'), /large-text|large-button/);
+    await page.locator('[data-log-target="screen-position-pad"]').click();
+    await askCard(page).getByText('글자와 버튼을 크게 해 드릴까요?').waitFor();
+    assert.equal(fixture.reactions.length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('음성 요청이 처리 중일 때 새 손님 결정(2-2)의 창이 열리고 그사이 서버의 장바구니가 바뀌면, [이어서 주문] 뒤 장바구니를 다시 읽어 바뀐 장바구니를 보인다', async () => {
+  const session = 'voice-restart-cart';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: cartResponse(session, 2, [iced(2)]) }]);
+  try {
+    // 음성 요청은 받아들여졌고(202) 결과는 아직 나오지 않았습니다(상태 조회가 답하지 않음).
+    await page.route('**/voice/requests/voice-1', () => {});
+    let swap = false;
+    const none = { session_id: session, ai_available: false, states: null, model_version: null,
+      support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+    await answerFeatures(page, () => swap ? decided(session, 'continue_or_new_order') : none);
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+    swap = true;
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    await restart.waitFor();
+    assert.match(await page.locator('.total').innerText(), /3,500원/, '창이 열린 때의 장바구니');
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    await page.locator('.total').getByText('7,000원').waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('주문 확인에서 backend가 담을지 물은 뒤의 "네"는 그 질문의 대답이라 주문하지 않고 지금처럼 서버에 보낸다', async () => {
+  const session = 'voice-review-offer';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session), voiceGet(session, proposal), voicePost(session), voiceGet(session, voiceStatus('completed'))]);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text.includes('이대로 주문할까요?')));
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '아이스 아메리카노 1잔 담을까요?'));
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('네'));
+    for (let i = 0; i < 50 && voicePosts(fixture).length < 2; i++) await page.waitForTimeout(100);
+    assert.deepEqual(voicePosts(fixture).map(request => request.body.text), ['아이스 아메리카노 하나 더 주세요', '네'], '"네"는 담을지 묻는 질문의 대답으로 서버에 보냄');
+    for (let i = 0; i < 30 && fixture.requests.length < steps.length + 4; i++) await page.waitForTimeout(100);
+    assert.equal(fixture.requests.filter(request => request.path.endsWith('/orders')).length, 0, '주문하지 않음');
+    assert.equal(await page.locator('main h1').innerText(), '주문 확인');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('주문 확인에서 말로 물은 뒤 수량을 바꾸면 바뀐 수와 금액으로 다시 묻고, 그 뒤의 "네"가 바뀐 장바구니로 주문한다', async () => {
+  const session = 'voice-review-change';
+  const before = cartResponse(session, 1, [iced()]), after = cartResponse(session, 2, [iced(2)]);
+  const steps = bootstrap(session); steps[2].body = before;
+  const { browser, page, errors, fixture } = await open([...steps,
+    mutation(session, '/cart/items/item-iced', after, { method: 'PATCH' }), mutation(session, '/orders', orderResponse(after), { status: 201 })]);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '담은 메뉴 1개, 총 주문 금액 3,500원이에요. 이대로 주문할까요?'));
+    await listening();
+    await page.locator('[data-log-target="cart:americano:아이스:increase"]').click();
+    // 앞의 질문은 바뀌기 전 장바구니의 것이라, 바뀐 수와 금액으로 다시 묻습니다.
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '담은 메뉴 2개, 총 주문 금액 7,000원이에요. 이대로 주문할까요?'));
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('네'));
+    await page.locator('.order-number').getByText('DEMO-042').waitFor();
+    assert.equal(fixture.requests.find(request => request.path.endsWith('/orders')).body.expected_version, 2, '다시 물은 장바구니로 주문');
+    assert.equal(voicePosts(fixture).length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('한 세션의 대답은 한 순서로 보낸다: 받아들임이 늦게 답해도 [원래대로]의 되돌림은 그 뒤에 나가고, 앞의 요청이 실패해도 다음 요청을 보낸다', async () => {
+  const session = 'react-order';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    const arrivals = [];
+    let answerFirst;
+    const firstAnswered = new Promise(resolve => { answerFirst = resolve; });
+    await page.route('**/support-reactions', async route => {
+      arrivals.push(route.request().postDataJSON().reaction);
+      // 첫 요청(받아들임)은 늦게, 실패로 답합니다.
+      if (arrivals.length === 1) { await firstAnswered; return route.fulfill({ status: 500, contentType: 'application/json', body: '{"detail":"late"}' }); }
+      await route.fulfill({ status: 204, body: '' });
+    });
+    await answerFeatures(page, () => decided(session, 'large_text', 'large_text', 'd0001'));
+    await askCard(page).getByText('글자와 버튼을 크게 해 드릴까요?').waitFor();
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    await page.locator('[data-log-target="support-confirm:accept"]').click();
+    await page.locator('[data-log-target="support-undo"]').click();
+    await page.waitForTimeout(500);
+    assert.deepEqual(arrivals, ['accept'], '받아들임이 답하기 전에는 되돌림을 보내지 않음');
+    assert.doesNotMatch(await page.locator('.kiosk').getAttribute('class'), /large-text/, '화면은 기다리지 않고 되돌림');
+    answerFirst();
+    for (let i = 0; i < 50 && arrivals.length < 2; i++) await page.waitForTimeout(100);
+    assert.deepEqual(arrivals, ['accept', 'revert']);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('대답하지 않은 1-1 카드 밖의 [처음으로]를 누르면 [아니요]로 닫고, 그 창을 [계속 주문하기]·Esc로 닫아도 말로 주문을 다시 켜지 않는다', async () => {
+  for (const close of ['cancel', 'escape']) {
+    const session = `voice-ask-restart-${close}`;
+    const { browser, page, errors, fixture } = await open(bootstrap(session));
+    try {
+      await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+      await page.locator('[data-log-target="order-restart"][data-armed="true"]').click();
+      const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+      await restart.waitFor();
+      assert.equal(await askCard(page).count(), 0);
+      await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').waitFor();
+      if (close === 'cancel') await page.locator('[data-log-target="order-restart-cancel"]').click();
+      else await page.keyboard.press('Escape');
+      await restart.waitFor({ state: 'hidden' });
+      await page.waitForTimeout(300);
+      assert.equal(await voiceOn(page), 'false', `${close}: 거절한 말로 주문은 다시 켜지 않음`);
+      assert.equal(await page.locator('.voice-mode-control').count(), 0);
+      assert.equal(voicePosts(fixture).length, 0);
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+test('다음 동작 강조([주문 확인])는 말로 주문이 듣는 동안 띄우지 않고, 듣기가 끝난 뒤 backend가 아직 붙잡고 있으면 고리와 한 줄을 띄운다', async () => {
+  const session = 'ring-while-listening';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open(steps);
+  try {
+    let reply = null;
+    const none = { session_id: session, ai_available: false, states: null, model_version: null,
+      support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+    const bodies = await answerFeatures(page, () => reply ?? none);
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    reply = highlighted(session, 'review-open', 'd0001');
+    await untilMore(page, bodies, 2);
+    const line = page.locator('.popup-place .cart-notice:not([hidden])').filter({ hasText: "아래 '주문 확인'을 눌러 주세요" });
+    assert.equal(await page.locator('.hint-ring').count(), 0, '듣는 동안은 고리 없음');
+    assert.equal(await line.count(), 0, '듣는 동안은 한 줄 없음');
+    await page.evaluate(() => window.voiceFakes.at(-1).fail('no-speech'));
+    await page.locator('[data-log-target="review-open"].hint-ring').waitFor();
+    await line.waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('주문 확인의 질문을 읽지 못하면(재생 실패) 듣기는 하되 "네"로는 주문하지 않고 서버에 보내며, "주문해 주세요"는 주문한다', async () => {
+  const session = 'voice-review-unplayed';
+  const cart = cartResponse(session, 1, [iced()]);
+  const steps = bootstrap(session); steps[2].body = cart;
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session), voiceGet(session, voiceStatus('completed')),
+    mutation(session, '/orders', orderResponse(cart), { status: 201 })], url, true);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.ttsFakes.playing?.text?.includes('이대로 주문할까요?'));
+    // 재생이 실패합니다(음성 합성의 오류): 질문은 끝까지 들리지 않았습니다.
+    await page.evaluate(() => { const utterance = window.ttsFakes.playing; window.ttsFakes.playing = null; utterance.onerror?.({ error: 'synthesis-failed' }); });
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('네'));
+    for (let i = 0; i < 50 && voicePosts(fixture).length < 1; i++) await page.waitForTimeout(100);
+    assert.deepEqual(voicePosts(fixture).map(request => request.body.text), ['네'], '듣지 못한 질문의 "네"는 주문이 아니라 서버로');
+    await page.locator('[data-log-target="voice-listen"]').click();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('주문해 주세요'));
+    await page.locator('.order-number').getByText('DEMO-042').waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('답이 오지 않는 대답 알림은 세션 요청의 시간 제한(ORDER_REQUEST_TIMEOUT_MS)이 지나면 끝으로 보고, 그 뒤의 되돌림을 보낸다', async () => {
+  const session = 'react-hang';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    const arrivals = [];
+    // 첫 요청(받아들임)에는 답하지 않습니다.
+    await page.route('**/support-reactions', async route => {
+      arrivals.push(route.request().postDataJSON().reaction);
+      if (arrivals.length === 1) return;
+      await route.fulfill({ status: 204, body: '' });
+    });
+    await answerFeatures(page, () => decided(session, 'large_text', 'large_text', 'd0001'));
+    await askCard(page).getByText('글자와 버튼을 크게 해 드릴까요?').waitFor();
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    await page.locator('[data-log-target="support-confirm:accept"]').click();
+    await page.locator('[data-log-target="support-undo"]').click();
+    await page.waitForTimeout(1000);
+    assert.deepEqual(arrivals, ['accept'], '시간 제한 전에는 앞 요청을 기다림');
+    for (let i = 0; i < 250 && arrivals.length < 2; i++) await page.waitForTimeout(100);
+    assert.deepEqual(arrivals, ['accept', 'revert'], '시간 제한 뒤에는 되돌림을 보냄');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('음성 요청이 처리 중일 때 열린 2-2 창을 [이어서 주문]으로 닫은 뒤 서버가 그 요청을 끝내 장바구니를 바꾸면, 누르지 않아도 바뀐 장바구니를 보이고 그때까지 주문 조작을 받지 않는다', async () => {
+  const session = 'voice-restart-settle';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: cartResponse(session, 2, [iced(2)]) }]);
+  try {
+    // 음성 요청은 받아들여졌고(202), 서버는 아직 처리 중입니다(상태 조회가 풀어 줄 때까지 답하지 않음).
+    let finish;
+    const finished = new Promise(resolve => { finish = resolve; });
+    await page.route('**/voice/requests/voice-1', async route => {
+      await finished;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(voiceStatus('completed', { actions: ['cart_updated'] })) }).catch(() => {});
+    });
+    let swap = false;
+    const none = { session_id: session, ai_available: false, states: null, model_version: null,
+      support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+    await answerFeatures(page, () => swap ? decided(session, 'continue_or_new_order') : none);
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+    swap = true;
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    await restart.waitFor();
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    await page.waitForTimeout(500);
+    assert.match(await page.locator('.total').innerText(), /3,500원/, '서버가 아직 처리 중');
+    assert.equal(await page.locator('[data-log-target="review-open"]').isDisabled(), true, '그 요청이 끝날 때까지 주문 조작을 받지 않음');
+    finish();
+    await page.locator('.total').getByText('7,000원').waitFor();
+    await page.locator('[data-log-target="review-open"]:not([disabled])').waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'true');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+// 음성 요청이 처리 중인 채 2-2 창을 [이어서 주문]으로 닫고(결과를 기다리는 이어 가기가 남음) [처음으로]로 창을 다시 엽니다.
+async function settleThenReopen(page, session) {
+  let finish;
+  const finished = new Promise(resolve => { finish = resolve; });
+  await page.route('**/voice/requests/voice-1', async route => {
+    await finished;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(voiceStatus('completed', { actions: ['cart_updated'] })) }).catch(() => {});
+  });
+  let swap = false;
+  const none = { session_id: session, ai_available: false, states: null, model_version: null,
+    support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' } };
+  await answerFeatures(page, () => swap ? decided(session, 'continue_or_new_order') : none);
+  await page.locator('[data-log-target="voice-mode-toggle"]').click();
+  await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+  await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+  await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+  swap = true;
+  const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+  await restart.waitFor();
+  await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+  await restart.waitFor({ state: 'hidden' });
+  await page.locator('[data-log-target="order-restart"][data-armed="true"]').click();
+  await restart.waitFor();
+  return { finish, restart };
+}
+
+test('결과를 기다리는 동안 [처음으로]를 다시 열어 [처음부터 주문하기]를 누르면, 앞의 이어 가기는 거두고 새 세션·빈 장바구니로 시작한다', async () => {
+  const session = 'voice-settle-new-order';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session), ...bootstrap('voice-settle-next')]);
+  try {
+    const { finish } = await settleThenReopen(page, session);
+    await page.locator('[data-log-target="order-restart-confirm"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.kioskTouchLogDraft.read().serverSessionId === 'voice-settle-next');
+    assert.match(await page.locator('.total').innerText(), /^총 주문 금액\s*0원$/, '새 세션의 빈 장바구니');
+    finish();
+    await page.waitForTimeout(500);
+    assert.equal(await voiceOn(page), 'false');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('결과를 기다리는 동안 [처음으로]를 다시 열고 그 창이 열린 사이에 요청이 끝나면 말로 주문을 켜지 않고, 그 창을 [계속 주문하기]로 닫으면 켠다', async () => {
+  const session = 'voice-settle-reopen';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: cartResponse(session, 2, [iced(2)]) }]);
+  try {
+    const { finish, restart } = await settleThenReopen(page, session);
+    finish();
+    await page.locator('.total').getByText('7,000원').waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await restart.count(), 1, '두 번째 창은 그대로 열려 있음');
+    assert.equal(await voiceOn(page), 'false', '창이 열린 동안 말로 주문을 켜지 않음');
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'true');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('처음으로 창이 끊은 음성 요청의 결과를 기다리는 동안에는 마이크 버튼을 누를 수 없고, 결과가 나오면 다시 누를 수 있다', async () => {
+  const session = 'voice-settle-mic';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: cartResponse(session, 2, [iced(2)]) }]);
+  try {
+    const { finish, restart } = await settleThenReopen(page, session);
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    const toggle = page.locator('[data-log-target="voice-mode-toggle"]');
+    assert.equal(await toggle.isDisabled(), true, '결과를 기다리는 동안');
+    finish();
+    await page.locator('.total').getByText('7,000원').waitFor();
+    await page.locator('[data-log-target="voice-mode-toggle"]:not([disabled])').waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('주문 확인의 질문을 중단한 뒤 "마지막 안내 다시 듣기"로 끝까지 들으면 그 질문에 한 "네"로 주문한다', async () => {
+  const session = 'voice-review-replay';
+  const cart = cartResponse(session, 1, [iced()]);
+  const steps = bootstrap(session); steps[2].body = cart;
+  const { browser, page, errors, fixture } = await open([...steps, mutation(session, '/orders', orderResponse(cart), { status: 201 })], url, true);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    await page.waitForFunction(() => window.ttsFakes.playing?.text?.includes('이대로 주문할까요?'));
+    await page.locator('[data-log-target="voice-reply-stop"]').click();
+    await page.locator('[data-log-target="voice-reply-replay"]').click();
+    await page.waitForFunction(() => window.ttsFakes.playing?.text?.includes('이대로 주문할까요?'));
+    await page.evaluate(() => window.ttsFakes.finish());
+    await page.locator('[data-log-target="voice-listen"]').click();
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('네'));
+    await page.locator('.order-number').getByText('DEMO-042').waitFor();
+    assert.equal(voicePosts(fixture).length, 0);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('말로 담은 뒤(completed, cart_updated) 장바구니 반영을 소리로 알리고 다시 들어, [다시 말하기]를 누르지 않고 "주문 확인해 주세요"로 주문 확인에 간다', async () => {
+  const session = 'voice-continue';
+  const added = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([...bootstrap(session), voicePost(session),
+    voiceGet(session, voiceStatus('completed', { actions: ['cart_updated'], tool_calls: [{ tool: 'add_cart_item', arguments: { product_id: 'americano', temperature: 'iced', quantity: 1 } }] })),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: added }]);
+  try {
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 한 잔 주세요'));
+    await page.waitForFunction(() => window.ttsFakes.utterances.some(utterance => utterance.text === '음성 주문을 장바구니에 반영했어요.'));
+    await page.locator('.total').getByText('3,500원').waitFor();
+    await listening();
+    assert.deepEqual(await page.evaluate(() => window.ttsFakes.overlaps), [], '읽는 동안 마이크를 열지 않음');
+    await page.evaluate(() => window.voiceFakes.at(-1).final('주문 확인해 주세요'));
+    await page.locator('[data-log-target="simulate-payment"]').waitFor();
+    assert.equal(await page.locator('main h1').innerText(), '주문 확인');
+    assert.deepEqual(voicePosts(fixture).map(request => request.body.text), ['아이스 아메리카노 한 잔 주세요']);
     fixture.verify(); assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

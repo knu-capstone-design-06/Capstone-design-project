@@ -73,7 +73,7 @@ test('인식 테스트도 권한 오류를 알리고 끄기·세션 변경 후 �
   } finally { controller.dispose(); }
 });
 
-test('음성 모드를 켜면 바로 듣고, 확실한 결과는 넘긴 뒤 마이크를 닫는다', async () => {
+test('음성 모드를 켜면 바로 듣고, 확실한 결과(completed)는 넘긴 뒤 손님이 이어 말하도록 다시 듣는다', async () => {
   const { calls, controller, delivered } = setup([status('processing'), status('completed', { tool_calls: [addAmericano] })]);
   assert.equal(controller.setEnabled(true), true);
   assert.deepEqual([controller.getSnapshot().enabled, controller.getSnapshot().phase], [true, 'listening']);
@@ -85,10 +85,11 @@ test('음성 모드를 켜면 바로 듣고, 확실한 결과는 넘긴 뒤 마�
     alternatives: [{ text: '아이스 아메리카노 두 잔', confidence: 0.9 }, { text: '아이스 아메리카노 두 개', confidence: 0.4 }],
   } }]);
   const snapshot = controller.getSnapshot();
-  assert.deepEqual([snapshot.phase, snapshot.lastResult.status, snapshot.error], ['idle', 'completed', null]);
+  assert.deepEqual([snapshot.phase, snapshot.lastResult.status, snapshot.error], ['listening', 'completed', null]);
   assert.equal(snapshot.lastTranscript, '아이스 아메리카노 두 잔', '처리 결과가 나온 뒤에도 인식 문장을 표시할 수 있음');
   assert.deepEqual(delivered.map(result => result.tool_calls), [[addAmericano]]);
-  assert.equal(FakeRecognition.instances.length, 1);
+  assert.equal(FakeRecognition.instances.length, 2, '마이크가 닫힌 뒤 다시 엶');
+  controller.dispose();
 });
 
 test('확인·질문 결과에는 대답을 듣기 위해 마이크를 다시 연다', async () => {
@@ -408,7 +409,8 @@ test('다시 듣는 중 모드 해제·세션 변경·중단·dispose는 늦은 
     const { controller } = setup([status('completed', { reply_text: '메뉴를 담았어요.' })], { replySpeaker: speech.speak });
     try {
       controller.setEnabled(true); FakeRecognition.last().final(['커피 주세요', .9]); await tick();
-      speech.replies[0].finish(true); await tick();
+      // 완료 안내를 읽은 뒤에는 이어 말하도록 다시 듣습니다(그 마이크를 닫고 다시 읽음).
+      speech.replies[0].finish(true); await tick(425);
       controller.replayReply(); await tick();
       if (action === 'off') controller.setEnabled(false);
       if (action === 'session') controller.setContext({ sessionId: 'new', screenId: 'menu' });
@@ -417,7 +419,7 @@ test('다시 듣는 중 모드 해제·세션 변경·중단·dispose는 늦은 
       assert.equal(speech.replies[1].signal.aborted, true);
       speech.replies[1].finish(true); await tick();
       assert.equal(controller.getSnapshot().phase, 'idle');
-      assert.equal(FakeRecognition.instances.length, 1);
+      assert.equal(FakeRecognition.instances.length, 2, '완료 뒤 한 번 다시 들은 마이크뿐, 늦은 완료로 더 열지 않음');
       assert.equal(controller.getSnapshot().lastReplyText, action === 'stop' ? '메뉴를 담았어요.' : null);
     } finally { controller.dispose(); }
   }
@@ -825,7 +827,8 @@ test('autoOffSilences가 0이면 무음으로 끄지 않는다', () => {
 });
 
 test('켜진 채 마이크도 처리도 없이 시간이 지나면 음성 모드를 저절로 끈다', async () => {
-  const { controller } = setup([status('completed')], { autoOffMs: 30 });
+  // 다시 듣지 않는 결과(주변 대화로 무시됨) 뒤에 마이크도 처리도 없이 쉽니다. 주문이 진행된 결과(completed)는 다시 들으므로 쓰지 않습니다.
+  const { controller } = setup([status('ignored')], { autoOffMs: 30 });
   controller.setEnabled(true);
   FakeRecognition.last().final(['아이스 아메리카노 두 잔', 0.9]);
   await tick(10);
@@ -883,4 +886,205 @@ test('음성 API는 같은 출처 경로와 중복 방지 키로 요청하고 �
   assert.equal(requests[1].url, '/backend/api/v1/sessions/s%201/voice/requests/vr%2F1');
   assert.throws(() => api.submit('', body, 'key'), /세션 ID/);
   assert.throws(() => api.submit('s', body, ' '), /중복 방지 키/);
+});
+
+test('부르는 쪽이 보내기 전에 읽어 화면에서 처리한 말(beforeSubmit false)은 서버에 보내지 않고, 그 밖의 말은 지금처럼 보낸다', async () => {
+  const read = [];
+  const { calls, controller } = setup([status('completed')], { beforeSubmit: text => { read.push(text); return text !== '주문 확인'; } });
+  try {
+    controller.setEnabled(true);
+    FakeRecognition.last().final(['주문 확인', .9]); await tick();
+    assert.deepEqual(calls, [], '화면이 처리한 말');
+    assert.equal(controller.getSnapshot().phase, 'idle');
+    assert.equal(controller.getSnapshot().enabled, true, '말로 주문은 그대로');
+    controller.listen();
+    FakeRecognition.last().final(['아메리카노 주세요', .9]); await tick();
+    assert.deepEqual(calls.map(call => call.body.text), ['아메리카노 주세요']);
+    assert.deepEqual(read, ['주문 확인', '아메리카노 주세요']);
+  } finally { controller.dispose(); }
+});
+
+test('소리로 물은 질문(ask)의 대답은 받는 곳이 받아들인 말만 beforeSubmit이 읽고, 짧은 대답도 받는다', async () => {
+  const read = [];
+  const { calls, controller } = setup([status('completed')], { beforeSubmit: text => { read.push(text); return false; } });
+  try {
+    assert.equal(controller.ask('이대로 주문할까요?', text => text !== '아니요'), true);
+    assert.equal(controller.getSnapshot().phase, 'listening', '읽는 장치가 없으면 바로 들음');
+    FakeRecognition.last().final(['아니요', .9]); await tick();
+    assert.deepEqual(read, [], '받는 곳이 받지 않은 말은 읽지 않음');
+    controller.listen();
+    FakeRecognition.last().final(['네', .9]); await tick();
+    assert.deepEqual(read, ['네'], '대답을 기다릴 때는 한 글자도 받음');
+    assert.deepEqual(calls, []);
+  } finally { controller.dispose(); }
+});
+
+test('끝난 뒤 한 번 읽는 안내(announce)는 말로 주문을 끄고 마이크가 닫힌 뒤 읽으며, 다 읽어도 듣지 않는다', async () => {
+  const speech = deferredSpeaker();
+  const { controller, calls } = setup([], { recognition: deferredRecognition(), replySpeaker: speech.speak });
+  try {
+    controller.setEnabled(true);
+    const microphone = FakeRecognition.last();
+    assert.equal(controller.announce('주문이 끝났어요. 주문번호 DEMO-042'), true);
+    assert.equal(controller.getSnapshot().enabled, false, '말로 주문을 끔');
+    await tick();
+    assert.equal(speech.replies.length, 0, '마이크가 실제로 닫히기 전에는 읽지 않음');
+    microphone.finish(); await tick();
+    assert.equal(speech.replies[0].text, '주문이 끝났어요. 주문번호 DEMO-042');
+    speech.replies[0].finish(true); await tick(425);
+    assert.equal(FakeRecognition.instances.length, 1, '읽은 뒤 마이크를 열지 않음');
+    assert.equal(controller.getSnapshot().phase, 'idle');
+    assert.deepEqual(calls, []);
+  } finally { controller.dispose(); }
+});
+
+test('안내(announce)를 읽는 중 말로 주문을 켜거나 소리로 묻거나 세션이 바뀌면 그 안내를 멈춘다', async () => {
+  for (const action of ['on', 'ask', 'session', 'dispose']) {
+    const speech = deferredSpeaker();
+    const { controller } = setup([], { replySpeaker: speech.speak });
+    try {
+      controller.announce('주문이 끝났어요. 주문번호 DEMO-042'); await tick();
+      assert.equal(speech.replies.length, 1, action);
+      if (action === 'on') controller.setEnabled(true);
+      if (action === 'ask') controller.ask('말로 주문하시겠어요?', () => true);
+      if (action === 'session') controller.setContext({ sessionId: 'session-2', screenId: 'menu' });
+      if (action === 'dispose') controller.dispose();
+      assert.equal(speech.replies[0].signal.aborted, true, action);
+    } finally { controller.dispose(); }
+  }
+});
+
+test('소리로 묻는 질문(ask)을 읽지 못하면(합성 없음·재생 실패·재생 오류) 마이크가 닫힌 것을 확인한 뒤 읽은 뒤처럼 대답을 듣는다', async () => {
+  for (const failure of ['unplayed', 'rejected']) {
+    const speaker = failure === 'unplayed' ? async () => false : async () => { throw new Error('speech failed'); };
+    const { controller, calls } = setup([], { recognition: deferredRecognition(), replySpeaker: speaker });
+    try {
+      controller.setEnabled(true);
+      const first = FakeRecognition.last();
+      assert.equal(controller.ask('말로 주문하시겠어요?', () => false), true);
+      await tick(425);
+      assert.equal(FakeRecognition.instances.length, 1, `${failure}: 앞 마이크가 실제로 닫히기 전에는 듣지 않음`);
+      first.finish(); await tick(425);
+      assert.equal(controller.getSnapshot().phase, 'listening', failure);
+      assert.equal(controller.getSnapshot().enabled, true, failure);
+      assert.equal(FakeRecognition.instances.length, 2, failure);
+      FakeRecognition.last().final(['네', .9]); await tick();
+      assert.deepEqual(calls, [], `${failure}: 대답은 받는 곳(ask의 answer)이 먼저 읽음`);
+    } finally { controller.dispose(); FakeRecognition.last().finish(); }
+  }
+});
+
+test('서버 안내를 읽지 못한 때는 지금처럼 다시 듣지 않고 수동 재청취를 기다린다', async () => {
+  const { controller } = setup([status('needs_confirmation', { reply_text: '아이스로 할까요?' })], { replySpeaker: async () => false });
+  try {
+    controller.setEnabled(true); FakeRecognition.last().final(['아메리카노', .9]); await tick(425);
+    assert.equal(controller.getSnapshot().phase, 'idle');
+    assert.equal(controller.getSnapshot().replyAudioError, true);
+    assert.equal(FakeRecognition.instances.length, 1);
+  } finally { controller.dispose(); }
+});
+
+test('화면이 처리하고 손님이 이어 말할 차례인 말(beforeSubmit이 listen)은 보내지 않고, 그 마이크가 실제로 닫힌 뒤 다시 듣는다', async () => {
+  const { calls, controller } = setup([status('completed')], { recognition: deferredRecognition(), beforeSubmit: text => text === '메뉴 더 고를게요' ? 'listen' : true });
+  try {
+    controller.setEnabled(true);
+    const first = FakeRecognition.last();
+    first.final(['메뉴 더 고를게요', .9]); await tick();
+    assert.equal(FakeRecognition.instances.length, 1, '앞 마이크가 닫히기 전에는 열지 않음');
+    first.finish(); await tick();
+    assert.equal(FakeRecognition.instances.length, 2);
+    assert.equal(controller.getSnapshot().phase, 'listening');
+    assert.deepEqual(calls, []);
+  } finally { controller.dispose(); FakeRecognition.last().finish(); }
+});
+
+test('소리로 묻는 질문(ask)의 played는 끝까지 읽었을 때만 한 번 부르고, 읽지 못해 듣기만 할 때는 부르지 않는다', async () => {
+  for (const [speaker, expected] of [[async () => true, 1], [async () => false, 0], [async () => { throw new Error('speech failed'); }, 0]]) {
+    const { controller } = setup([], { replySpeaker: speaker });
+    let played = 0;
+    try {
+      controller.ask('이대로 주문할까요?', () => true, () => { played++; });
+      await tick(425);
+      assert.equal(controller.getSnapshot().phase, 'listening');
+      assert.equal(played, expected);
+    } finally { controller.dispose(); }
+  }
+});
+
+test('모드를 끌 때 settle이면 서버가 받은 요청의 결과를 기다려 onResult로만 넘기고(읽거나 다시 듣지 않음), 그냥 끄거나 세션이 바뀌면 버린다', async () => {
+  for (const how of ['settle', 'plain', 'session']) {
+    FakeRecognition.reset();
+    let answer;
+    const delivered = [], replies = [];
+    const api = {
+      async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-01T00:00:00Z' }; },
+      get: () => new Promise(resolve => { answer = resolve; }),
+    };
+    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: 5000, autoOffMs: 0, createKey: () => 'k',
+      onResult: result => delivered.push(result), replySpeaker: async text => { replies.push(text); return true; } });
+    controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+    try {
+      controller.setEnabled(true);
+      FakeRecognition.last().final(['아메리카노 하나 더', .9]); await tick();
+      assert.equal(controller.getSnapshot().phase, 'processing', how);
+      if (how === 'settle') controller.setEnabled(false, { settle: true });
+      if (how === 'plain') controller.setEnabled(false);
+      if (how === 'session') { controller.setEnabled(false, { settle: true }); controller.setContext({ sessionId: 'session-2', screenId: 'menu' }); }
+      assert.equal(controller.getSnapshot().settling, how === 'settle', how);
+      assert.equal(controller.getSnapshot().phase, 'idle', how);
+      answer?.(status('completed', { actions: ['cart_updated'], reply_text: '담았어요.' })); await tick(20);
+      assert.deepEqual(delivered.map(result => result.actions), how === 'settle' ? [['cart_updated']] : [], how);
+      assert.equal(controller.getSnapshot().settling, false, how);
+      assert.deepEqual(replies, [], `${how}: 읽지 않음`);
+      assert.equal(controller.getSnapshot().enabled, false, how);
+      assert.equal(FakeRecognition.instances.length, 1, `${how}: 다시 듣지 않음`);
+    } finally { controller.dispose(); }
+  }
+});
+
+test('소리로 물은 질문을 중단한 뒤 "마지막 안내 다시 듣기"로 끝까지 읽으면 played를 부르고, 다른 안내를 다시 읽으면 부르지 않는다', async () => {
+  const speech = deferredSpeaker();
+  const { controller } = setup([status('needs_clarification', { reply_text: '어떤 메뉴를 주문할까요?' })], { replySpeaker: speech.speak });
+  let played = 0;
+  try {
+    controller.ask('담은 메뉴 1개, 총 주문 금액 3,500원이에요. 이대로 주문할까요?', () => true, () => { played++; });
+    await tick();
+    controller.stopReply(); await tick();
+    assert.equal(played, 0, '중단한 질문');
+    assert.equal(controller.replayReply(), true); await tick();
+    speech.replies.at(-1).finish(true); await tick();
+    assert.equal(played, 1, '같은 질문을 끝까지 다시 읽음');
+    // 서버 안내가 마지막 안내가 되면, 그것을 다시 읽어도 부르지 않습니다.
+    controller.listen(); FakeRecognition.last().final(['아메리카노', .9]); await tick();
+    speech.replies.at(-1).finish(true); await tick(425);
+    controller.stopReply(); FakeRecognition.last().stop(); await tick();
+    assert.equal(controller.replayReply(), true); await tick();
+    speech.replies.at(-1).finish(true); await tick();
+    assert.equal(speech.replies.at(-1).text, '어떤 메뉴를 주문할까요?');
+    assert.equal(played, 1);
+  } finally { controller.dispose(); }
+});
+
+test('주문이 진행된 결과(completed) 뒤에는 서버 안내나 화면의 확인 문장을 읽고, 다 읽은 뒤 다시 들으며, 같은 확인이 이어져도 다시 듣는다', async () => {
+  const spoken = [];
+  const { controller, calls } = setup([
+    status('completed', { actions: ['cart_updated'], tool_calls: [addAmericano] }),
+    status('completed', { actions: ['cart_updated'], tool_calls: [addAmericano] }),
+    status('completed', { actions: ['cart_updated'], reply_text: '아이스 아메리카노를 담았어요.' }),
+  ], { recognition: deferredRecognition(), replySpeaker: async text => { spoken.push(text); return true; },
+    completedReply: result => result.actions.includes('cart_updated') ? '음성 주문을 장바구니에 반영했어요.' : '말씀을 확인했어요.' });
+  try {
+    controller.setEnabled(true);
+    for (const [index, said] of ['아이스 아메리카노 한 잔 주세요', '라떼 하나 더', '아메리카노 하나 더'].entries()) {
+      const microphone = FakeRecognition.last();
+      microphone.final([said, .9]); await tick(20);
+      assert.equal(spoken.length, index, '마이크가 실제로 닫히기 전에는 읽지 않음');
+      microphone.finish(); await tick(425);
+      assert.equal(controller.getSnapshot().phase, 'listening', `${said}: 다 읽은 뒤 다시 들음`);
+      assert.equal(FakeRecognition.instances.length, index + 2);
+    }
+    assert.deepEqual(spoken, ['음성 주문을 장바구니에 반영했어요.', '음성 주문을 장바구니에 반영했어요.', '아이스 아메리카노를 담았어요.'],
+      '안내가 없으면 화면의 확인 문장, 있으면 그 안내');
+    assert.equal(calls.length, 3);
+  } finally { controller.dispose(); FakeRecognition.last().finish(); }
 });

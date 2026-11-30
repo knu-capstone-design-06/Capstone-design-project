@@ -23,8 +23,10 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
   voiceOrder?: boolean;
   transport: ReturnType<typeof createTouchFeatureTransport>; includeInteraction: boolean;
   onApply: (key: keyof Settings) => void;
-  /** 1-1 말로 주문 질문의 예: 마이크 버튼과 같이 말로 주문을 켭니다. */
-  onVoiceOrder?: () => void;
+  /** 1-1 말로 주문 질문의 대답: 예(on true)는 마이크 버튼과 같이 말로 주문을 켜고, 아니요(false)는 끕니다. */
+  onVoiceOrder?: (on: boolean) => void;
+  /** 카드에 한 대답(예 accept true, 아니요 false)입니다. 대답 없이 닫은 카드(dismiss)는 부르지 않습니다. */
+  onReaction?: (card: HeldAsk, accept: boolean) => void;
   /** 묻지 않고 실행하는 결정(강조·안내)을 읽는 곳입니다. 제안을 띄울 수 없는 동안(옵션 창 등)에도 현재 화면의 응답마다 부릅니다. */
   onDecision?: (response: unknown) => void;
   /** 전송기의 상태(TransmissionState.state)를 확인 주기마다 받습니다. 응답이 끊기면 남아 있는 안내를 끝내는 데 씁니다. */
@@ -40,6 +42,9 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
   // enlarge: 크게 보기 카드만 새로 띄울 수 있음(카드가 없을 때만), enlargeGate: 그 조건 그대로(내린 카드의 자리에 띄울 때).
   const latest = useRef({ settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer, askGate: canOffer, enlarge: enlargeOnly, enlargeGate: enlargeOnly });
   const decision = useRef({ onDecision, onTransportState });
+  const commandIds = useRef(voiceCommandIds);
+  // 소리로 물은 1-1 말로 주문 카드와 그 세션(세션마다 한 번만 소리로 묻습니다).
+  const spoken = useRef<{ card: HeldAsk | null; session: string | null }>({ card: null, session: null });
   // 응답 하나가 띄울 새 카드: 화면의 조건(gate)과 페이지가 보이는지, 대답·닫음의 기억, 묻는 지원의 확인(offeredCard)을 거칩니다.
   // 묻지 않고 실행하는 결정(강조·남은 단계 안내·기다림)은 onDecision 쪽이 맡아 여기서 다시 묻지 않습니다.
   // enlarge: 화면의 조건(gate)이 닫혀 있어도 크게 보기 묻기는 띄울 수 있음(옵션 창 안).
@@ -71,6 +76,12 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     setOffer(previous => previous ?? next);
     return true;
   }, [offerable]);
+  // 소리로 물은 1-1 카드는 그 질문이 켠 말로 주문 때문에 닫지 않습니다(말로 주문 말고 다른 조건이 그대로인 동안).
+  // 띄운 뒤에 다른 화면 모드가 켜지면 그 모드 묻기는 내립니다(otherModeOn).
+  const modeBlocked = offer !== null && otherModeOn(offer.ask, settings, voiceOn);
+  const spokenKept = offer !== null && offer === spoken.current.card && voiceAskKept && offer.context === contextKey;
+  const current = modeBlocked ? null : spokenKept || (offer !== null && (canOffer || (enlargeOnly && isEnlargeAsk(offer.ask))) && offer.context === contextKey
+    && !askSettled(offer.ask, settings, voiceOrder)) ? offer : null;
   const syncContext = useCallback(() => {
     const { sessionId, contextKey, canSend, canOffer, askGate, enlarge, enlargeGate } = latest.current;
     const visible = !suspended.current && document.visibilityState === 'visible';
@@ -109,11 +120,23 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     };
   }, [syncContext, transport]);
 
+  // 1-1 말로 주문 질문이 처음 뜨면(세션마다 한 번) 소리로 묻고 말로 주문을 켭니다. 화면을 누르기 어려울 수 있는 손님이라서입니다.
+  useEffect(() => {
+    if (current?.ask !== 'voice_order' || spoken.current.card === current || spoken.current.session === sessionId) return;
+    spoken.current = { card: current, session: sessionId };
+    onVoiceAsk?.();
+  });
+
+  // 같은 카드에는 한 번만 대답합니다(카드 밖 누름과 그 누름이 연 옵션 창이 함께 1-1 카드를 [아니요]로 닫을 때).
+  const answeredCard = useRef<HeldAsk | null>(null);
   function answer(accept: boolean) {
-    if (!current) return;
+    if (!current || answeredCard.current === current) return;
+    answeredCard.current = current;
+    // 예를 받는 그때 다른 화면 모드가 켜져 있으면 켜지 않고 카드만 닫습니다(대답으로 기억하거나 알리지 않음, otherModeOn).
+    if (accept && otherModeOn(current.ask, latest.current.settings, latest.current.voiceOn)) { setOffer(null); return; }
     for (const name of askMemory(current.ask)) answered.current.add(name);
-    // 크게 보기는 두 설정을 함께 켭니다. 말로 주문은 켜는 화면 설정 없이 말로 주문을 켭니다.
-    if (accept && current.ask === 'voice_order') onVoiceOrder?.();
+    // 크게 보기는 두 설정을 함께 켭니다. 말로 주문은 켜는 화면 설정 없이 예면 말로 주문을 켜 두고, 아니요면 끕니다.
+    if (current.ask === 'voice_order') onVoiceOrder?.(accept);
     else if (accept) for (const key of askSettings(current.ask)) onApply(key);
     setOffer(null);
   }
