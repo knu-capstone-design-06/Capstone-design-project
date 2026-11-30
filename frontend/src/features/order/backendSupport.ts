@@ -35,6 +35,11 @@ export type AskedSupport = keyof typeof askedSupports;
 /** 묻는 카드 하나가 묻는 것: 팀의 프리셋 제안이나 결정으로 묻는 지원입니다. */
 export type SupportAsk = SupportPreset | AskedSupport;
 export const isAskedSupport = (ask: SupportAsk): ask is AskedSupport => Object.hasOwn(askedSupports, ask);
+/**
+ * 크게 보기를 묻는 카드입니다: 결정으로 묻는 크게 보기(enlarge, 2-1 large_text·4-1 large_button)와 팀의 프리셋 제안 large_text·large_button.
+ * 옵션 창이 열려 있을 때는 이 묻기만 옵션 창 안에 띄웁니다(useBackendSupport의 enlargeOnly).
+ */
+export const isEnlargeAsk = (ask: SupportAsk) => ask === 'enlarge' || ask === 'large_text' || ask === 'large_button';
 /** 예를 누르면 켜는 화면 설정입니다. */
 export function askSettings(ask: SupportAsk): readonly (keyof Settings)[] {
   return isAskedSupport(ask) ? askedSupports[ask].keys : [supportSettings[ask].key];

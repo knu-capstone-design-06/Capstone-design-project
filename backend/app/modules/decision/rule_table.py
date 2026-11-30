@@ -43,14 +43,27 @@ only; this file holds none.
   4-1    large_button            propose  4     near misses fixed at once >= tremor_miss_min (facing),  fit (facing)
                                                 >= tremor_miss_min_no_gaze (gaze unknown); steps left;
                                                 크게 보기 free (below)
-  2-1    large_text              propose  6     a zoom attempt in the recent span; steps left; 크게 보기 fit
-                                                free (below); face_approach goes into the cues
+  2-1    large_text              propose  6     a zoom attempt in the recent span, or scene tag          fit
+                                                face_approach with a press in the session (no options
+                                                dialog gate: the order screen shows this ask in the
+                                                dialog); steps left; 크게 보기 free (below); the cues
+                                                name the cues that held (held_by)
   4-2    highlight_next_action   apply    7     a back, or a pause after choosing >= lost_pause_s      fit
                                                 (lost_pause_s_vision with looking_around or a gaze);
                                                 not on the menu with the options dialog known closed
   2-1    highlight_large_view_   apply    8     scene tag face_approach, the session has had a press,   fit
          help                    (quiet)        steps left, the options dialog not open, 크게 보기 not
-                                                on, active or refused
+                                                on, active or refused; ranked after the ask and kept
+                                                out by a held ask, it opens only once a 크게 보기 ask
+                                                was withdrawn in the screen visit
+The three supports that change the screen's mode, voice ordering (1-1), the low screen (1-2) and 크게 보기, are not on
+together: while one of them is on (WindowInput.supports_on, or active), the asks of the other two stay shut (MODES; the
+2-1 ring follows the 크게 보기 asks), and a held ask of the other two (or the ring) is withdrawn in its scope at the
+first window that shows the mode on, measurable or not (reason "withdraw condition other_mode_on"); turned off again,
+they open under their own rules and scopes; settings not known: as before. A support accepted through react() is
+active from the answer on, before the screen's settings show it, and stays active until the order screen reports a
+revert (a setting it turns off without one stays active here). 2-2 and the quiet supports (4-2, 3-1, 3-2) are not part
+of it.
 크게 보기 is one support (text and buttons big together) with two code names, large_text (2-1) and large_button
 (4-1): each of the two asks stays closed while the other is held, active, refused or withdrawn in the same screen
 visit. A setting the customer already has on (WindowInput.supports_on: large text, large buttons, the low screen,
@@ -99,10 +112,10 @@ FIT_CRITERIA = {
                         "action helps",
                 "false": "The user reads or chooses steadily, talks with a companion, or already has or refused this "
                          "help"},
-    LARGE_TEXT: {"true": "The user tries to zoom in on the screen (spreads two fingers or taps text twice), so bigger "
-                         "text would help",
-                 "false": "The gesture is a scroll or a hand resting on the screen, or the user already has or refused "
-                          "bigger text"},
+    LARGE_TEXT: {"true": "The user tries to zoom in on the screen (spreads two fingers or taps text twice), or the "
+                         "user's face comes close to the screen while operating it, so bigger text would help",
+                 "false": "The gesture is a scroll or a hand resting on the screen, the face comes close only to reach "
+                          "a button, or the user already has or refused bigger text"},
     LARGE_VIEW: {"true": "The user's face comes close to the screen while operating it, so pointing at the help button "
                          "for a bigger screen helps",
                  "false": "The face comes close only to reach a button, or the user already has or refused bigger "
@@ -263,12 +276,19 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
                                   "looking_around": tag == AROUND, "facing_screen": inp.gaze}))
 
     approach = scene_tag(inp, APPROACH)                                              # 2-1 (steps left)
-    if steps_open and inp.zoom_attempt is True and big_view_free:                    # a zoom attempt: the ask
+    # The ask: a zoom attempt, or the face close to the screen in a session that has had a press. No options-dialog
+    # gate: the order screen shows the 크게 보기 ask inside the options dialog. The cues name the cues that held.
+    zoom, near = inp.zoom_attempt is True, pressed and approach is True
+    held_by = [cue for cue, holds in (("zoom_attempt", zoom), (APPROACH, near)) if holds]
+    if steps_open and held_by and big_view_free:
         rows.append(Row(LARGE_TEXT, "2-1", "propose", 6, False, None, True, "fit", "wait",
-                        cues={"zoom_attempt": True, APPROACH: approach}))
+                        cues={"zoom_attempt": zoom, APPROACH: approach, "held_by": held_by}))
+    # The help ring ranks after the ask and cannot replace a held ask (_transition), so it opens only where neither
+    # 크게 보기 ask can: one of them withdrawn in this screen visit (an unanswered ask lapses after no_response_s),
+    # with the face still close.
     big_view_known = BIG_VIEW & (set(state.active) | set(state.refused) | on)
-    if steps_open and pressed and approach is True and dialog_closed and not big_view_known \
-            and free(LARGE_VIEW, screen_scope):                                     # the face alone: the help ring
+    if steps_open and pressed and approach is True and dialog_closed and not big_view_known and not other_mode_on(BIG_VIEW) \
+            and free(LARGE_VIEW, screen_scope):                                     # the face again: the help ring
         rows.append(Row(LARGE_VIEW, "2-1", "apply", 8, False, None, True, "fit", "wait", cues={APPROACH: True}))
     return rows
 

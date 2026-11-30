@@ -385,6 +385,97 @@ test('전송 오류로 주문을 막지 않고 410 이후에는 화면을 바꿔
   } finally { await browser.close(); }
 });
 
+// 시연 스위치의 결정으로 묻는 지원(이름과 결정 ID가 있는 응답)입니다.
+const decided = (name, preset, decisionId = 'd0001') => ({ session_id: 'support-session', ai_available: false,
+  support: { preset, requires_confirmation: true, decided_by: 'rule_placeholder', name, decision_id: decisionId, steps_left: 2 } });
+const sheetCard = page => page.locator('dialog.option-sheet[open] section.support-confirm-sheet');
+async function untilRequests(page, requests, count) {
+  for (let i = 0; i < 60 && requests.length < count; i++) await page.waitForTimeout(100);
+  assert(requests.length >= count, `/features 요청 ${count}개를 기다림`);
+}
+
+test('옵션 창이 열려 있으면 크게 보기 묻기를 창 맨 위에 띄우고, 수락하면 창과 고른 옵션을 그대로 둔 채 크게 보기로 바꾼다', async () => {
+  const browser = await chromium.launch(options);
+  try {
+    let ask = null;
+    const { page, fixture, errors } = await open(browser, async () => ask ?? decision('none'));
+    await target(page, 'product:americano').click();
+    const sheet = page.locator('dialog.option-sheet[open]');
+    await sheet.waitFor();
+    await target(page, 'temperature:핫').click();
+    await target(page, 'options-increase').click();
+    ask = decided('large_button', 'large_button');
+    await sheetCard(page).waitFor();
+    assert.equal(await dialog(page).count(), 1, '창 밖의 안내 바에는 띄우지 않음');
+    assert.match(await sheetCard(page).innerText(), /글자와 버튼을 크게 해 드릴까요\?/);
+    const place = await page.evaluate(() => {
+      const box = element => element.getBoundingClientRect();
+      const dialogElement = document.querySelector('dialog.option-sheet[open]');
+      const card = box(dialogElement.querySelector('.support-confirm-sheet'));
+      const buttons = [...dialogElement.querySelectorAll('button')].filter(button => !button.closest('.support-confirm-sheet')).map(box);
+      return { overlap: buttons.some(r => r.left < card.right && r.right > card.left && r.top < card.bottom && r.bottom > card.top),
+        inView: card.top >= 0 && card.bottom <= innerHeight, scrolls: dialogElement.scrollHeight > dialogElement.clientHeight,
+        first: dialogElement.firstElementChild?.classList.contains('support-confirm-sheet') };
+    });
+    assert.deepEqual(place, { overlap: false, inView: true, scrolls: false, first: true }, '창 맨 위에서 옵션 버튼과 [담기]를 덮지 않음');
+    await answer(page, 'accept');
+    await page.locator('.kiosk.large-text.large-button').waitFor();
+    // 적용 알림은 어둡게 덮인 창 뒤가 아니라 창 안 맨 위에 밝게 뜹니다.
+    const sheetNotice = sheet.locator('.cart-notice.is-kiosk:not([hidden])');
+    await sheetNotice.waitFor();
+    assert.match(await sheetNotice.innerText(), /글자와 버튼을 크게 했어요\./);
+    assert.equal(await page.locator('main .cart-notice:not([hidden])').count(), 0, '창 뒤의 안내 자리에는 띄우지 않음');
+    const noticePlace = await page.evaluate(() => {
+      const dialogElement = document.querySelector('dialog.option-sheet[open]');
+      const box = dialogElement.querySelector('.cart-notice:not([hidden])').getBoundingClientRect();
+      const buttons = [...dialogElement.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+      return { overlap: buttons.some(r => r.left < box.right && r.right > box.left && r.top < box.bottom && r.bottom > box.top),
+        inView: box.top >= 0 && box.bottom <= innerHeight, background: getComputedStyle(dialogElement.querySelector('.cart-notice:not([hidden])')).backgroundColor };
+    });
+    assert.deepEqual([noticePlace.overlap, noticePlace.inView], [false, true], '옵션 버튼과 [취소]·[담기]를 덮지 않음');
+    assert.equal(noticePlace.background, 'rgb(210, 228, 255)', '알림의 밝은 보조색(--ui-support)');
+    assert.equal(await sheet.count(), 1, '옵션 창은 그대로 열려 있음');
+    assert.equal(await target(page, 'temperature:핫').getAttribute('aria-pressed'), 'true', '고른 온도 유지');
+    assert.equal(await sheet.locator('.stepper > span').innerText(), '2', '고른 수량 유지');
+    const add = await sheet.locator('[data-log-target="cart-add"]').boundingBox();
+    assert(add.y >= 0 && add.y + add.height <= 1920 && add.x + add.width <= 1080, '크게 보기에서도 [담기]가 화면 안에 있음');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    const log = await page.evaluate(() => window.kioskTouchLogDraft.read());
+    const presses = log.events.filter(event => event.sessionId === log.sessionId && event.kind === 'pointer_start');
+    const accept = presses.find(event => event.data.target?.id === 'support-confirm:accept');
+    assert.equal(accept?.data.target.kind, 'button', '카드의 대답도 보통 누름으로 기록');
+    // 알림이 닫히는 때는 그대로입니다: 다음 터치(창 안의 누름)에 닫힙니다.
+    await target(page, 'temperature:아이스').click();
+    await sheet.locator('.cart-notice:not([hidden])').waitFor({ state: 'detached' });
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('옵션 창 안의 크게 보기 묻기는 거절하면 닫히고 고른 옵션은 그대로이며, 화면 내리기 묻기는 옵션 창 안에 띄우지 않는다', async () => {
+  const browser = await chromium.launch(options);
+  try {
+    let ask = null;
+    const { page, requests, fixture, errors } = await open(browser, async () => ask ?? decision('none'));
+    await target(page, 'product:americano').click();
+    const sheet = page.locator('dialog.option-sheet[open]');
+    await sheet.waitFor();
+    await target(page, 'temperature:핫').click();
+    ask = decided('large_text', 'large_text');
+    await sheetCard(page).waitFor();
+    await answer(page, 'decline');
+    assert.equal(await sheet.count(), 1);
+    assert.equal(await target(page, 'temperature:핫').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.kiosk.large-text, .kiosk.large-button').count(), 0);
+    ask = decided('lower_screen', 'none', 'd0002');
+    await untilRequests(page, requests, requests.length + 2);
+    assert.equal(await dialog(page).count(), 0, '화면 내리기는 옵션 창 안에도 창 밖에도 띄우지 않음');
+    await target(page, 'options-close').click();
+    await dialog(page).waitFor();
+    assert.match(await dialog(page).innerText(), /화면을 내려 드릴까요\?/, '옵션 창이 닫힌 뒤에는 지금처럼 안내 바에 뜸');
+    await answer(page, 'decline'); fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('개발 샘플은 서버 특징을 전송하지 않는다', { skip: !process.env.ORDER_SAMPLE_BROWSER_URL }, async () => {
   const browser = await chromium.launch(options);
   try {

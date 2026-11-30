@@ -269,8 +269,38 @@ class SessionState:
 # plain_menu, a demonstration-switch difference from the vision table awaiting the owners' word); 3-2's phone path
 # (scene tag phone_use true opens or keeps the wait, also in a window that is not measurable; rule_table.phone_path);
 # and the wheelchair rule: aid_use with the class wheelchair opens 1-2, never 1-1, and once a placed window of the
-# session read it, measurable or not, the session gets no 1-1 (SessionState.wheelchair_seen).
-RULES_VERSION = "rule_table_v1"
+# session read it, measurable or not, the session gets no 1-1 (SessionState.wheelchair_seen); and the 2-1 ask: the
+# 크게 보기 ask large_text opens on a zoom attempt or on scene tag face_approach after a press in the session, with no
+# options-dialog gate, so the help ring opens only once that ask was withdrawn in the screen visit; and the 4-2 pause:
+# only looking_around lowers it to lost_pause_s_vision, a gaze at the screen no longer does; and 2-2 on a voice input:
+# a voice request accepted since the previous window counts as the new customer's first action as a press does (in a
+# measurable window).
+# v2 (2026-12-01), against v1:
+# - the order screen's answer to an ask reaches the table (POST /sessions/{id}/support-reactions, rule_table.react):
+#   accept / refuse end the held ask at once and record it active / refused for the session, revert moves it into
+#   refused, answered (the 2-2 dialog) withdraws it in its scope as a lapse; a decision no longer held still records
+#   accept / refuse / revert; a refuse or revert is final for that support in the session (a later accept does not
+#   make it active).
+# - 4-2 points at the next button: cart-add (options dialog open, a back or a pause), review-open (menu, dialog known
+#   closed, the session's cart known not empty, a pause only), order-submit (review screen, a pause only; it replaces
+#   cart:*:decrease); a back opens no 4-2 on the plain menu or the review screen; the session's cart is read in every
+#   window under the demonstration switch.
+# - 3-1's cart_progress: the notice and the encouragement line also go once the session's cart quantity has grown since
+#   the notice opened (the screen-forward withdrawal stays); a withdrawn 3-1 shuts both variants in its tag scope.
+# - the input line's misses_recent and backs_recent are summed over touch_span_s as fixes_recent is (in v1 they were the
+#   window's own counts, now misses_segment and backs_segment).
+# - a held ask of one of the three screen modes (1-1, 1-2, 2-1 / 4-1) or the 2-1 help ring is withdrawn in its scope at
+#   the first window, measurable or not, in which another mode is on (reason "withdraw condition other_mode_on"); in v1
+#   another mode shut only new rows.
+# - the input line's voice_inputs counts the session's voice requests, and the utterances the order screen handled
+#   itself (touch.interaction voice_command_ids), that no window has used yet: only a placed, measurable window uses
+#   them, only voice requests accepted at or before its own request arrived, and not while its decision leaves a
+#   pending 2-2 event for later (a held ask, a window that only withdraws);
+#   in v1: the voice requests accepted since the previous window was read, used up by any window.
+# - the input line's pause_s in a screen visit without input (the order screen sends since_last_input_ms null): the time
+#   spent in that visit (touch.dwell_ms), with the voice and the order not busy and the options dialog's state known, so
+#   the review screen reached by a press of the menu visit can pause (in v1 the pause stayed unknown there).
+RULES_VERSION = "rule_table_v2"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
 QUESTIONS_VERSION = "jev_questions_v2"

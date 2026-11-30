@@ -1,12 +1,24 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { askMemory, askSettings, askSettled, cardAfterAnswer, offeredCard } from '../backendSupport.ts';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { askMemory, askSettings, askSettled, cardAfterAnswer, isEnlargeAsk, offeredCard, otherModeOn, readSupportDecision } from '../backendSupport.ts';
 import type { HeldAsk } from '../backendSupport.ts';
 import type { Settings } from '../model.ts';
 import { FEATURE_TICK_MS } from '../touchFeatureTransport.ts';
 import type { createTouchFeatureTransport, TransmissionState } from '../touchFeatureTransport.ts';
 
-export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, settings, voiceOrder = false, transport, includeInteraction, onApply, onVoiceOrder, onDecision, onTransportState }: {
+export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, enlargeOnly = false, voiceAskKept = false, settings, voiceOrder = false, voiceOn = false, voiceCommandIds = [], transport, includeInteraction, onApply, onVoiceAsk, onVoiceOrder, onReaction, onDecision, onTransportState }: {
   sessionId: string | null; contextKey: string; canSend: boolean; canOffer: boolean; settings: Settings;
+  /**
+   * 크게 보기 묻기만 띄울 수 있는지입니다(옵션 창이 열려 있어 그 창 안에 띄울 때, backendSupport.ts의 isEnlargeAsk). 서버에 보내는
+   * 묻기 조건(askGate, touch.scene_signals.can_offer)은 canOffer 그대로입니다.
+   */
+  enlargeOnly?: boolean;
+  /**
+   * 말로 주문 말고는 화면이 묻기를 띄울 수 있는지입니다. 소리로 물은 1-1 말로 주문 카드를 그 질문이 켠 말로 주문 때문에 닫지 않고
+   * 남기는 데만 씁니다(새 카드는 canOffer대로).
+   */
+  voiceAskKept?: boolean;
+  /** 1-1 말로 주문 질문이 뜰 때 한 번(세션마다) 부릅니다: 질문을 소리로 읽고 말로 주문을 켭니다. */
+  onVoiceAsk?: () => void;
   /** 1-1 말로 주문을 지금 물을 수 있는지(backendSupport.ts의 voiceOrderAskable)입니다. */
   voiceOrder?: boolean;
   transport: ReturnType<typeof createTouchFeatureTransport>; includeInteraction: boolean;
@@ -25,22 +37,28 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, se
   const lastSession = useRef(sessionId);
   const suspended = useRef(false);
   // canOffer: 새 카드를 띄울 수 있음(카드가 없을 때만). askGate: 화면 자신의 묻기 조건 그대로(touch.scene_signals.can_offer로 보냄).
-  const latest = useRef({ settings, voiceOrder, sessionId, contextKey, canSend, canOffer, askGate: canOffer });
+  // enlarge: 크게 보기 카드만 새로 띄울 수 있음(카드가 없을 때만), enlargeGate: 그 조건 그대로(내린 카드의 자리에 띄울 때).
+  const latest = useRef({ settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer, askGate: canOffer, enlarge: enlargeOnly, enlargeGate: enlargeOnly });
   const decision = useRef({ onDecision, onTransportState });
   // 응답 하나가 띄울 새 카드: 화면의 조건(gate)과 페이지가 보이는지, 대답·닫음의 기억, 묻는 지원의 확인(offeredCard)을 거칩니다.
   // 묻지 않고 실행하는 결정(강조·남은 단계 안내·기다림)은 onDecision 쪽이 맡아 여기서 다시 묻지 않습니다.
-  const offerable = useCallback((response: unknown, gate: boolean) => {
+  // enlarge: 화면의 조건(gate)이 닫혀 있어도 크게 보기 묻기는 띄울 수 있음(옵션 창 안).
+  const offerable = useCallback((response: unknown, gate: boolean, enlarge: boolean) => {
     const current = latest.current;
     if (!current.sessionId || suspended.current || document.visibilityState !== 'visible') return null;
-    return offeredCard(response, { sessionId: current.sessionId, settings: current.settings, voiceOrder: current.voiceOrder,
-      context: current.contextKey, gate }, name => answered.current.has(name) || dismissed.current.asks.has(name));
+    const card = offeredCard(response, { sessionId: current.sessionId, settings: current.settings, voiceOrder: current.voiceOrder,
+      context: current.contextKey, gate: gate || enlarge }, name => answered.current.has(name) || dismissed.current.asks.has(name));
+    // 결정 이름은 손님의 대답을 backend에 알릴 때 씁니다(onReaction, backendSupport.ts의 askReaction).
+    // 다른 화면 모드가 켜져 있으면 모드 묻기를 띄우지 않습니다(otherModeOn).
+    return card && (gate || isEnlargeAsk(card.ask)) && !otherModeOn(card.ask, current.settings, current.voiceOn)
+      ? { ...card, name: readSupportDecision(response, current.sessionId)?.name ?? null } : null;
   }, []);
   const act = useCallback((response: unknown) => {
     // 결정 ID로 연 카드는 backend가 그 묻기를 거두거나 다른 결정으로 바꾸면 내리고(keepAsk), 같은 응답이 실은 묻기를 그 자리에 바로
     // 띄웁니다(cardAfterAnswer). 그때 화면의 조건은 내린 카드를 뺀 것(askGate)입니다.
     const session = latest.current.sessionId;
     if (session) {
-      const next = offerable(response, latest.current.askGate);   // 지금 확인하고, 카드가 내려갈 때만 씀
+      const next = offerable(response, latest.current.askGate, latest.current.enlargeGate);   // 지금 확인하고, 카드가 내려갈 때만 씀
       setOffer(previous => cardAfterAnswer(previous, response, session, () => next));
     }
     decision.current.onDecision?.(response);
@@ -48,16 +66,17 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, se
   const onState = useCallback((state: TransmissionState['state']) => decision.current.onTransportState?.(state), []);
   // 개발용 고정 응답과 HTTP 응답 모두 같은 확인과 적용을 거칩니다.
   const receive = useCallback((response: unknown) => {
-    const next = offerable(response, latest.current.canOffer);
+    const next = offerable(response, latest.current.canOffer, latest.current.enlarge);
     if (!next) return false;
     setOffer(previous => previous ?? next);
     return true;
   }, [offerable]);
-  const current = canOffer && offer?.context === contextKey && !askSettled(offer.ask, settings, voiceOrder) ? offer : null;
   const syncContext = useCallback(() => {
-    const { sessionId, contextKey, canSend, canOffer, askGate } = latest.current;
+    const { sessionId, contextKey, canSend, canOffer, askGate, enlarge, enlargeGate } = latest.current;
     const visible = !suspended.current && document.visibilityState === 'visible';
-    transport.setContext(sessionId, visible && canSend, { key: contextKey, canOffer, includeInteraction, receive, act, onState, askGate });
+    // 옵션 창이 열리거나 닫히면 구간의 맥락이 바뀐 것으로 봐서, 그 전에 만든 구간의 늦은 응답은 카드를 띄우지 않습니다(전송기의 offerRevision).
+    transport.setContext(sessionId, visible && canSend, { key: enlargeGate ? `${contextKey}|enlarge-only` : contextKey,
+      canOffer: canOffer || enlarge, includeInteraction, receive, act, onState, askGate, voiceCommandIds: commandIds.current });
     if (!visible) setOffer(null);
   }, [transport, includeInteraction, receive, act, onState]);
 
@@ -66,7 +85,8 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, se
     if (dismissed.current.context !== contextKey) {
       dismissed.current = { context: contextKey, asks: new Set() };
     }
-    latest.current = { settings, voiceOrder, sessionId, contextKey, canSend, canOffer: canOffer && current === null, askGate: canOffer };
+    latest.current = { settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer: canOffer && current === null, askGate: canOffer,
+      enlarge: enlargeOnly && current === null, enlargeGate: enlargeOnly };
     decision.current = { onDecision, onTransportState };
     syncContext();
     if (offer && !current) setOffer(null);

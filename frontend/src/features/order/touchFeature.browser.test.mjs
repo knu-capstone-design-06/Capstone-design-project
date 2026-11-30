@@ -176,6 +176,36 @@ test('feature endpoint failure does not prevent menu and option interactions', a
   } finally { await page.close(); await browser.close(); }
 });
 
+test('an open options dialog keeps can_offer false while a 크게 보기 ask shows inside it', async () => {
+  const browser = await launch(); const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+  try {
+    await page.route('https://fonts.googleapis.com/**', route => route.abort());
+    const fixture = await installOrderResponses(page, bootstrap('sheet-session'));
+    let ask = false; const bodies = [];
+    await page.route('**/api/v1/sessions/*/features', async route => {
+      bodies.push(route.request().postDataJSON());
+      const support = ask ? { preset: 'large_button', requires_confirmation: true, decided_by: 'rule_placeholder', name: 'large_button',
+        decision_id: 'd0001', steps_left: 2 } : { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' };
+      await route.fulfill({ status: 200, contentType: 'application/json',
+        body: JSON.stringify({ session_id: 'sheet-session', ai_available: false, states: null, model_version: null, support }) }).catch(() => {});
+    });
+    await page.goto(url);
+    await page.waitForFunction(() => window.kioskTouchLogDraft?.transmission()?.sent > 0);
+    await page.locator('[data-log-target="product:americano"]').click();
+    await page.locator('dialog.option-sheet[open]').waitFor();
+    ask = true;
+    await page.locator('dialog.option-sheet[open] section.support-confirm-sheet').waitFor();
+    const shownAt = bodies.length;
+    for (let i = 0; i < 60 && bodies.length < shownAt + 2; i++) await page.waitForTimeout(100);
+    const open = bodies.filter(body => body.touch.interaction?.options_open === true);
+    assert(open.length >= 2, 'windows that end with the options dialog open');
+    assert(open.every(body => body.touch.scene_signals?.can_offer === false), 'can_offer stays false while the dialog is open');
+    assert(bodies.some(body => body.touch.interaction?.options_open === false && body.touch.scene_signals?.can_offer === true),
+      'before the dialog the screen could ask');
+    fixture.verify();
+  } finally { await browser.close(); }
+});
+
 test('actual feature endpoint responds to the request; extension forwarding requires separate verification', { skip: !process.env.TOUCH_FEATURE_LIVE_URL }, async () => {
   const browser = await launch(); const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
   try {
@@ -243,4 +273,54 @@ test('local scroll records distinguish low-screen main, support panel and option
     await scroll('options-dialog');
     fixture.verify();
   } finally { await page.close(); await browser.close(); }
+});
+
+test('utterances the screen handled itself go out as touch.interaction.voice_command_ids, one new id each, and the list only grows', async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+    await page.route('https://fonts.googleapis.com/**', route => route.abort());
+    // Stand-ins for the browser's recognition and synthesis (nothing is heard or played).
+    await page.addInitScript(() => {
+      let active = null;
+      window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+      Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: {
+        getVoices: () => [{ lang: 'ko-KR', localService: true }], cancel() {},
+        speak(utterance) { setTimeout(() => utterance.onend?.(), 20); },
+      } });
+      class FakeRecognition {
+        constructor() { window.voiceFakes.push(this); }
+        start() { active = this; }
+        stop() { setTimeout(() => { if (active === this) active = null; this.onend?.(); }, 30); }
+        abort() { this.stop(); }
+        final(text) { this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: text, confidence: .9 }], { isFinal: true })] }); }
+      }
+      window.voiceFakes = [];
+      window.SpeechRecognition = FakeRecognition;
+      window.webkitSpeechRecognition = FakeRecognition;
+    });
+    const steps = bootstrap('command-session'); steps[2].body = cartResponse('command-session', 1, [iced()]);
+    const fixture = await installOrderResponses(page, steps);
+    await page.goto(url);
+    const listening = () => page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.locator('[data-log-target="voice-mode-toggle"]:not([disabled])').click();
+    await listening();
+    await page.evaluate(() => window.voiceFakes.at(-1).final('주문 확인'));
+    await page.locator('[data-log-target="simulate-payment"]').waitFor();
+    await listening();
+    const firstCount = fixture.featureRequests.length;
+    for (let i = 0; i < 60 && !fixture.featureRequests.slice(firstCount).some(r => r.body.touch.interaction?.voice_command_ids?.length === 1); i++) await page.waitForTimeout(100);
+    await page.evaluate(() => window.voiceFakes.at(-1).final('메뉴 더 고를게요'));
+    await page.locator('[data-log-target="review-open"]').waitFor();
+    const secondCount = fixture.featureRequests.length;
+    for (let i = 0; i < 60 && !fixture.featureRequests.slice(secondCount).some(r => r.body.touch.interaction?.voice_command_ids?.length === 2); i++) await page.waitForTimeout(100);
+    const lists = fixture.featureRequests.map(request => request.body.touch.interaction?.voice_command_ids ?? []);
+    const one = lists.find(list => list.length === 1), two = lists.find(list => list.length === 2);
+    assert(one && two, 'one id after the first handled utterance, two after the second');
+    assert.equal(two[0], one[0], 'the list only grows');
+    assert.notEqual(two[1], two[0]);
+    assert(lists.every((list, index) => index === 0 || list.length >= lists[index - 1].length), 'never shrinks');
+    assert.equal(fixture.requests.filter(request => request.path.endsWith('/voice/requests')).length, 0, 'neither utterance went to the voice API');
+    fixture.verify();
+  } finally { await browser.close(); }
 });

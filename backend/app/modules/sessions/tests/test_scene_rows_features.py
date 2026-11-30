@@ -195,7 +195,7 @@ class PressSpanOnTests(SwitchOn, SceneCase):
         self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT)
 
     def test_the_request_that_confirms_a_clock_move_does_not_borrow_a_press_of_the_timeline_before(self):
-        # Review round 3 row 1: the frontend clock is set back by 2,000 s, so the two timelines overlap in time. The
+        # The frontend clock is set back by 2,000 s, so the two timelines overlap in time. The
         # window (1008, 1009] confirms the move; before it is placed, the old timeline's press window ending 1008.5 s
         # lies in its span (1007, 1009). Its pause would open 4-2 if that window were measurable.
         clock = {"now": 0.0}
@@ -322,6 +322,23 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
             later.append(self.window(s, s + 2)[0].json()["support"])
         self.assertEqual([s.get("decision_id") for s in later[:4]], ["d0001"] * 4, "held until it lapses")
         self.assertEqual(later[-2:], [PLACEHOLDER_SUPPORT] * 2, "not asked again")
+
+    def test_a_new_customer_walking_up_in_a_measurable_window_gets_the_question_at_the_first_press(self):
+        # Scene 2-2: the engine starts the new customer's face-size reference only after that customer's own press and
+        # settling, so face_approach is unknown during the walk-up. The measurable window without a press opens nothing
+        # and keeps the change; the first press opens 2-2.
+        self.window(0, 2)                                                 # the first customer's press
+        self.add_to_cart()
+        self.engine_tags(2)                                               # the engine segment before, delivered
+        self.engine_tags(3, change=40, user_changed=True)                 # the next customer
+        self.engine_tags(4, face_approach="unknown")                      # walking up: no reference for this face yet
+        response, record = self.window(2, 4, taps=0)
+        self.assertEqual((record.inputs["measurable"], record.decision["transition"], response.json()["support"]),
+                         (True, "none", PLACEHOLDER_SUPPORT))
+        self.engine_tags(6, face_approach="unknown")
+        response, record = self.window(4, 6)
+        self.assertEqual(response.json()["support"], asked("continue_or_new_order"))
+
 
     def test_with_an_empty_cart_the_first_press_uses_the_event_up(self):
         self.window(0, 2)
@@ -466,11 +483,33 @@ class LowVisionOnTests(SwitchOn, SceneCase):
         response, _ = self.window(0, 2, signals=signals(zooms=1))
         self.assertEqual(response.json()["support"], asked("large_text", preset="large_text"))
 
-    def test_a_face_approach_rings_the_help_entry_and_a_kept_ring_keeps_its_target(self):
+    def test_a_face_approach_after_a_press_opens_the_large_view_ask_with_the_options_dialog_open_or_closed(self):
+        for options_open in (False, True):
+            with self.subTest(options_open=options_open):
+                session_id = self.new_session()
+                response, _ = self.step(0, 2, session_id=session_id, tags={"face_approach": True},
+                                             interaction=settings_block(options_open=options_open))
+                self.assertEqual(response.json()["support"], asked("large_text", preset="large_text"))
+                kept, record = self.step(2, 4, session_id=session_id, tags={"face_approach": True}, taps=0,
+                                         interaction=settings_block(options_open=options_open))
+                self.assertEqual((record.decision["transition"], kept.json()["support"]),
+                                 ("keep", asked("large_text", preset="large_text")))
+
+    def test_a_face_approach_without_a_press_opens_nothing(self):
+        response, record = self.step(0, 2, tags={"face_approach": True}, taps=0)
+        self.assertEqual((response.json()["support"], record.decision["transition"]), (PLACEHOLDER_SUPPORT, "none"))
+
+    def test_the_help_ring_opens_once_the_unanswered_ask_lapsed_and_a_kept_ring_keeps_its_target(self):
         ring = {"preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
-                "name": "highlight_large_view_help", "decision_id": "d0001", "steps_left": 2, "target_id": "support-toggle"}
-        self.assertEqual(self.support(0, 2, tags={"face_approach": True}), ring)
-        kept, record = self.step(2, 4, tags={"face_approach": True})
+                "name": "highlight_large_view_help", "decision_id": "d0002", "steps_left": 2, "target_id": "support-toggle"}
+        lapse = int(PILOT_PARAMS.no_response_s)
+        self.assertEqual(self.support(0, 2, tags={"face_approach": True}), asked("large_text", preset="large_text"))
+        for end in range(4, lapse + 2, 2):
+            _, record = self.step(end - 2, end, tags={"face_approach": True}, taps=0)
+            self.assertEqual((record.decision["transition"], record.decision["support"]), ("keep", "large_text"))
+        shown = self.support(lapse + 2, lapse + 4, tags={"face_approach": True}, taps=0)
+        self.assertEqual(shown, ring, "the ask lapsed after no_response_s; the face is still close")
+        kept, record = self.step(lapse + 4, lapse + 6, tags={"face_approach": True}, taps=0)
         self.assertEqual((record.decision["transition"], kept.json()["support"]), ("keep", ring))
 
 
@@ -489,7 +528,7 @@ class SettingsOnTests(SwitchOn, SceneCase):
             "voice ordering": ({"aid_use": True}, None, {"voice": True}, "voice_order"),
             "large text, zoom": (None, signals(zooms=1), {"large_text": True}, "large_text"),
             "large buttons, zoom": (None, signals(zooms=1), {"large_button": True}, "large_text"),
-            "large text, ring": ({"face_approach": True}, None, {"large_text": True}, "highlight_large_view_help"),
+            "large text, face": ({"face_approach": True}, None, {"large_text": True}, "large_text"),
         }
         for name, (tags, block, setting, row) in cases.items():
             with self.subTest(name):
@@ -502,6 +541,7 @@ class SettingsOnTests(SwitchOn, SceneCase):
                 _, opened = self.step(0, 2, session_id=other, tags=tags, signals=block, interaction=settings_block())
                 self.assertEqual((opened.inputs["supports_on"], opened.decision["support"]), ((), row),
                                  "the same window with the setting off")
+
 
     def test_large_buttons_on_close_the_4_1_ask_too(self):
         for setting in ({"large_button": True}, {"large_text": True}):

@@ -16,6 +16,10 @@
 .kiosk:is(.large-text, .large-view) .support-confirm-slot { min-height: calc(2 * var(--fs-m) * var(--lh) + var(--h-kiosk) + 4 * var(--in) + var(--gap-btn) + 2 * var(--bw)); }
 .kiosk:is(.large-text, .large-view) .support-confirm-sheet { flex-direction: column; align-items: stretch; }
 .kiosk:is(.large-text, .large-view) .support-confirm-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* 옵션 창 안의 크게 보기 묻기: 창의 버튼 규칙(dialog.sheet button) 대신 안내 바와 같은 대답 모습을 쓰고, 높이가 모자란 창(낮은 화면 + 큰 글씨)에서도
+   줄어들지 않습니다(그때는 창이 안에서 스크롤함). */
+.kiosk dialog.sheet .support-confirm-sheet { flex: none; }
+.kiosk dialog.sheet .support-confirm-actions button { min-height: var(--h-kiosk); padding: var(--pad-1) var(--in); font-size: var(--fs-s); }
 /* 개발용 일괄 확대 시안도 같은 전용 자리와 초록색을 사용합니다. */
 .kiosk .support-confirm-slot .offer-card { min-height: calc(var(--h-kiosk) + 2 * var(--in)); padding: var(--in); background: var(--ui-accent); color: var(--ui-on-accent); }
 .kiosk .support-confirm-slot .offer-card .o-pic { background: var(--ui-on-accent); color: var(--ui-accent); }

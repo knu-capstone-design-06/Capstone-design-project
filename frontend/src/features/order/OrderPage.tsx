@@ -247,7 +247,9 @@ export function OrderPage() {
     sessionId, settings, transport: touchLog.transport, includeInteraction: touchPilotEnabled,
     contextKey: JSON.stringify([sessionId, screen, category, menuPaging, reviewPage, state.cart?.version, settings]),
     canSend: !sampleMode && screen !== 'complete' && !state.order && (state.status === 'ready' || state.status === 'saving'),
-    canOffer: canOfferSupport, voiceOrder: voiceOrderAskable(screen, voice),
+    canOffer: canOfferSupport, enlargeOnly: enlargeInOptions, voiceOrder: voiceOrderAskable(screen, voice), voiceOn: voice.enabled,
+    voiceCommandIds: voiceCommands.sessionId === sessionId ? voiceCommands.ids : [],
+    voiceAskKept: askOpenBesidesVoice && !selected, onVoiceAsk: askVoiceOrder,
     onApply: key => { if (sessionId) setAutomaticSettings(current => withAutomatic(current, sessionId, key)); },
     // 1-1 말로 주문 질문의 대답(카드의 버튼이나 말): 마이크 버튼과 같은 호출로 예는 말로 주문을 켜 두고, 아니요는 끕니다.
     // 카드 밖 누름이 [아니요]이면 그 누름의 click이 끝난 뒤에 끕니다(dismissAsk).
@@ -374,8 +376,18 @@ export function OrderPage() {
   const hintLine = hint && !(hint === 'option-add' && selected) ? hintCopy[hint] : '';
   // 시연 스위치의 남은 단계 안내는 상태가 끝날 때까지 남는 안내입니다. 고객이 한 일의 짧은 알림이나 말로 주문이 꺼진 알림이 뜨면
   // 그동안 그 아래에 남았다가, 그 알림이 닫힌 뒤(다음 터치) 아직 유효하면 다시 보입니다.
-  const notice = screen === 'complete' ? '' : appliedNotice || hintLine || state.notice || (autoOffShown ? voiceAutoOffNotice : '') || supportDecision.notice;
-  const noticeIcon = appliedNotice ? 'check_circle' : hintLine ? 'pan_tool_alt' : null;
+  // 옵션 창이 열려 있는 동안의 적용 알림(옵션 창 안에서 받아들인 크게 보기)은 창 안 맨 위에 띄웁니다. 창 뒤의 안내 자리는 어둡게 덮여
+  // 보이지 않아서입니다. 떠 있는 시간과 닫히는 때는 그대로이고, 창이 닫혀 있으면 지금처럼 안내 자리에 뜹니다.
+  const noticeInSheet = selected !== null ? appliedNotice : '';
+  const placeNotice = noticeInSheet ? '' : appliedNotice;
+  // 3-1 남은 단계 안내도 옵션 창이 열려 있는 동안은 같은 자리(창 안 맨 위)에 띄웁니다. 그 창 안의 크게 보기 묻기와 적용 알림이 먼저입니다.
+  // 떠 있는 동안과 끝나는 때는 그대로입니다(useSupportDecision).
+  const queueNoticeInSheet = selected !== null && !noticeInSheet ? supportDecision.notice : '';
+  // 4-2 강조가 [주문 확인]·[주문하기]를 가리키는 동안 고리와 함께 띄우는 한 줄입니다(힌트 한 줄과 같은 손 그림). 담은 메뉴가 없으면 그 버튼을
+  // 누를 수 없으므로 띄우지 않습니다. 고객이 한 일의 짧은 알림이 떠 있으면 그 뒤에 보입니다.
+  const ringLine = count > 0 ? supportDecision.line ?? '' : '';
+  const notice = screen === 'complete' ? '' : placeNotice || hintLine || state.notice || ringLine || (autoOffShown ? voiceAutoOffNotice : '') || supportDecision.notice;
+  const noticeIcon = placeNotice ? 'check_circle' : hintLine || (ringLine && notice === ringLine) ? 'pan_tool_alt' : null;
   useNextTouch((appliedNotice !== '' || state.notice !== '' || autoOffShown) && !feedback, touchLog.root, () => {
     controller.clearNotice(); setAutoOffClosed(true); enlargementPreview.closeApplied();
     setSupportNotice(current => current && current.at < lastPress.current ? null : current);
@@ -486,7 +498,8 @@ export function OrderPage() {
           {voiceOn && <VoicePanel controller={voiceController} sampleMode={sampleMode} />}</div>}
     </main>
     <section ref={actionsRef} className="order-actions" aria-label="주문 진행">
-      {screen !== 'complete' && <div className="support-confirm-slot">{supportCard ?? offerCard}</div>}
+      {/* 옵션 창이 열려 있는 동안의 크게 보기 묻기는 이 자리 대신 옵션 창 안에 섭니다(창 밖은 그동안 누를 수 없음). */}
+      {screen !== 'complete' && <div className="support-confirm-slot">{(selected ? null : supportCard) ?? offerCard}</div>}
       <ActionBar total={screen === 'complete' || lowMenu ? null : sum}
         cartButton={cartInBar ? { ref: cartOpener, amount: lowMenu ? sum : null, onClick: () => setCartSheetOpen(true) } : null}
         restart={screen === 'complete' ? null : { ref: restartTrigger, disabled: busy || state.status === 'uncertain', onClick: openRestart }}
@@ -503,7 +516,8 @@ export function OrderPage() {
       onReset={() => { enlargementPreview.reset(); revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]); setAutomaticSettings({ sessionId: '', values: {} }); setManualSettings({ ...initialSettings }); }} onClose={() => setSupportOpen(false)}
       readAloud={<ReadAloudControls root={touchLog.root} voiceController={voiceController} screenKey={`${state.session?.session_id}:${screen}:${selected?.product_id ?? ''}:${restartOpen}:${cartSheetOpen}:${startShown}`} newCustomer={startShown} />} />
     <OptionSheet ref={dialog} product={selected} temperature={temperature} quantity={quantity} remaining={remaining} writeDisabled={writeDisabled}
-      status={feedback} hint={hint === 'option-add' ? hintCopy['option-add'] : supportDecision.hint}
+      status={feedback} hint={hint === 'option-add' ? hintCopy['option-add'] : supportDecision.hint} ask={selected ? supportCard ?? (noticeInSheet ? <MessagePlace variant="popup" feedback={null} notice={noticeInSheet} kiosk="check_circle" standing={null} />
+        : queueNoticeInSheet ? <MessagePlace variant="popup" feedback={null} notice={queueNoticeInSheet} noticeUnits={supportDecision.noticeParts} standing={null} /> : null) : null}
       onTemperature={option => { setTemperature(option); setQuantity(1); }} onQuantity={setQuantity}
       onAdd={() => void addSelected()} onClose={closeOptions} />
     <CartSheet ref={cartDialog} open={cartSheetOpen} lines={cartLines} count={count} total={sum} actions={lineActions}

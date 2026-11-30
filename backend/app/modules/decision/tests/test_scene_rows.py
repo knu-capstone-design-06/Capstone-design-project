@@ -387,7 +387,7 @@ class StartAskTests(unittest.TestCase):
                     self.assertEqual([opened(d) for d in decisions], [None, None, support])
 
     def test_no_other_row_reads_the_screens_ask_gate(self):
-        cases = (({"tags": {APPROACH: True}}, LARGE_VIEW), ({"zoom_attempt": True}, LARGE_TEXT),
+        cases = (({"tags": {APPROACH: True}}, LARGE_TEXT), ({"zoom_attempt": True}, LARGE_TEXT),
                  (FACING_TREMOR, BIG), ({"backs_recent": P.lost_back_min}, HIGHLIGHT))
         for fields, row in cases:
             with self.subTest(row):
@@ -631,39 +631,73 @@ FACING_TREMOR = {"fixes_recent": P.tremor_miss_min, "gaze": True}   # what opens
 
 
 class LowVisionRowTests(unittest.TestCase):
-    """2-1: the 크게 보기 ask on a zoom attempt, the help ring on a face approach alone."""
+    """2-1: the 크게 보기 ask on a zoom attempt or on a face approach after a press; the help ring once that ask lapsed."""
 
     def test_a_zoom_attempt_opens_the_large_view_ask_and_no_attempt_does_not(self):
         _, (asked,) = play(SessionState(), line(10, zoom_attempt=True, tags={APPROACH: True}))
         self.assertEqual((asked.support, asked.scene, asked.action, asked.rank, asked.scope[0]),
                          (LARGE_TEXT, "2-1", "propose", 6, "screen"))
         self.assertEqual(asked.form(), ("large_text", True))
-        self.assertEqual(asked.cues, {"zoom_attempt": True, APPROACH: True})
+        self.assertEqual(asked.cues, {"zoom_attempt": True, APPROACH: True, "held_by": ["zoom_attempt", APPROACH]})
         self.assertEqual(asked.policy["kind"], "fit")
         state = asked.jev_request["state"]
         self.assertEqual((state["touch"]["zoom_attempt"], state["vision"]["face_approach"]), (True, True))
         question = asked.jev_request["questions"]["proposal_fits"]
         self.assertEqual(question["instructions"]["proposed_support"]["what"],
                          "Ask the user whether the text should become bigger")
+        _, (asked,) = play(SessionState(), line(10, taps=0, zoom_attempt=True))
+        self.assertEqual((opened(asked), asked.cues["held_by"]), (LARGE_TEXT, ["zoom_attempt"]),
+                         "the zoom path as before: no other press needed")
         for zoom in (False, None):
             with self.subTest(zoom=zoom):
-                _, (none,) = play(SessionState(), line(10, zoom_attempt=zoom))
+                _, (none,) = play(SessionState(), line(10, taps=0, zoom_attempt=zoom))
                 self.assertIsNone(opened(none))
 
-    def test_a_face_approach_after_a_press_rings_the_help_entry(self):
-        _, (ring,) = play(SessionState(), line(10, tags={APPROACH: True}))
-        self.assertEqual((ring.support, ring.scene, ring.action, ring.rank, ring.form()),
-                         (LARGE_VIEW, "2-1", "apply", 8, ("none", False)))
+    def test_a_face_approach_after_a_press_opens_the_large_view_ask_with_the_options_dialog_open_or_closed(self):
+        for options_open in (False, True, None):
+            with self.subTest(options_open=options_open):
+                _, (asked,) = play(SessionState(), line(10, options_open=options_open, tags={APPROACH: True}))
+                self.assertEqual((asked.support, asked.scene, asked.action, asked.rank, asked.form()),
+                                 (LARGE_TEXT, "2-1", "propose", 6, ("large_text", True)))
+                self.assertEqual(asked.cues, {"zoom_attempt": False, APPROACH: True, "held_by": [APPROACH]})
+                self.assertEqual(asked.jev_request["questions"]["proposal_fits"]["criteria"]["true"],
+                                 "The user tries to zoom in on the screen (spreads two fingers or taps text twice), or "
+                                 "the user's face comes close to the screen while operating it, so bigger text would "
+                                 "help")
+        state, _ = play(SessionState(), line(10, screen="review"))
+        _, (asked,) = play(state, line(12, taps=0, tags={APPROACH: True}))
+        self.assertEqual(opened(asked), LARGE_TEXT, "a press earlier in the session counts")
+
+    def test_a_face_approach_without_a_press_in_the_session_opens_nothing(self):
+        for options_open in (False, True):
+            with self.subTest(options_open=options_open):
+                _, (none,) = play(SessionState(), line(10, taps=0, options_open=options_open, tags={APPROACH: True}))
+                self.assertIsNone(opened(none))
+        for status in (False, None):
+            with self.subTest(status=status):
+                _, (none,) = play(SessionState(), line(10, tags={APPROACH: status}))
+                self.assertIsNone(opened(none), "a face that is not close, or not known")
+
+    def test_the_help_ring_opens_only_after_the_ask_lapsed_unanswered_with_the_face_still_close(self):
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        state, (asked, waiting, ring) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                                             line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(asked), LARGE_TEXT)
+        self.assertEqual((waiting.transition, waiting.support), ("keep", LARGE_TEXT),
+                         "the ring waits behind the held ask")
+        self.assertEqual([w["support"] for w in state.withdrawn], [LARGE_TEXT])
+        self.assertEqual((ring.transition, ring.support, ring.action, ring.rank, ring.form()),
+                         ("open", LARGE_VIEW, "apply", 8, ("none", False)))
         self.assertEqual(ring.execution["target_id"], "support-toggle")
         self.assertEqual(ring.jev_request["questions"]["proposal_fits"]["criteria"]["true"],
                          "The user's face comes close to the screen while operating it, so pointing at the help "
                          "button for a bigger screen helps")
-
-    def test_the_ring_waits_for_a_press_and_a_closed_options_dialog_and_skips_a_known_large_view(self):
-        _, (none,) = play(SessionState(), line(10, taps=0, tags={APPROACH: True}))
-        self.assertIsNone(opened(none), "no press in the session yet")
-        _, (none,) = play(SessionState(), line(10, options_open=True, tags={APPROACH: True}))
+        _, (_, _, none) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                               line(lapse, taps=0, options_open=True, tags=face))
         self.assertIsNone(opened(none), "the ring target sits outside the options dialog")
+
+    def test_a_known_large_view_opens_neither_the_ask_nor_the_ring(self):
         for kind in ("active", "refused"):
             for support in (LARGE_TEXT, BIG):
                 with self.subTest(kind=kind, support=support):
@@ -671,16 +705,48 @@ class LowVisionRowTests(unittest.TestCase):
                     self.assertIsNone(opened(none))
 
     def test_the_shown_ring_gives_way_to_an_ask(self):
-        state, (ring,) = play(SessionState(), line(10, tags={APPROACH: True}))
-        _, (asked,) = play(state, line(12, zoom_attempt=True, tags={APPROACH: True}))
-        self.assertEqual((asked.transition, asked.support), ("replace", LARGE_TEXT))
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        state, (_, _, ring) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                                   line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(ring), LARGE_VIEW)
+        _, (asked,) = play(state, line(lapse + 2, screen="review", tags=face))
+        self.assertEqual((asked.transition, asked.support), ("replace", LARGE_TEXT),
+                         "the ask again in a new screen visit")
+
+    def test_the_face_ask_and_4_1_block_each_other_in_one_screen_visit(self):
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        _, (tremor, held, after) = play(SessionState(), line(10, tags=face, **FACING_TREMOR),
+                                        line(12, taps=0, tags=face), line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(tremor), BIG, "4-1's rank 4 before the 2-1 ask's 6")
+        self.assertEqual((held.transition, held.support), ("keep", BIG))
+        self.assertEqual(opened(after), LARGE_VIEW, "no 2-1 ask once 4-1 lapsed in this visit; the ring instead")
+        _, (asked, kept) = play(SessionState(), line(10, tags=face), line(12, tags=face, **FACING_TREMOR))
+        self.assertEqual((opened(asked), kept.transition, kept.support), (LARGE_TEXT, "keep", LARGE_TEXT))
+
+    def test_a_new_customer_walking_up_gets_the_2_2_question_at_the_press_and_a_close_face_after_it_asks_2_1(self):
+        """Scene 2-2 as it reaches the table: the engine sets each main user's face-size reference apart and starts the new
+        customer's only after that customer's own press and settling, so face_approach is unknown during the walk-up. The
+        windows without a press open nothing and keep the event; the first press with a cart opens 2-2 and uses it; a face
+        close to the screen once that ask is over opens the 2-1 ask as usual."""
+        walking_up = {APPROACH: "unknown"}
+        state, (walk_up, closer) = play(changed_state(), line(10, taps=0, tags=walking_up),
+                                        line(12, taps=0, tags=walking_up))
+        self.assertEqual([opened(walk_up), opened(closer), state.user_changed_pending], [None, None, [A]])
+        state, (asked,) = play(state, line(14, tags=walking_up, cart_items=1))
+        self.assertEqual((asked.transition, asked.support, state.user_changed_pending), ("open", SWAP, []),
+                         "the new customer's press opens 2-2 and uses the event")
+        _, (again,) = play(state, line(14 + P.no_response_s, taps=0, tags={APPROACH: True}))
+        self.assertEqual((opened(again), again.cues["held_by"]), (LARGE_TEXT, [APPROACH]),
+                         "once the 2-2 hold is over, the face close to the screen asks 2-1")
 
     def test_a_setting_on_counts_as_active_for_the_rows(self):
         cases = (   # (input fields, the support that is on, the row it closes)
             ({"tags": {SEATED: True}}, LOWER, LOWER), ({"tags": {AID_USE: True}}, VOICE, VOICE),
             ({"zoom_attempt": True}, LARGE_TEXT, LARGE_TEXT), ({"zoom_attempt": True}, BIG, LARGE_TEXT),
             (FACING_TREMOR, BIG, BIG), (FACING_TREMOR, LARGE_TEXT, BIG),
-            ({"tags": {APPROACH: True}}, LARGE_TEXT, LARGE_VIEW), ({"tags": {APPROACH: True}}, BIG, LARGE_VIEW),
+            ({"tags": {APPROACH: True}}, LARGE_TEXT, LARGE_TEXT), ({"tags": {APPROACH: True}}, BIG, LARGE_TEXT),
         )
         for fields, on, row in cases:
             with self.subTest(on=on, row=row):
@@ -713,13 +779,6 @@ LOST = ({"pause_s": P.lost_pause_s}, {"backs_recent": P.lost_back_min})   # what
 class NextActionRowTests(unittest.TestCase):
     """4-2 highlight_next_action: not on the menu while the options dialog is known closed (nothing chosen yet)."""
 
-    def test_on_the_menu_with_the_options_dialog_known_closed_4_2_stays_shut_and_the_help_ring_opens(self):
-        for opening in LOST:
-            with self.subTest(opening):
-                _, (none,) = play(SessionState(), line(10, options_open=False, **opening))
-                self.assertIsNone(opened(none))
-                _, (ring,) = play(SessionState(), line(10, options_open=False, tags={APPROACH: True}, **opening))
-                self.assertEqual((opened(ring), ring.execution["target_id"]), (LARGE_VIEW, "support-toggle"))
 
     def test_with_the_options_dialog_open_on_the_menu_4_2_opens_on_the_add_button(self):
         for opening in LOST:
@@ -733,7 +792,7 @@ class NextActionRowTests(unittest.TestCase):
                 _, (shown,) = play(SessionState(), line(10, **opening))
                 self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, None))
                 _, (shown,) = play(SessionState(), line(10, tags={APPROACH: True}, **opening))
-                self.assertEqual(opened(shown), HIGHLIGHT, "rank 7 before the help ring's 8")
+                self.assertEqual(opened(shown), LARGE_TEXT, "the 2-1 ask's rank 6 before 4-2's 7")
 
     def test_on_the_review_screen_4_2_opens_on_the_decrease_buttons_as_before(self):
         for options_open in (False, None):
