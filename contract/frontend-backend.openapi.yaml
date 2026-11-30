@@ -919,8 +919,8 @@ components:
         steps_left: { type: integer, minimum: 0, description: 주문이 끝나기 전까지 남은 화면 수, examples: [2] }
         target_id:
           type: string
-          description: 지원이 가리키는 대상. cart-add(옵션 창의 담기 버튼), "cart:*:decrease"(장바구니 줄의 빼기 버튼), cart_progress(안내의 진행 줄), support-toggle(화면 도움 입구)
-          examples: ["cart:*:decrease"]
+          description: 지원이 가리키는 대상. cart-add(메뉴 화면에서 옵션 창이 열려 있을 때 담기 버튼), review-open(메뉴 화면에서 옵션 창이 닫혀 있고 장바구니에 메뉴가 있을 때 주문 확인 버튼), order-submit(주문 확인 화면의 주문하기 버튼), cart_progress(안내의 진행 줄), support-toggle(화면 도움 입구)
+          examples: [review-open]
         message_id:
           type: string
           description: 안내 문구 ID. steps_left_notice, delay_responsibility_notice
@@ -948,3 +948,20 @@ components:
       required: [detail]
       properties:
         detail: { type: string }
+
+    SupportReactionRequest:
+      type: object
+      description: 손님이 묻기에 한 답입니다. backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 읽습니다.
+      required: [support, reaction]
+      properties:
+        decision_id:
+          type: [string, "null"]
+          description: 답한 묻기의 결정 ID(SupportDecision.decision_id). 없으면 null이고, 빠지면 null로 봅니다.
+        support:
+          type: string
+          enum: [voice_order, lower_screen, large_text, large_button, continue_or_new_order]
+          description: 묻기의 지원 이름(SupportDecision.name). revert는 그 설정을 켠 묻기의 이름입니다. decision_id가 지금 붙잡은 결정을 가리키면 그 결정의 이름과 같아야 합니다.
+        reaction:
+          type: string
+          enum: [accept, refuse, revert, answered]
+          description: accept(예 쪽 버튼), refuse(이대로 두기, 1-1 말로 주문 카드에서는 아니요), revert(키오스크가 켠 설정을 되돌림), answered(2-2 창의 두 버튼). continue_or_new_order에는 answered만 씁니다.

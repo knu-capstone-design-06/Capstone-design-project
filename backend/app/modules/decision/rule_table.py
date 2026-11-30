@@ -6,12 +6,16 @@ are the spec. It differs from that table in three places. (1) The scene rows (1-
 take their names and ranks from its draft rows of 2026-11-22 (branch local/vision-scenes-v2-merged), and 1-1 and 1-2
 are asks here (propose, held, withdrawn after no_response_s), not supports applied in a start window. (2) A row may
 carry its own scope (Row.scope: the session for 1-1 and 1-2, the event for 2-2); the vision table derives every scope
-from the tag or the screen visit. (3) 4-2 does not open on the menu with the options dialog known closed (nothing
-chosen yet, nothing to point at); the vision table opens it there. The dialog's state is read only under the
-demonstration switch, so this is a difference of the switch, awaiting the owners' word. The other rows are kept row
-for row. decide() is a pure function of (window input, session state, params) and returns one decision per window;
-apply() / tick() / react() change the session state the way JP 0-1 describes. Thresholds come from DecisionParams
-only; this file holds none.
+from the tag or the screen visit. (3) 4-2 points at the next button and opens where there is one: on the menu with
+the options dialog known closed only with a cart known not empty and a pause, pointing at [주문 확인] (with an empty
+or unknown cart nothing is chosen yet, nothing to point at: no row); on the review screen at [주문하기] on a pause
+only; a back opens it only with the dialog open ([담기]) or its state not known. The vision table opens it on a back
+or a pause on every screen with steps left. The dialog's state and the cart are read only under the demonstration
+switch, so this is a difference of the switch, awaiting the owners' word. The other rows are kept row for row.
+decide() is a pure function of (window input, session state, params) and returns one decision per window; apply() /
+tick() / react() change the session state the way JP 0-1 describes; react() takes the order screen's answer to an ask
+(accept, refuse, revert, answered), which it sends under DECISION_SEND_SUPPORT (POST /sessions/{id}/support-reactions).
+Thresholds come from DecisionParams only; this file holds none.
 
   scene  support                 output   rank  opens when                                              Jev
   2-2    continue_or_new_order   propose  0     a press in this window, the session's cart holds an     none
@@ -49,8 +53,13 @@ only; this file holds none.
                                                 dialog); steps left; 크게 보기 free (below); the cues
                                                 name the cues that held (held_by)
   4-2    highlight_next_action   apply    7     a back, or a pause after choosing >= lost_pause_s      fit
-                                                (lost_pause_s_vision with looking_around or a gaze);
-                                                not on the menu with the options dialog known closed
+                                                (lost_pause_s_vision with looking_around only, not
+                                                with a gaze at the screen); target the next button:
+                                                cart-add (options dialog open: back or pause),
+                                                review-open (menu, dialog known closed, cart known not
+                                                empty: pause only), order-submit (review: pause only);
+                                                not on the menu with the dialog known closed and the
+                                                cart empty or unknown
   2-1    highlight_large_view_   apply    8     scene tag face_approach, the session has had a press,   fit
          help                    (quiet)        steps left, the options dialog not open, 크게 보기 not
                                                 on, active or refused; ranked after the ask and kept
@@ -67,9 +76,13 @@ of it.
 크게 보기 is one support (text and buttons big together) with two code names, large_text (2-1) and large_button
 (4-1): each of the two asks stays closed while the other is held, active, refused or withdrawn in the same screen
 visit. A setting the customer already has on (WindowInput.supports_on: large text, large buttons, the low screen,
-voice ordering) counts as active, so no row asks for it. Withdraw: 3-2 touch_resumed; 3-1, 4-2 cart_progress; 4-1, 2-1, 1-1, 1-2, 2-2 none (an ask lapses after
-no_response_s and is not asked again in its scope: the session for 1-1 and 1-2, the event for 2-2, the screen visit
-otherwise). An unknown tag opens no tag row; the touch rows still run. A scene tag that is unknown, absent or not
+voice ordering) counts as active, so no row asks for it. Withdraw: 3-2 touch_resumed; 3-1, 4-2 cart_progress (a screen
+forward; for 3-1 also the session's cart quantity grown since it opened, WindowInput.cart_items; a withdrawn 3-1
+shuts both its variants, the notice and the encouragement line, in its tag scope); 4-1, 2-1, 1-1, 1-2
+and the 2-1 ring: another screen mode on (above); 2-2: none. An ask lapses after no_response_s and is not asked again
+in its scope: the session for 1-1 and 1-2, the event for 2-2, the screen visit otherwise; the customer's answer ends
+it at once through react(): accept active, refuse refused, both for the session (a refuse or revert is final: a later
+accept does not make it active), answered withdrawn in its scope as a lapse. An unknown tag opens no tag row; the touch rows still run. A scene tag that is unknown, absent or not
 judged opens no scene row. The 3-2 wait is a session action: the withdrawn filter skips it and it carries
 session_signal {name: hold_timer} when opened and in every measurable window that keeps it, and in a window that is not
 measurable when the phone path keeps it.
@@ -130,13 +143,20 @@ CHOICE_CRITERIA = {   # the 3-1 choice
 }
 
 # Execution fields (JP 2-5 decision_meta): notices carry the progress line and a text id; the 4-2 highlight targets
-# the options dialog's cart-add button on the menu and the cart rows' decrease buttons on the review screen.
+# the next button: the options dialog's cart-add button on the menu, [주문 확인] (review-open) on the menu with the
+# options dialog closed and a cart, and [주문하기] (order-submit) on the review screen.
 NOTICE_EXECUTION = {NOTICE: ("cart_progress", "steps_left_notice"), DELAY: ("cart_progress", "delay_responsibility_notice")}
 CART_ADD_TARGET = "cart-add"
-CART_DECREASE_TARGETS = "cart:*:decrease"
+REVIEW_OPEN_TARGET = "review-open"
+ORDER_SUBMIT_TARGET = "order-submit"
 # The 2-1 highlight points at the order screen's help entry [화면 도움] (frontend EntryRow.tsx data-log-target), where
 # 크게 보기 is: the screen has no separate 크게 보기 button (the vision table's draft target).
 LARGE_VIEW_TARGET = "support-toggle"
+
+
+def cart_known_filled(inp: WindowInput) -> bool:
+    """The session's cart is known to hold an item in this window (WindowInput.cart_items, the backend's own cart)."""
+    return inp.cart_items is not None and inp.cart_items > 0
 
 
 def execution(support: str | None, inp: WindowInput) -> dict:
@@ -146,8 +166,10 @@ def execution(support: str | None, inp: WindowInput) -> dict:
     if support == HIGHLIGHT:
         if inp.screen == "menu" and inp.options_open is True:
             target = CART_ADD_TARGET
+        elif inp.screen == "menu" and inp.options_open is False and cart_known_filled(inp):
+            target = REVIEW_OPEN_TARGET
         elif inp.screen == "review":
-            target = CART_DECREASE_TARGETS
+            target = ORDER_SUBMIT_TARGET
     return {"steps_left": inp.steps_left, "target_id": target, "message_id": message}
 
 
@@ -155,12 +177,19 @@ def _withdrawn(state: SessionState, support: str, scope: tuple) -> bool:
     return any(w["support"] == support and tuple(w["scope"]) == tuple(scope) for w in state.withdrawn)
 
 
-def _withdraw_met(condition: str | None, inp: WindowInput) -> bool:
-    if condition == "touch_resumed":
+def _withdraw_met(held: Held, inp: WindowInput) -> bool:
+    """The held decision's withdraw condition holds in this window. cart_progress is a screen forward; for 3-1 (the
+    notice and the encouragement line) also the session's cart quantity grown since the decision opened (the cues keep
+    the quantity of its opening window; the design's 장바구니가 나아가면 지움), both quantities known."""
+    if held.withdraw_on == "touch_resumed":
         return bool(inp.taps_segment)
-    if condition == "cart_progress":
-        return inp.progress_segment is True
+    if held.withdraw_on == "cart_progress":
+        opened_with = held.decision.cues.get("cart_items") if held.support in (NOTICE, DELAY) else None
+        grown = opened_with is not None and inp.cart_items is not None and inp.cart_items > opened_with
+        return inp.progress_segment is True or grown
     return False
+
+
 
 
 def scene_tag(inp: WindowInput, name: str) -> bool | None:
@@ -260,15 +289,26 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
                 options += (DEFER,)
         if options:
             kind = "choice" if len(options) == 2 else ("fit" if options[0] == NOTICE else None)
+            # cart_items: the session's cart quantity in the opening window, which cart_progress compares (_withdraw_met)
             rows.append(Row(options[0], "3-1", "apply", 3, True, "cart_progress", kind is not None, kind,
                             "wait" if kind == "fit" else None, options,
-                            cues={"tag": tag, "steps_left": inp.steps_left, "options": list(options)}))
+                            cues={"tag": tag, "steps_left": inp.steps_left, "options": list(options),
+                                  "cart_items": inp.cart_items}))
 
-    plain_menu = inp.screen == "menu" and inp.options_open is False   # nothing chosen yet, nothing to point at
-    if steps_open and not plain_menu and free(HIGHLIGHT, screen_scope):              # 4-2
-        raised = tag == AROUND or inp.gaze is True
+    # 4-2 points at the next button (execution): [담기] in the options dialog, [주문 확인] on the menu with the dialog
+    # known closed, [주문하기] on the review screen. On the plain menu it needs a cart known not empty: with an empty or
+    # unknown cart nothing is chosen yet and there is nothing to point at, so no row.
+    plain_menu = inp.screen == "menu" and inp.options_open is False
+    if steps_open and (not plain_menu or cart_known_filled(inp)) and free(HIGHLIGHT, screen_scope):   # 4-2
+        # Only looking around lowers the pause bound. A customer who is ordering almost always faces the screen, so a gaze
+        # lowered it nearly always and the highlight came too soon (the owner, 2026-11-30); facing_screen stays in the cues.
+        raised = tag == AROUND
         pause_min = p.lost_pause_s_vision if raised else p.lost_pause_s
-        back = inp.backs_recent is not None and inp.backs_recent >= p.lost_back_min
+        # A back opens the [담기] case only (and, with the dialog's state not known, as before): a customer who has
+        # just come back from the review screen is not pointed at [주문 확인] at once, nor at [주문하기] on going to
+        # the review screen again; those two open on the pause only.
+        back_points = not plain_menu and inp.screen != "review"
+        back = back_points and inp.backs_recent is not None and inp.backs_recent >= p.lost_back_min
         pause = inp.pause_s is not None and inp.pause_s >= pause_min
         if back or pause:
             rows.append(Row(HIGHLIGHT, "4-2", "apply", 7, False, "cart_progress", True, "fit", "wait",
@@ -420,7 +460,10 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             return Decision("none", meta, reason="window not measurable")
         rows = phone_rows
     else:
-        if held is not None and _withdraw_met(held.withdraw_on, inp):
+        if held is not None and _withdraw_met(held, inp):
+            # A press that only withdraws the held decision (3-2 touch_resumed, 3-1/4-2 cart_progress) opens no row, so it
+            # does not use a pending new-customer event either: the event waits for the next press, where 2-2 can open.
+            meta.pop("user_changed_used", None)
             return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
                             decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
         rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
@@ -453,7 +496,7 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
         return []
     known, name, tag_scope, screen_scope, _ = _window_scopes(inp, state)
     held = state.held
-    if held is not None and _withdraw_met(held.withdraw_on, inp):
+    if held is not None and (_withdraw_met(held, inp) or _mode_shut(held, inp, state)):
         return []
     rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
     rows = [row for row in rows if _transition(held, row) != "keep"]
@@ -506,8 +549,10 @@ def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decisi
         s.held = Held(new_id, decision.support, decision.action, decision.rank, decision.scope, decision.withdraw_on,
                       "shown", m["t"], decision)
     elif decision.transition == "withdraw" and s.held is not None:
-        s.withdrawn.append({"support": s.held.support, "scope": s.held.scope, "reason": "withdraw",
-                            "replaced_by": None})
+        # 3-1's two variants, the notice and the encouragement line (one sentence on the order screen), go together, so
+        # the Jev choice cannot reopen the other one in the same tag scope.
+        for support in ((NOTICE, DELAY) if s.held.support in (NOTICE, DELAY) else (s.held.support,)):
+            s.withdrawn.append({"support": support, "scope": s.held.scope, "reason": "withdraw", "replaced_by": None})
         _end(s, s.held.decision_id)
         s.held = None
     return s, decision

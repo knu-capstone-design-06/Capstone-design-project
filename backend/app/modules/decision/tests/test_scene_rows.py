@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 from app.modules.decision.repository import RETENTION, DecisionRepository
 from app.modules.decision.rule_table import apply, decide, react, scene_tag, tick
 from app.modules.decision.schemas import (
-    AID_USE, APPROACH, BIG, BUSY, CHANGED, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW, LOWER, NO_FIRST_PRESS,
-    NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS, PHONE, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, QUEUE, SEATED, SWAP, UNKNOWN,
+    AID_USE, APPROACH, AROUND, BIG, BUSY, CHANGED, DELAY, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW, LOWER,
+    NO_FIRST_PRESS, NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS, NOTICE, PHONE, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, QUEUE, SEATED, SWAP, UNKNOWN,
     VOICE, WAIT, ChangeNote, PairedVision, SessionState, VisionWindow, WindowInput,
 )
 from app.modules.decision.service import DecisionService, recent_signals
@@ -558,6 +558,15 @@ def changed_state(*ids):
 class NewCustomerRowTests(unittest.TestCase):
     """2-2 continue_or_new_order: a press with a cart after a new-customer event; the first press uses the event."""
 
+    def test_a_press_that_withdraws_a_held_4_2_highlight_with_progress_keeps_the_event_for_the_next_press(self):
+        # A held 4-2 (or 3-1) withdrawn by a press that moves the order on (cart_progress).
+        state, (shown,) = play(changed_state(), line(10, screen="review", taps=0, pause_s=P.lost_pause_s))
+        self.assertEqual(opened(shown), HIGHLIGHT)
+        state, (withdrawn,) = play(state, line(12, screen="review", cart_items=1, progress_segment=True))
+        self.assertEqual((withdrawn.transition, withdrawn.support, state.user_changed_pending), ("withdraw", HIGHLIGHT, [A]))
+        _, (asked,) = play(state, line(14, screen="review", cart_items=1))
+        self.assertEqual(opened(asked), SWAP)
+
     def test_a_press_with_a_cart_after_the_event_opens_the_question(self):
         state, (asked,) = play(changed_state(), line(10, cart_items=1))
         self.assertEqual((asked.transition, asked.support, asked.scene, asked.action, asked.rank, asked.scope),
@@ -773,12 +782,86 @@ class LowVisionRowTests(unittest.TestCase):
                 self.assertIn(opened(review), (BIG, LARGE_TEXT), "a new screen visit")
 
 
+def queue_line(t, cart, screen="menu", **fields):
+    """A window whose situation is people behind with a look back (3-1) and the session's cart quantity."""
+    inp = line(t, taps=0, screen=screen, cart_items=cart, **fields)
+    return replace(inp, situation={"name": QUEUE, "evidence": [], "confidence": "unknown", "tags": []})
+
+
+class RemainingStepsCartTests(unittest.TestCase):
+    """3-1's notice (and the encouragement line of its row) also goes once the session's cart quantity has grown since
+    it opened (the design's 장바구니가 나아가면 지움); the screen-forward withdrawal stays; the scope stays shut after it."""
+
+    def test_the_notice_goes_once_the_cart_has_grown_and_its_scope_stays_shut(self):
+        _, decisions = play(SessionState(), queue_line(10, 1), queue_line(11, 1), queue_line(12, 2), queue_line(13, 2),
+                            queue_line(14, 3), queue_line(15, 3, screen="review"))
+        self.assertEqual([(d.transition, d.support) for d in decisions],
+                         [("open", NOTICE), ("keep", NOTICE), ("withdraw", NOTICE), ("none", None), ("none", None),
+                          ("open", NOTICE)])
+        self.assertEqual((decisions[0].cues["cart_items"], decisions[2].reason), (1, "withdraw condition cart_progress"))
+        self.assertEqual(decisions[-1].execution["steps_left"], 1, "a new screen visit: a new tag scope, as today")
+
+    def test_a_cart_that_stays_shrinks_or_is_not_known_keeps_it(self):
+        for opened_with, later in ((2, (2, 1, None)), (None, (5,))):
+            with self.subTest(opened_with=opened_with):
+                _, decisions = play(SessionState(), queue_line(10, opened_with),
+                                    *(queue_line(11 + i, cart) for i, cart in enumerate(later)))
+                self.assertEqual([d.transition for d in decisions], ["open"] + ["keep"] * len(later))
+
+    def test_the_encouragement_line_goes_the_same_way(self):
+        params = replace(P, delay_notice_on=True)
+        state, transitions = SessionState(), []
+        for inp in (queue_line(10, 0), queue_line(11, 1)):
+            state, _ = tick(state, inp.t, params)
+            state, decision = apply(state, decide(inp, state, params))
+            transitions.append((decision.transition, decision.support))
+        self.assertEqual(transitions, [("open", DELAY), ("withdraw", DELAY)])
+
+    def test_a_screen_forward_still_withdraws_it_and_a_growing_cart_does_not_withdraw_4_2(self):
+        _, decisions = play(SessionState(), queue_line(10, 1), queue_line(11, 1, progress_segment=True))
+        self.assertEqual([d.transition for d in decisions], ["open", "withdraw"])
+        lost = {"options_open": True, "pause_s": P.lost_pause_s}
+        _, decisions = play(SessionState(), line(10, taps=0, cart_items=1, **lost), line(11, cart_items=2, **lost))
+        self.assertEqual([(d.transition, d.support) for d in decisions], [("open", HIGHLIGHT), ("keep", HIGHLIGHT)])
+
+
 LOST = ({"pause_s": P.lost_pause_s}, {"backs_recent": P.lost_back_min})   # what opens 4-2: a pause, a back
 
 
 class NextActionRowTests(unittest.TestCase):
-    """4-2 highlight_next_action: not on the menu while the options dialog is known closed (nothing chosen yet)."""
+    """4-2 highlight_next_action points at the next button: [담기] (cart-add) in the options dialog, [주문 확인]
+    (review-open) on the menu with the dialog closed and a cart, [주문하기] (order-submit) on the review screen; the
+    last two on a pause only. Not on the menu with the dialog known closed and the cart empty or unknown."""
 
+    def test_on_the_menu_with_the_options_dialog_known_closed_and_no_known_cart_4_2_stays_shut(self):
+        for cart in (None, 0):
+            for opening in LOST:
+                with self.subTest(cart=cart, opening=opening):
+                    _, (none,) = play(SessionState(), line(10, options_open=False, cart_items=cart, **opening))
+                    self.assertIsNone(opened(none))
+                    _, (asked,) = play(SessionState(), line(10, options_open=False, cart_items=cart,
+                                                            tags={APPROACH: True}, **opening))
+                    self.assertEqual(opened(asked), LARGE_TEXT)
+
+    def test_on_the_menu_with_the_options_dialog_known_closed_and_a_cart_a_pause_points_at_the_review_button(self):
+        for raised in (False, True):
+            with self.subTest(looking_around=raised):
+                pause = P.lost_pause_s_vision if raised else P.lost_pause_s
+                inp = line(10, taps=0, options_open=False, cart_items=1, pause_s=pause)
+                if raised:
+                    inp = replace(inp, situation={"name": AROUND, "evidence": [], "confidence": "unknown", "tags": []})
+                _, (shown,) = play(SessionState(), inp)
+                self.assertEqual((opened(shown), shown.rank, shown.execution["target_id"]),
+                                 (HIGHLIGHT, 7, "review-open"))
+                _, (short,) = play(SessionState(), replace(inp, pause_s=pause - 0.001))
+                self.assertIsNone(opened(short), "the pause bounds stay as they are")
+
+    def test_a_back_does_not_point_at_the_review_or_the_order_button(self):
+        back = {"backs_recent": P.lost_back_min}
+        _, (menu,) = play(SessionState(), line(10, options_open=False, cart_items=2, **back))
+        _, (review,) = play(SessionState(), line(10, screen="review", options_open=False, cart_items=2, **back))
+        self.assertEqual((opened(menu), opened(review)), (None, None),
+                         "just back from the review screen: not pointed at [주문 확인] at once, nor at [주문하기]")
 
     def test_with_the_options_dialog_open_on_the_menu_4_2_opens_on_the_add_button(self):
         for opening in LOST:
@@ -794,12 +877,23 @@ class NextActionRowTests(unittest.TestCase):
                 _, (shown,) = play(SessionState(), line(10, tags={APPROACH: True}, **opening))
                 self.assertEqual(opened(shown), LARGE_TEXT, "the 2-1 ask's rank 6 before 4-2's 7")
 
-    def test_on_the_review_screen_4_2_opens_on_the_decrease_buttons_as_before(self):
+    def test_on_the_review_screen_a_pause_points_at_the_order_button(self):
         for options_open in (False, None):
-            for opening in LOST:
-                with self.subTest(options_open=options_open, opening=opening):
-                    _, (shown,) = play(SessionState(), line(10, screen="review", options_open=options_open, **opening))
-                    self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "cart:*:decrease"))
+            for cart in (None, 0, 1):
+                with self.subTest(options_open=options_open, cart=cart):
+                    _, (shown,) = play(SessionState(), line(10, screen="review", options_open=options_open,
+                                                            cart_items=cart, pause_s=P.lost_pause_s))
+                    self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "order-submit"))
+
+    def test_a_kept_highlight_follows_the_screen_it_is_answered_on(self):
+        from app.modules.decision.rule_table import execution
+        menu = line(10, taps=0, options_open=False, cart_items=1, pause_s=P.lost_pause_s)
+        self.assertEqual(execution(HIGHLIGHT, menu)["target_id"], "review-open")
+        self.assertEqual(execution(HIGHLIGHT, replace(menu, options_open=True))["target_id"], "cart-add")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, cart_items=0))["target_id"], "an empty cart: none")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, cart_items=None))["target_id"], "a cart not known: none")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, options_open=None))["target_id"], "as before")
+        self.assertEqual(execution(HIGHLIGHT, replace(menu, screen="review"))["target_id"], "order-submit")
 
 
 def phone_line(t, measurable=True, name="none", status=True, tag=PHONE, taps=0, **fields):

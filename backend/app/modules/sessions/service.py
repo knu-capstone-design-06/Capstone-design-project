@@ -13,8 +13,10 @@ from app.modules.ordering.repository import OrderingRepository
 from app.modules.sessions.exceptions import SessionCompleted, SessionNotFound
 from app.modules.sessions.repository import SessionRepository
 from app.modules.sessions.schemas import (
-    FeatureWindowRequest, FeatureWindowResponse, InteractionPilot, PilotSettings, SceneSignalsPilot,
-    SessionCreateResponse, StateScores, SupportDecision, TouchFeatures, VisionWindowAccepted, VisionWindowRequest,
+    FeatureWindowRequest, FeatureWindowResponse, InteractionPilot, PilotSettings, PilotVisitIdle, PilotVoiceCommands,
+    SceneSignalsPilot,
+    SessionCreateResponse, StateScores, SupportDecision, SupportReactionRequest, TouchFeatures, VisionWindowAccepted,
+    VisionWindowRequest,
 )
 
 
@@ -72,11 +74,13 @@ def interaction_inputs(touch: TouchFeatures) -> dict:
 
     The demonstration mapping, read with DECISION_SEND_SUPPORT only; the team's touch contract decides the final
     definition. options_open as sent. pause_s as docs/Touch-Interaction-Contract-Proposal.md 4.3 proposes (the
-    paragraph after its table): since_last_input_excluding_system_busy_ms / 1000 only, which already leaves out the
-    order's loading/saving and voice processing/speaking time; None when it is missing (no fallback to the raw
-    since_last_input_ms or to dwell_ms); None while voice_phase is listening or microphone_active is true (the user is
-    speaking, which the corrected value does not leave out). {} when the block is absent or malformed: both inputs
-    stay None.
+    paragraph after its table): since_last_input_excluding_system_busy_ms / 1000, which already leaves out the
+    order's loading/saving and voice processing/speaking time; no fallback to the raw since_last_input_ms. One
+    exception to the proposal: when the customer made no input in the current screen visit (the page reports
+    since_last_input_ms null; it has no press to count from), the pause is the time spent in that visit (visit_pause_s),
+    so a customer who reached the review screen by a press of the menu visit and then does nothing still pauses there.
+    None while voice_phase is listening or microphone_active is true (the user is speaking, which the corrected value
+    does not leave out). {} when the block is absent or malformed: both inputs stay None.
     """
     if touch.interaction is None:
         return {}
@@ -87,7 +91,29 @@ def interaction_inputs(touch: TouchFeatures) -> dict:
     since_ms = block.since_last_input_excluding_system_busy_ms
     speaking = block.voice_phase == "listening" or block.microphone_active is True
     pause_s = None if speaking or since_ms is None else since_ms / 1000
+    if pause_s is None and not speaking and since_ms is None and block.options_open is not None:
+        pause_s = visit_pause_s(touch)
     return {"options_open": block.options_open, "pause_s": pause_s}
+
+
+def visit_pause_s(touch: TouchFeatures) -> float | None:
+    """The pause of a screen visit without input: touch.dwell_ms / 1000, the foreground time since the current screen
+    visit began, at the window end (frontend touchLogFeatures.ts: the pilot policy dwellMode 'foreground_visit' (:10)
+    sends visitMs (:117, :122), reset to 0 at each screen_enter (:89)). Only when the page reports since_last_input_ms
+    as null (no press in this visit; an older block without the key gives nothing), and with the voice and the order
+    both known not busy at the window end: the block gives their busy time over this window only, not over the visit,
+    so it cannot be taken out as the corrected value takes it out, and a busy kiosk is no customer pause. The caller
+    asks only with the options dialog's state known, so this pause never opens the 4-2 that points at nothing (the
+    dialog's state unknown). None otherwise (a block whose parts here are malformed included)."""
+    try:
+        idle = PilotVisitIdle.model_validate(touch.interaction)
+    except ValidationError:
+        return None
+    if "since_last_input_ms" not in idle.model_fields_set or idle.since_last_input_ms is not None:
+        return None
+    if idle.voice_busy is not False or idle.order_busy is not False:
+        return None
+    return touch.dwell_ms / 1000
 
 
 # The pilot block's settings as the rule-table supports they are (ui_settings key -> support; voice_enabled -> VOICE).
@@ -205,8 +231,10 @@ class SessionService:
                 # stay as they are.
                 pilot = {**interaction_inputs(window.touch), **scene_signal_inputs(window.touch),
                          "supports_on": settings_on(window.touch)} if self._send_support else {}
-                if self._send_support and window.touch.tap_count > 0:
-                    # 2-2 reads the session's own cart on a window with a press (no new field in the window).
+                if self._send_support:
+                    # The session's own cart (no new field in the window), read in every window: 2-2 reads it on a
+                    # window with a press or a voice input, 4-2 on the plain menu needs it in a window without a
+                    # press (a pause) to point at [주문 확인], and a 3-1 notice is withdrawn once it has grown.
                     pilot["cart_items"] = await run_in_threadpool(self._cart_items, session_id)
                 # Placed first, with no await before observe(), so the engine windows and the earlier presses are read
                 # on the timeline this window is placed on (a window that confirms a clock move has started the new

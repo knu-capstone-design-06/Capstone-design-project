@@ -1063,6 +1063,86 @@ test('1-1 말로 주문 카드의 대답은 backend에 알린다: [말로 주문
   }
 });
 
+test('1-1 질문으로 받아들인 말로 주문이 어떤 길로든 꺼지면(마이크 버튼·처음으로 창) 받아들임마다 한 번 revert를 알리고, 마이크 버튼으로 다시 켠 말로 주문은 알리지 않는다', async () => {
+  for (const off of ['toggle', 'restart']) {
+    const session = `voice-react-off-${off}`;
+    const { browser, page, errors, fixture } = await open(bootstrap(session));
+    try {
+      await answerFeatures(page, () => decided(session, 'voice_order'));
+      await askedAndListening(page);
+      await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+      await page.locator('[data-log-target="support-confirm:accept"]').click();
+      await askCard(page).waitFor({ state: 'hidden' });
+      const toggle = page.locator('[data-log-target="voice-mode-toggle"]');
+      if (off === 'toggle') await toggle.click();
+      else {
+        await page.locator('[data-log-target="order-restart"][data-armed="true"]').click();
+        await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+        await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'true');
+        await toggle.click();
+      }
+      await page.waitForFunction(() => document.querySelector('[data-log-target="voice-mode-toggle"]').getAttribute('aria-checked') === 'false');
+      const body = reaction => ({ path: `${session}/support-reactions`, decision_id: 'd0001', support: 'voice_order', reaction });
+      assert.deepEqual(await reactionsAtLeast(fixture, 2), [body('accept'), body('revert')], off);
+      // 마이크 버튼으로 다시 켜고 끈 말로 주문은 1-1 질문으로 받아들인 것이 아니므로 알리지 않습니다.
+      await toggle.click(); await toggle.click();
+      await page.waitForTimeout(500);
+      assert.equal(fixture.reactions.length, 2, `${off}: 받아들임마다 한 번`);
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  }
+});
+
+// 4-2 다음 동작 강조(시연 스위치, 묻지 않고 실행하는 결정): SupportDecision.target_id(cart-add, review-open, order-submit)입니다.
+const highlighted = (session, target, decisionId) => ({ session_id: session, ai_available: false, states: null, model_version: null,
+  support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder', name: 'highlight_next_action', decision_id: decisionId, target_id: target } });
+
+test('4-2 강조가 review-open이면 메뉴의 [주문 확인]에, order-submit이면 주문 확인의 [주문하기]에 고리를 두고 "아래 …를 눌러 주세요"를 함께 띄우며, 다음 누름에 함께 내린다', async () => {
+  const session = 'ring-next-button';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open(steps);
+  try {
+    let reply = highlighted(session, 'review-open', 'd0001');
+    await answerFeatures(page, () => reply);
+    await page.locator('[data-log-target="review-open"].hint-ring').waitFor();
+    const reviewLine = page.locator('.popup-place .cart-notice:not([hidden])').filter({ hasText: "아래 '주문 확인'을 눌러 주세요" });
+    await reviewLine.waitFor();
+    assert.equal(await page.locator('.hint-ring').count(), 1, '[주문 확인] 하나');
+    await screenshot(page, 'ring-review-open');
+    // 다음 누름(누름을 받는 조작이 없는 매장 이름 줄)에 고리와 한 줄이 함께 내려갑니다.
+    await page.locator('.header .store-name').click();
+    await reviewLine.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('.hint-ring').count(), 0);
+    reply = highlighted(session, 'order-submit', 'd0002');
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    await page.locator('[data-log-target="simulate-payment"].hint-ring').waitFor();
+    const submitLine = page.locator('.message-place .cart-notice:not([hidden])').filter({ hasText: "아래 '주문하기'를 눌러 주세요" });
+    await submitLine.waitFor();
+    assert.equal(await page.locator('.hint-ring').count(), 1, '[주문하기] 하나');
+    await screenshot(page, 'ring-order-submit');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('3-1 남은 단계 안내는 옵션 창이 열려 있는 동안 창 안 맨 위에도 보이고, 창을 닫으면 지금처럼 메뉴의 안내 자리에 보인다', async () => {
+  const session = 'steps-in-sheet';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    await page.route('**/api/v1/sessions/*/features', route => route.fulfill({ status: 200, contentType: 'application/json',
+      body: JSON.stringify({ session_id: session, ai_available: true, states: null, model_version: null, support: {
+        preset: 'step_guide', requires_confirmation: false, decided_by: 'rule_placeholder', name: 'remaining_steps_notice',
+        decision_id: 'd0001', steps_left: 2, target_id: 'cart_progress', message_id: 'steps_left_notice' } }) }));
+    await page.locator('[data-log-target="product:americano"]').click();
+    const inSheet = page.locator('dialog.option-sheet[open] .cart-notice:not([hidden])').filter({ hasText: '앞으로 2단계 남았어요' });
+    await inSheet.waitFor({ timeout: 15000 });
+    assert.match(await inSheet.innerText(), /천천히 하셔도 괜찮아요/);
+    await screenshot(page, 'steps-left-in-option-sheet');
+    await page.locator('[data-log-target="options-close"]').click();
+    await page.locator('.popup-place .cart-notice:not([hidden])').filter({ hasText: '앞으로 2단계 남았어요' }).waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('화면 도움이 가린 동안 backend가 붙잡은 크게 보기 묻기는, 그사이 손님이 낮은 화면을 켜면 창을 닫은 뒤에도 띄우지 않고, 낮은 화면을 끄면 띄운다', async () => {
   const session = 'mode-held-ask';
   const { browser, page, errors, fixture } = await open(bootstrap(session));

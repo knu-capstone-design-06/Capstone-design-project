@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import { answersStoppedStates, createDecisionReader, highlightHint, matchesLogTarget } from '../backendSupport.ts';
+import { answersStoppedStates, createDecisionReader, highlightHint, highlightLine, highlightTargets, highlightWaitsForVoice, matchesLogTarget, ringTargetReady } from '../backendSupport.ts';
 import { queueNoticeParts } from '../copy.ts';
 import type { TransmissionState } from '../touchFeatureTransport.ts';
 import { useNextTouch } from './useNextTouch.ts';
@@ -20,8 +20,10 @@ type Place = { sessionId: string; screen: string };
  * 2-2 새 손님: onRestart(OrderPage)가 "처음부터 주문할까요?" 창을 열었을 때만 그 결정 ID를 씁니다(이미 열려 있던 창도 연 것으로 침).
  * 열지 못했으면(다른 창이나 제안 카드) 같은 결정을 실은 다음 응답에서 다시 부릅니다.
  */
-export function useSupportDecision({ sessionId, screen, root, onRestart }: {
-  sessionId: string | null; screen: string; root: RefObject<HTMLElement | null>; onRestart?: () => boolean;
+export function useSupportDecision({ sessionId, screen, root, onRestart, voiceBusy = false }: {
+  sessionId: string | null; screen: string; root: RefObject<HTMLElement | null>; onRestart?: (decisionId: string) => boolean;
+  /** 말로 주문이 듣거나 읽는 중인지입니다. 그동안은 다음 동작 강조를 띄우지 않습니다(highlightWaitsForVoice). */
+  voiceBusy?: boolean;
 }) {
   const [read] = useState(createDecisionReader);
   const [highlight, setHighlight] = useState<(Place & { decisionId: string; targetId: string }) | null>(null);
@@ -60,18 +62,25 @@ export function useSupportDecision({ sessionId, screen, root, onRestart }: {
   useEffect(() => { endHighlight(); endNotice(); }, [sessionId, screen, endHighlight, endNotice]);
   useEffect(() => { setStatus(null); }, [sessionId]);
   useNextTouch(target !== null, root, endHighlight);
+  // 고리를 실제로 둔 대상이 있는지: 말풍선과 한 줄은 고리와 함께만 보입니다(그 동작을 지금 할 수 없으면 셋 다 띄우지 않음).
+  const [ringed, setRinged] = useState(false);
   useLayoutEffect(() => {
     const scope = root.current;
-    if (!target || !scope) return;
+    if (!target || !scope || highlightWaitsForVoice(target, voiceBusy)) { setRinged(false); return; }
     // 열린 창(dialog)이 있으면 그 안에서만 찾습니다. 창 뒤의 조작은 누를 수 없고, 누를 수 없는 조작에는 고리를 두지 않습니다.
     const area = scope.querySelector('dialog[open]') ?? scope;
+    // 대상 이름이 조작 이름과 다른 강조(order-submit → [주문하기] 등)는 highlightTargets가 조작 이름으로 바꿉니다.
+    const patterns = highlightTargets(target);
     const elements = [...area.querySelectorAll<HTMLElement>('[data-log-target]')].filter(element =>
-      matchesLogTarget(target, element.dataset.logTarget ?? '') && !element.closest('dialog:not([open])')
-      && !element.matches(':disabled') && element.getClientRects().length > 0);
+      patterns.some(pattern => matchesLogTarget(pattern, element.dataset.logTarget ?? '')) && !element.closest('dialog:not([open])')
+      && ringTargetReady({ disabled: element.matches(':disabled'), armed: element.dataset.armed }) && element.getClientRects().length > 0);
     for (const element of elements) element.classList.add('hint-ring');
+    setRinged(elements.length > 0);
     return () => { for (const element of elements) element.classList.remove('hint-ring'); };
   });
 
-  // 옵션 창의 [담기] 강조에 함께 띄우는 말풍선 문구: 고리와 같은 대상(target)을 따라 같은 때 사라집니다.
-  return { act, onTransportState, notice: noticeText, noticeParts: shownNotice ? shownNotice.parts : null, status, hint: highlightHint(target) };
+  // 옵션 창의 [담기] 강조에 함께 띄우는 말풍선 문구와 [주문 확인]·[주문하기] 강조에 함께 띄우는 한 줄(line): 고리와 같은 대상(target)을 따라
+  // 같은 때 사라집니다.
+  return { act, onTransportState, notice: noticeText, noticeParts: shownNotice ? shownNotice.parts : null, status, hint: ringed ? highlightHint(target) : null,
+    line: ringed ? highlightLine(target, screen) : null };
 }

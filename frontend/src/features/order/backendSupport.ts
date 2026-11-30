@@ -1,6 +1,6 @@
-import type { FeatureWindowResponse, SupportDecision } from '../../shared/api/types.ts';
-import { hintCopy, supportCopy } from './copy.ts';
-import type { Settings } from './model.ts';
+import type { FeatureWindowResponse, SupportDecision, SupportReactionRequest } from '../../shared/api/types.ts';
+import { highlightCopy, hintCopy, supportCopy } from './copy.ts';
+import type { AutomaticSettings, Settings } from './model.ts';
 
 export const supportSettings = {
   large_text: { key: 'largeText', question: '글씨를 크게 바꿀까요?', description: '메뉴와 안내 글씨를 크게 보여 드려요.' },
@@ -350,6 +350,27 @@ export function matchesLogTarget(pattern: string, id: string) {
 
 /** 강조가 옵션 창의 [담기]를 가리키면 담기 힌트와 같은 말풍선 문구를 함께 띄웁니다. 2-1 [화면 도움] 강조는 조용한 강조라 말풍선이 없습니다. */
 export const highlightHint = (target: string | null) => target === 'cart-add' ? hintCopy['option-add'] : null;
+
+/**
+ * 강조 대상(target_id)이 가리키는 조작의 data-log-target입니다(SupportDecision.target_id, name highlight_next_action). order-submit은 주문 확인의 [주문하기](simulate-payment),
+ * review-open은 메뉴의 [주문 확인](review-open, 장바구니 창이 열려 있으면 그 창의 [주문 확인] cart-sheet-review)입니다. 그 밖은
+ * target_id 그대로입니다(cart-add, support-toggle, 예전의 cart:*:decrease도 지금처럼 맞춤).
+ */
+export function highlightTargets(target: string): string[] {
+  return target === 'order-submit' ? ['simulate-payment'] : target === 'review-open' ? ['review-open', 'cart-sheet-review'] : [target];
+}
+/**
+ * 다음 동작 강조(옵션 창의 [담기], [주문 확인], [주문하기])는 그 동작을 지금 할 수 있는 동안만 띄웁니다: 말로 주문이 듣거나 읽는 동안에는
+ * 띄우지 않고, 그 상태가 끝난 뒤 backend가 결정을 아직 붙잡고 있으면 띄웁니다. 2-1 [화면 도움] 강조는 이 조건 밖입니다.
+ */
+export const highlightWaitsForVoice = (target: string | null, voiceBusy: boolean) =>
+  voiceBusy && (target === 'cart-add' || target === 'review-open' || target === 'order-submit');
+/** 강조할 조작을 지금 누를 수 있는지입니다: 비활성이 아니고 누름 보호 중(data-armed="false", 하단 주문 바 등)이 아님. */
+export const ringTargetReady = (element: { disabled: boolean; armed: string | undefined }) => !element.disabled && element.armed !== 'false';
+/** 강조가 [주문 확인](메뉴)이나 [주문하기](주문 확인)를 가리키면 고리와 함께 안내 자리에 띄우는 한 줄입니다(copy.ts의 highlightCopy). */
+export const highlightLine = (target: string | null, screen: string) =>
+  target === 'review-open' && screen === 'menu' ? highlightCopy['review-open']
+    : target === 'order-submit' && screen === 'review' ? highlightCopy['order-submit'] : null;
 
 /** 안내 자리에 남아 있는 3-1 안내입니다. stepsLeft가 null이면 격려 문장만 띄웁니다. */
 export type HeldNotice = { sessionId: string; decisionId: string; stepsLeft: number | null };

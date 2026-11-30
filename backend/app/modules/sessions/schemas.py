@@ -35,6 +35,19 @@ class InteractionPilot(BaseModel):
     microphone_active: StrictBool | None = None
 
 
+class PilotVisitIdle(BaseModel):
+    """The fields of touch.interaction the pause read when the customer made no input in the current screen visit
+    (sessions/service.visit_pause_s). since_last_input_ms: the time since the last press of the current screen visit,
+    null when there is none (frontend touchLogFeatures.ts: lastInput is reset at each screen_enter and set by a press of
+    that visit); voice_busy / order_busy: the voice (processing or speaking) or the order (loading or saving) busy at
+    the window end. Read apart from InteractionPilot, so a malformed one of these leaves the other readings as they are."""
+
+    schema_version: Literal["touch-interaction-pilot-v1"]
+    since_last_input_ms: Millis | None = None
+    voice_busy: StrictBool | None = None
+    order_busy: StrictBool | None = None
+
+
 class PilotUiSettings(BaseModel):
     """touch.interaction.ui_settings: the three screen settings the scene rows read (frontend Settings largeText,
     largeButton, lowScreen as the window builder sends them)."""
@@ -52,6 +65,8 @@ class PilotSettings(BaseModel):
     schema_version: Literal["touch-interaction-pilot-v1"]
     ui_settings: PilotUiSettings | None = None
     voice_enabled: StrictBool | None = None
+
+
 
 
 class SceneSignalsPilot(BaseModel):
@@ -183,7 +198,7 @@ class SupportDecision(BaseModel):
     # one when the table opens or replaces a support.
     decision_id: str | None = None
     steps_left: int | None = None    # screens left before the order ends
-    target_id: str | None = None     # what the support points at (cart-add, cart:*:decrease, cart_progress)
+    target_id: str | None = None     # what the support points at (cart-add, review-open, order-submit, cart_progress)
     message_id: str | None = None    # the notice text's id (steps_left_notice, delay_responsibility_notice)
 
     @model_serializer(mode="wrap")

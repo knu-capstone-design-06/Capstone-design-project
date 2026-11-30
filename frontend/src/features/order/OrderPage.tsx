@@ -268,7 +268,11 @@ export function OrderPage() {
   // 서버에 보내는 can_offer(canOfferSupport)는 그대로 거짓이라 backend는 그동안 1-1·1-2를 열지 않습니다.
   const enlargeInOptions = askOpenBesidesOptions && selected !== null;
   // 시연 스위치의 결정 중 묻지 않고 실행하는 것(강조·남은 단계 안내)은 제안 안내 바와 따로 받습니다.
-  const supportDecision = useSupportDecision({ sessionId, screen, root: touchLog.root, onRestart: openRestartForDecision });
+  // 이 세션에서 화면이 스스로 처리한 말(음성 API에 보내지 않은 말: 주문 확인으로, 주문하기, 메뉴로)의 ID입니다. /features의
+  // touch.interaction.voice_command_ids로 보내 backend가 음성 요청처럼 세게 합니다(말로만 주문하는 새 손님에게도 2-2를 묻도록). 목록은 늘기만 합니다.
+  const [voiceCommands, setVoiceCommands] = useState<{ sessionId: string | null; ids: string[] }>({ sessionId: null, ids: [] });
+  const supportDecision = useSupportDecision({ sessionId, screen, root: touchLog.root, onRestart: openRestartForDecision,
+    voiceBusy: voice.enabled && (voice.phase === 'listening' || voice.phase === 'speaking') });
   const backendSupport = useBackendSupport({
     sessionId, settings, transport: touchLog.transport, includeInteraction: touchPilotEnabled,
     contextKey: JSON.stringify([sessionId, screen, category, menuPaging, reviewPage, state.cart?.version, settings]),

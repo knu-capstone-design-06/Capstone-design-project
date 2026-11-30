@@ -81,7 +81,7 @@ class DecisionParams:
     tremor_miss_min_no_gaze: int  # 4-1: the raised criterion when the camera cannot tell the gaze
     lost_back_min: int           # 4-2: backs in the recent span
     lost_pause_s: float          # 4-2: pause after choosing, on a screen with steps left
-    lost_pause_s_vision: float   # 4-2: the lowered pause with looking_around or a gaze at the screen
+    lost_pause_s_vision: float   # 4-2: the lowered pause, with looking_around only (a gaze at the screen does not lower it)
     no_response_s: float         # an unanswered ask is withdrawn after this
     delay_notice_on: bool        # evaluation switch: 3-1 offers the encouragement line (delay_responsibility_notice) instead
     defer_option_on: bool        # evaluation switch: 3-1 may defer the big-button question
@@ -94,7 +94,7 @@ PILOT_PARAMS = DecisionParams(
     tremor_miss_min_no_gaze=3,   # [파일럿] starting value: one more than tremor_miss_min when the gaze is unknown
     lost_back_min=1,             # definition: tree table 3-가 4-2 '되돌아감이 한 번이라도 있음'
     lost_pause_s=8.0,            # [파일럿] starting value: 4-2 '고른 뒤 멈춤'
-    lost_pause_s_vision=4.0,     # [파일럿] starting value: the lowered pause with looking_around or a gaze
+    lost_pause_s_vision=4.0,     # [파일럿] starting value: the lowered pause with looking_around (not with a gaze)
     no_response_s=10.0,          # [파일럿] starting value: JP 0-6 '무응답은 policy의 시간'
     delay_notice_on=False,       # evaluation switch (decision list 2026-10-10 §14)
     defer_option_on=True,        # evaluation switch (JP 0-2)
@@ -137,6 +137,14 @@ class WindowInput:
     options_open: bool | None = None       # the options dialog is open at t
     cart_items: int | None = None          # items in the session's cart at t (its total quantity, the backend's own
                                            # cart; read under DECISION_SEND_SUPPORT for a window with a press); None = not read
+                                           # cart; read under DECISION_SEND_SUPPORT in every window: 2-2 on a press
+                                           # or a voice input, 4-2 on the plain menu, 3-1's withdrawal once it grew);
+                                           # None = not read
+    voice_inputs: int | None = None        # voice requests of the session the voice API accepted, and utterances the
+                                           # order screen handled itself (touch.interaction voice_command_ids), that
+                                           # no window has used yet (DECISION_SEND_SUPPORT; only a placed, measurable
+                                           # window uses them, and not while it leaves a pending 2-2 event for
+                                           # later); None = not read
     # The order screen's block touch.scene_signals, read under DECISION_SEND_SUPPORT: this window's own counts, and
     # zoom_attempt from the counts summed over the recent span like fixes_recent (service.recent_signals).
     fixes_segment: int | None = None       # presses in this window that fix the near miss before them

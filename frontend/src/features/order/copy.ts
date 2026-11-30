@@ -97,6 +97,15 @@ export const hintCopy = {
 export type HintKind = keyof typeof hintCopy;
 
 /**
+ * 4-2 다음 동작 강조가 하단 주문 바의 [주문 확인]·[주문하기]를 가리킬 때 고리와 함께 안내 자리에 띄우는 한 줄입니다.
+ * 옵션 창의 말풍선 "아래 '담기'를 눌러 주세요"와 같은 꼴로 버튼 이름만 바꿉니다.
+ */
+export const highlightCopy = {
+  'review-open': "아래 '주문 확인'을 눌러 주세요",
+  'order-submit': "아래 '주문하기'를 눌러 주세요",
+} as const;
+
+/**
  * 시연 스위치의 3-1 남은 단계 안내입니다(steps_left = 주문이 끝나기 전까지 남은 화면 수).
  * 문구는 주문 화면 디자인 명세의 힌트 문구 "앞으로 2단계 남았어요"에서 수만 바꿉니다.
  */
