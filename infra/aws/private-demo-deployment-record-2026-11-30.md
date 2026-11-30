@@ -30,3 +30,25 @@
 | 실제 마이크 시연 | 개발 PC 브라우저의 마이크로 같은 문장을 말하고, 장바구니에 담긴 상품을 화면에서 모의 주문으로 확정 | 음성 입력으로 1잔이 담기고 모의 주문 완료. 시연 시간 이후 Supabase에서 해당 상품·온도·수량의 모의 주문 1건과 같은 세션의 음성 장바구니 변경 기록 확인 |
 
 각 주문 검증에는 별도 테스트 세션을 사용했다. 마지막 실제 마이크 시연의 DB 대조는 시연 시간·상품·온도·수량과 음성 장바구니 변경 기록을 기준으로 했다.
+
+## EC2 부팅 시 자동 시작
+
+EC2에 `/etc/systemd/system/capstone-demo.service`를 등록했다. 이 서비스는 Docker와 네트워크 준비 뒤 `/opt/capstone-demo/start-demo.sh`를 실행한다. 스크립트는 `current-release`에 기록된 SHA를 읽어 해당 릴리스의 Compose 파일과 `release-images.yml`, `demo.env`를 사용한다. 이미 준비한 이미지로 세 서비스를 시작하고 Compose 상태 검사 완료를 기다린다.
+
+Session Manager 셸에서 서비스 및 프록시 상태를 확인한다.
+
+```bash
+sudo systemctl is-enabled capstone-demo.service
+sudo systemctl is-active capstone-demo.service
+sudo journalctl -b -u capstone-demo.service --no-pager -n 30
+curl -fsS http://127.0.0.1:8080/backend/health
+curl -fsS http://127.0.0.1:8080/backend/api/v1/connectivity
+```
+
+EC2 중지 전에 만든 주문을 기동 후 다시 대조하려면 [비공개 배포 절차의 DB 재전송 검증](private-demo-deployment.md#4-시연-검증)에 따라 테스트 세션과 최초 요청 본문·키를 유지한다. 개발 PC의 기존 SSM 터널이 종료되면 새로 연결한 뒤 `http://127.0.0.1:18080/`을 연다.
+
+## 후속 확인
+
+- Jev는 관련 기능이 병합된 버전을 배포한 뒤 검증한다. 현재 범위는 개발 PC에서의 터치·음성 주문이다. [PR #107](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/107) · [PR #112](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/112)
+- 음성 키 활성화 후에는 컨테이너 재생성과 실제 마이크 주문을 확인했다. 음성 활성 상태에서 EC2 전체를 다시 중지·시작하는 검증은 후속 항목이다.
+- [기준 배포 절차](private-demo-deployment.md#1-호스트-준비)는 암호화된 루트 디스크를 사용한다. 현재 시연 호스트의 30 GiB 볼륨은 암호화가 꺼져 있다. 암호화 전환은 새 암호화 볼륨을 준비해 교체하는 별도 작업으로 기록한다. [AWS EBS 암호화 안내](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-encryption.html)
