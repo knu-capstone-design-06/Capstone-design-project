@@ -211,7 +211,7 @@ class PressSpanOnTests(SwitchOn, SceneCase):
         send(1007.5, 1008.5)                                          # a press on the timeline before
         send(3007.5, 3008.5, taps=0, passed=2000.0)
         send(1006, 1007, taps=0)                                      # off that timeline: recorded only
-        paused = interaction_block(since_last_input_excluding_system_busy_ms=PILOT_PARAMS.lost_pause_s * 1000)
+        paused = interaction_block(since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
         response, record = send(1008, 1009, taps=0, interaction=paused)   # follows it: the new epoch starts here
         self.assertEqual((record.epoch, record.jev == STALE, record.inputs["pause_s"]),
                          (1, False, PILOT_PARAMS.lost_pause_s))
@@ -423,8 +423,9 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
         self.assertEqual(self.window(8, 10, taps=0, interaction=said("u1", "u2"))[1].inputs["voice_inputs"], 1)
         self.engine_tags(12)
         malformed = {**said(), "voice_command_ids": [3]}
-        self.assertEqual(self.window(10, 12, taps=0, interaction=malformed)[1].inputs["voice_inputs"], 0,
-                         "a malformed list is not read and fails nothing")
+        response = self.client.post(f"/api/v1/sessions/{self.session_id}/features",
+                                    json=touch_body(10, 12, taps=0, interaction=malformed))
+        self.assertEqual(response.status_code, 422, "a malformed list is refused: touch.interaction is validated (#106)")
 
     def test_a_window_that_arrived_before_a_voice_request_does_not_use_it(self):
         # Window A arrives and waits in analysis; meanwhile the next customer speaks; A ends with no change event pending
@@ -740,14 +741,13 @@ class SettingsOnTests(SwitchOn, SceneCase):
                                         interaction=settings_block(**setting))
                 self.assertEqual((record.inputs["fixes_recent"], record.decision["transition"]), (2, "none"))
 
-    def test_the_settings_map_to_the_rule_table_names_and_a_malformed_part_is_read_apart(self):
+    def test_the_settings_map_to_the_rule_table_names_and_a_malformed_block_is_refused(self):
         _, record = self.window(0, 2, interaction=settings_block(voice=True, low_screen=True, large_text=True,
                                                                   large_button=True))
         self.assertEqual(record.inputs["supports_on"], ("large_text", "large_button", "lower_screen", "voice_order"))
         bad = {**settings_block(options_open=True), "ui_settings": {"low_screen": "yes"}}
-        _, record = self.window(2, 4, interaction=bad)
-        self.assertEqual((record.inputs["supports_on"], record.inputs["options_open"]), (None, True),
-                         "settings not known; the options dialog still read")
+        response = self.client.post(f"/api/v1/sessions/{self.session_id}/features", json=touch_body(2, 4, interaction=bad))
+        self.assertEqual(response.status_code, 422, "a malformed ui_settings is refused: touch.interaction is validated (#106)")
         _, record = self.window(4, 6)
         self.assertIsNone(record.inputs["supports_on"], "no block: not known")
 

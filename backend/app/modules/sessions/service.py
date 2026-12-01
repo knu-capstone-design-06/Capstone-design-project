@@ -86,7 +86,7 @@ def interaction_inputs(touch: TouchFeatures) -> dict:
     if touch.interaction is None:
         return {}
     try:
-        block = InteractionPilot.model_validate(touch.interaction)
+        block = InteractionPilot.model_validate(touch.interaction.model_dump())
     except ValidationError:
         return {}
     since_ms = block.since_last_input_excluding_system_busy_ms
@@ -107,7 +107,7 @@ def visit_pause_s(touch: TouchFeatures) -> float | None:
     asks only with the options dialog's state known, so this pause never opens the 4-2 that points at nothing (the
     dialog's state unknown). None otherwise (a block whose parts here are malformed included)."""
     try:
-        idle = PilotVisitIdle.model_validate(touch.interaction)
+        idle = PilotVisitIdle.model_validate(touch.interaction.model_dump())
     except ValidationError:
         return None
     if "since_last_input_ms" not in idle.model_fields_set or idle.since_last_input_ms is not None:
@@ -129,7 +129,7 @@ def settings_on(touch: TouchFeatures) -> tuple | None:
     if touch.interaction is None:
         return None
     try:
-        block = PilotSettings.model_validate(touch.interaction)
+        block = PilotSettings.model_validate(touch.interaction.model_dump())
     except ValidationError:
         return None
     ui = block.ui_settings
@@ -149,7 +149,7 @@ def voice_command_ids(touch: TouchFeatures) -> frozenset[str]:
     if touch.interaction is None:
         return frozenset()
     try:
-        block = PilotVoiceCommands.model_validate(touch.interaction)
+        block = PilotVoiceCommands.model_validate(touch.interaction.model_dump())
     except ValidationError:
         return frozenset()
     return frozenset(VOICE_COMMAND_PREFIX + cid for cid in block.voice_command_ids or ())
@@ -249,7 +249,8 @@ class SessionService:
         if await run_in_threadpool(self._ordering.is_completed, session_id):
             raise SessionCompleted()
         request = AnalyzeRequest(
-            session_id=session_id, **window.model_dump(exclude_unset=True)
+            session_id=session_id,
+            **window.model_dump(exclude_unset=True, exclude={"touch": {"interaction"}}),
         )
         result = await ai.analyze(request)
         # An order may complete while the AI request is in flight.

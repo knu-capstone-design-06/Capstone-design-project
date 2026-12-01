@@ -1,12 +1,64 @@
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, Field, JsonValue, StrictBool, model_serializer, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_serializer, model_validator
 
 Count = Annotated[int, Field(strict=True, ge=0)]
 Score = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
 Name = Annotated[str, Field(min_length=1)]
 Seconds = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Millis = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+DistancePx = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+
+
+class TouchUiSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    large_text: StrictBool
+    large_button: StrictBool
+    simple_screen: StrictBool
+    step_guide: StrictBool
+    low_screen: StrictBool
+    high_contrast: StrictBool
+
+
+class TouchInteraction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["touch-interaction-pilot-v1"]
+    visit_id: Annotated[str, Field(strict=True, min_length=1)]
+    window_sequence: Count
+    outside_tap_ratio: Score | None
+    outside_nearest_distance_mean_px: DistancePx | None
+    outside_nearest_distance_sample_count: Count
+    pointer_cancel_count: Count
+    pointer_interrupted_count: Count
+    scroll_event_count: Count
+    category_change_count: Count
+    options_open_count: Count
+    options_close_count: Count
+    screen_transition_count: Count
+    screen_revisit_count: Count | None
+    cart_change_count: Count
+    selection_change_count: Count | None
+    ui_settings_change_count: Count
+    voice_state_change_count: Count
+    since_last_input_ms: Count | None
+    order_busy_ms: Count | None
+    options_open: StrictBool | None
+    order_busy: StrictBool
+    voice_enabled: StrictBool | None
+    microphone_active: StrictBool | None
+    voice_processing: StrictBool | None
+    voice_auto_off: Literal["silence", "idle"] | None
+    ui_settings: TouchUiSettings
+    voice_phase: Literal["idle", "listening", "processing", "speaking"] | None = None
+    voice_speaking: StrictBool | None = None
+    voice_busy: StrictBool | None = None
+    voice_busy_ms: Count | None = None
+    since_last_input_excluding_system_busy_ms: Count | None = None
+    # The utterances the order screen handled itself in this session without a voice API request (PilotVoiceCommands,
+    # read for 2-2 under DECISION_SEND_SUPPORT). Optional: absent or null means none.
+    voice_command_ids: list[Name] | None = None
 
 
 class TouchFeatures(BaseModel):
@@ -15,12 +67,10 @@ class TouchFeatures(BaseModel):
     repeat_tap_count: Count
     back_count: Count
     dwell_ms: Count
-    # The order screen's pilot block (frontend interactionFeatures.ts), not in the contract. Kept as sent, never
-    # validated here (a malformed block must not fail the window) and never forwarded (excluded from dumps, so the
-    # ai-engine request stays the contract's five counts). Read only with DECISION_SEND_SUPPORT (InteractionPilot).
-    interaction: Any = Field(default=None, exclude=True)
-    # The order screen's second pilot block (SceneSignalsPilot), handled like interaction: kept as sent, never
-    # validated here, never forwarded; read only with DECISION_SEND_SUPPORT.
+    interaction: TouchInteraction | None = None
+    # The order screen's scene block (SceneSignalsPilot), not in TouchInteraction: kept as sent, never validated
+    # here (a malformed block must not fail the window) and never forwarded (excluded from dumps, so the ai-engine
+    # request stays the contract's five counts). Read only with DECISION_SEND_SUPPORT.
     scene_signals: Any = Field(default=None, exclude=True)
 
 
@@ -240,3 +290,13 @@ class FeatureWindowResponse(BaseModel):
     states: StateScores | None = None
     model_version: str | None = None
     support: SupportDecision = Field(default_factory=SupportDecision)
+
+
+class FeatureValidationIssue(BaseModel):
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class FeatureValidationError(BaseModel):
+    detail: list[FeatureValidationIssue]

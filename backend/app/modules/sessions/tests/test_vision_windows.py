@@ -663,14 +663,14 @@ class SwitchOnTests(FeaturesAppCase):
         other = self.new_session()
         self.assertEqual(self.support(0, 2, session_id=other, backs=1, screen="review"), PLACEHOLDER_SUPPORT,
                          "a back on the review screen points at nothing")
-        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=PILOT_PARAMS.lost_pause_s * 1000)
+        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
         self.assertEqual(self.support(2, 4, session_id=other, screen="review", interaction=paused), {
             "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
             "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 1, "target_id": "order-submit"})
 
     def test_a_pause_on_the_menu_with_a_cart_answers_the_highlight_on_the_review_button(self):
         # The session's own cart is read in a window without a press (a pause): empty, no row; one item, [주문 확인].
-        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=PILOT_PARAMS.lost_pause_s * 1000)
+        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
         response, record = self.features(0, 2, interaction=paused)
         self.assertEqual((record.inputs["cart_items"], response.json()["support"]), (0, PLACEHOLDER_SUPPORT))
         added = self.client.post(f"/api/v1/sessions/{self.session_id}/cart/items", json={
@@ -839,7 +839,7 @@ class PilotBlockOnTests(PilotBlockCase):
         for name, gaze, pause_min in (("lost_pause_s, gaze away", False, PILOT_PARAMS.lost_pause_s),
                                       ("lost_pause_s, facing (a gaze no longer lowers it)", True, PILOT_PARAMS.lost_pause_s)):
             with self.subTest(name):
-                block = interaction_block(since_last_input_excluding_system_busy_ms=pause_min * 1000)
+                block = interaction_block(since_last_input_excluding_system_busy_ms=int(pause_min * 1000))
                 response, record, session_id = self.paused(block, gaze)
                 self.assertEqual((record.inputs["pause_s"], record.inputs["options_open"]), (pause_min, True))
                 self.assertEqual((record.decision["transition"], record.decision["support"]), ("open", HIGHLIGHT))
@@ -848,7 +848,7 @@ class PilotBlockOnTests(PilotBlockCase):
                 self.assertEqual(response.json()["support"], {
                     "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
                     "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 2, "target_id": "cart-add"})
-                below = interaction_block(since_last_input_excluding_system_busy_ms=pause_min * 1000 - 1)
+                below = interaction_block(since_last_input_excluding_system_busy_ms=int(pause_min * 1000) - 1)
                 _, record, _ = self.paused(below, gaze)
                 self.assertEqual(record.decision["transition"], "none", "one millisecond short of the table's pause")
 
@@ -880,7 +880,9 @@ class PilotBlockOnTests(PilotBlockCase):
                 self.assertEqual((record.inputs["pause_s"], record.decision["support"]),
                                  (PILOT_PARAMS.lost_pause_s, HIGHLIGHT))
 
-    def test_a_malformed_block_is_not_read_and_the_window_is_still_answered(self):
+    def test_a_malformed_block_is_refused_and_records_nothing(self):
+        # touch.interaction is the contract's TouchInteraction (#106): a block that fails it is a 422 and the window is
+        # not judged.
         malformed = {
             "not an object": "oops", "a list": [1, 2], "no schema_version": {"options_open": True},
             "another schema": interaction_block(schema_version="touch-interaction-pilot-v2"),
@@ -892,9 +894,11 @@ class PilotBlockOnTests(PilotBlockCase):
         }
         for name, block in malformed.items():
             with self.subTest(name):
-                response, record, _ = self.paused(block)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual((record.inputs["pause_s"], record.inputs["options_open"]), (None, None))
+                session_id = self.new_session()
+                response = self.client.post(f"/api/v1/sessions/{session_id}/features",
+                                            json=touch_body(2, 4, taps=0, interaction=block))
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(self.repository.windows(session_id), [])
 
     def test_the_block_never_reaches_ai_engine(self):
         self.paused(interaction_block())
@@ -963,8 +967,9 @@ class VisitPauseTests(PilotBlockCase):
         self.engine(4, "unknown", gaze=False, session_id=session_id)
         body = touch_body(2, 4, taps=0, screen="review", interaction=older)
         body["touch"]["dwell_ms"] = dwell
-        self.client.post(f"/api/v1/sessions/{session_id}/features", json=body)
-        self.assertIsNone(self.repository.windows(session_id)[-1].inputs["pause_s"], "a block without the key: no visit pause")
+        response = self.client.post(f"/api/v1/sessions/{session_id}/features", json=body)
+        self.assertEqual(response.status_code, 422, "a block without since_last_input_ms is refused (TouchInteraction, #106)")
+        self.assertEqual(self.repository.windows(session_id), [])
 
     def test_a_visit_with_input_keeps_the_corrected_pause_and_the_options_dialog_case_is_unchanged(self):
         long_visit = int(PILOT_PARAMS.lost_pause_s * 1000) * 2
@@ -973,7 +978,7 @@ class VisitPauseTests(PilotBlockCase):
         self.assertEqual((record.inputs["pause_s"], response.json()["support"]), (1.0, PLACEHOLDER_SUPPORT),
                          "a press in the visit: the corrected value, not the visit's time")
         response, _ = self.visit(2, 4, long_visit, session_id=self.new_session(), options_open=True,
-                                 since_last_input_excluding_system_busy_ms=PILOT_PARAMS.lost_pause_s * 1000)
+                                 since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
         self.assertEqual(self.target(response), (HIGHLIGHT, "cart-add"))
 
 
