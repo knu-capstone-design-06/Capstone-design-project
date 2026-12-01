@@ -83,21 +83,40 @@ Stick at the start (stick readers given, --aid-stick-model with --aid-stick-fram
 default): every row for which add_row makes the main user's crop is read by each stick file (one person-crop reader
 per file, app/inference/aid_confirm.py) on the reader thread (live, the read-ahead pool) or in place (replay, no pool).
 A row is a stick frame when any file's stick value max(P(crutch), P(cane)) lies above STICK_P. Wheelchair first, at
-row level: the first row of a main user that the detector itself reads as a wheelchair (aid_head_class wheelchair,
-aid_head_score above aid_head_min, the read-ahead's row test) clears that user's count and stops the stick files for
-that user; only rows before it count (on the measured clips of wheelchair users the readers' stick rows all came
-after that row). The stick frames are counted per main user: a stretch started by a counted change of main user
-starts a new count, and so does a new session, except that a new session carries the count of the stretch before it
-when that stretch was the walk-in (rows before the first known
-session, or a stretch started by a counted change of main user): the walk-in before the first press is the same
-user's. In check_start, before the start judgment, a window of the stretch's session that ends in the stretch, whose
-answer is not true after the wheelchair check, that has rows and a main user (its unknown reason not no_frames or
-no_main_user_box) and whose user has at least N stick frames answers aid_use true with the class cane (evidence
-aid_head@<frame> aid_class cane, the form the backend reads); its record's aid_confirm carries stick true,
-stick_frames and stick_min. From then on every such window of the same user answers so without reading (the stick
-files stop for that user), and the stretch counts as one with an aid. A user with a window the reader agreed is a
-wheelchair never gets the stick answer, and the stick files stop for that user. In live the check first waits for the
-stick reads of the rows up to the window's end. A stick reader error is logged once per run; the row is no stick frame.
+row level: the first row of a main user not answered yet that the detector itself reads as a wheelchair
+(aid_head_class wheelchair, aid_head_score above aid_head_min, the read-ahead's row test) stops the stick files for
+that user and clears the count the summary keeps; only rows before it count (on the measured clips of wheelchair users
+the readers' stick rows all came after that row): a window that ends before that row is judged by the user's stick
+frames up to its own end (reads of earlier rows that finish later still count), and a window that ends at or after
+it gets no stick answer while the user is not answered. A user answered already stays cane: the stick files have
+stopped for that user and a later wheelchair row is not tested. A user is answered only by a window that ends before
+its first wheelchair row, so with windows judged in increasing end-time order (as both runners do) how far the frame
+reading has gone does not change a window's answer. Counting by time has this consequence: when a window has the N
+stick frames and a detector wheelchair row follows inside the next window, the earlier window now answers cane in
+every reading order (before, a frame thread that was ahead withheld it), and the user then stays cane.
+The stick frames are counted per main user: a stretch started by a counted change of main user
+starts a new count, and so does a new session, except that a new session carries the key (and count) of the stretch
+before it when that stretch was the walk-in (rows before the first known
+session, or a stretch started by a counted change of main user) and the key's latest main-user head-box observation
+(row_change) lies no further back than stick_gap_s (the engine's track_max_gap_s, after which a head track ends)
+before the session's start, the difference rounded to the rows' four decimals (t_s); further back, the session starts
+a new count. Before the first session a counted change of main
+user (row_change's test; no stretch starts there) starts a new count too. So the first session inherits a count only
+from a user seen as main user within the bound before it starts. A change the engine does not count (reacquired,
+stitched, previous user not settled) keeps the key, so a person it takes for the same user refreshes that key's latest
+observation and shares its count. In check_start, before the start judgment, a window of the stretch's session that
+ends in the stretch, whose answer is not true after the wheelchair check, that has rows and a main user (its unknown
+reason not no_frames or no_main_user_box) and whose user has at least N stick frames at or before the window's end
+answers aid_use true with the class cane (evidence aid_head@<frame> aid_class cane, the form the backend reads); its
+record's aid_confirm carries stick true, stick_frames (that count) and stick_min. From then on every such window of
+the same user answers so without reading (the stick files stop for that user), and the stretch counts as one with an
+aid. A user with a window the reader agreed is a wheelchair never gets the stick answer, and the stick files stop for
+that user. In live the check first waits for the stick reads of the rows up to the window's end; stick frames of
+later rows the reader thread has read meanwhile do not count for the window, so its count is the same however far the
+reads have gone. A window that ended just before a new session or a counted change of main user and is judged after
+the frame thread has passed that point gets no stick answer (check_start judges by the stretch the frame thread is in
+then): it withholds an answer for a customer who has left and never gives a later customer's count to that window. A
+stick reader error is logged once per run; the row is no stick frame.
 """
 from __future__ import annotations
 
@@ -152,17 +171,26 @@ class AidConfirm:
 
     def __init__(self, reader, cut: float, keep_s: float, hold: bool = False, hold_user: bool = False, log=None,
                  start_only: bool = False, stick=None, stick_min: int | None = None,
-                 stick_row_min: float | None = None):
+                 stick_row_min: float | None = None, stick_gap_s: float | None = None):
         self.reader, self.cut, self.keep_s = reader, float(cut), float(keep_s)
         self.stick = list(stick) if stick else None   # stick at the start: one reader per file (module docstring)
         self.stick_min = None if stick_min is None else int(stick_min)
         self.stick_row_min = stick_row_min    # stick: aid_head_min, the detector's wheelchair row test
-        self.stick_key = {0: 0}               # stick, frame thread: stretch -> the user whose count it adds to
+        self.stick_gap_s = stick_gap_s        # stick: track_max_gap_s, a session's carry bound (None: no bound)
+        self.stick_key = {0: 0}               # stick, frame thread: stretch -> the user whose count it adds to (its
+                                              # own number or a carried key; before the first session each counted
+                                              # change gives stretch 0 the next key -1, -2, ...: row_change)
         self.stick_kind = {0: "walk_in"}      # stick, frame thread: stretch -> how it started
-        self.stick_counts = {}                # stick: user -> stick frames
+        self.stick_seen = {}                  # stick, frame thread: user -> its last row time as main user
+        self.stick_counts = {}                # stick: user -> stick frames kept (0 from a wheelchair row before its
+                                              # answer)
+        self.stick_user_times = {}            # stick: user -> row times of its stick frames (a window counts the ones
+                                              # up to its end)
+        self.stick_wheel_t = {}               # stick: user -> time of its first detector wheelchair row before its
+                                              # answer
         self.stick_answered = set()           # stick: users answered cane
         self.stick_wheelchair = set()         # stick: users with a confirmed wheelchair window
-        self.stick_pending = []               # stick, live: (row time, Future) of reads not waited for yet
+        self.stick_pending = []               # stick, live: (row time, Future) of reads not waited for yet (lock)
         self.stick_times = []                 # stick: row times of the stick frames (summary)
         self.stick_reads = 0                  # stick: crops read (all files of a row = one)
         self.stick_errors = 0                 # stick: rows whose read raised
@@ -217,7 +245,10 @@ class AidConfirm:
             self.pool.shutdown(wait=True)
 
     def summary(self) -> dict:
-        """The step's counts and the reader's call time (meta.json 'aid_confirm')."""
+        """The step's counts and the reader's call time (meta.json 'aid_confirm'). stick: stick_frames and
+        stick_frame_t are the stick frames read in the run, rows after the last window included; per_user is the count
+        each user key (stick_key) keeps, 0 for a user whose detector wheelchair row came before its answer; a window's
+        own count is its record's stick_frames."""
         ms = sorted(getattr(self.reader, "ms", []))
         waited = sorted(self.waited)
         start = ({"start_only": True, "sessions_off": self.sessions_off, "windows_start_off": self.start_off_windows,
@@ -296,20 +327,22 @@ class AidConfirm:
     def _stick_row(self, row: dict, t: float, box) -> None:
         """add_row, frame thread: the row's wheelchair test and its stick read (queued on the pool, or in place)."""
         key = self.stick_key.get(self.stretch, self.stretch)
-        if key in self.stick_answered or key in self.stick_wheelchair:
-            return
+        if key in self.stick_answered or key in self.stick_wheelchair or key in self.stick_wheel_t:
+            return                            # an answered user's later wheelchair row is not tested
         score = row.get("aid_head_score")
         if (row.get("aid_head_class") == WHEELCHAIR and score is not None and self.stick_row_min is not None
                 and float(score) > self.stick_row_min):
-            with self.lock:                   # wheelchair first: the user's count is cleared and stays so
-                self.stick_wheelchair.add(key)
+            with self.lock:                   # wheelchair first (a user not answered): no stick answer from this row
+                self.stick_wheel_t[key] = t   # on; the kept count is cleared and stays so
                 self.stick_counts[key] = 0
             return
         if box is None:
             return
         image = self.images[int(row["frame_idx"])][1]
         if self.pool is not None:
-            self.stick_pending.append((t, self.pool.submit(self._stick_read, key, t, image)))
+            future = self.pool.submit(self._stick_read, key, t, image)
+            with self.lock:                   # _stick_answer takes the list under the same lock
+                self.stick_pending.append((t, future))
         else:
             self._stick_read(key, t, image)
 
@@ -333,7 +366,9 @@ class AidConfirm:
         with self.lock:
             self.stick_reads += 1
             if any(v > STICK_P for v in values) and key not in self.stick_wheelchair:
-                self.stick_counts[key] = self.stick_counts.get(key, 0) + 1
+                if key not in self.stick_wheel_t:   # a read that ends after the wheelchair row counts for windows only
+                    self.stick_counts[key] = self.stick_counts.get(key, 0) + 1
+                self.stick_user_times.setdefault(key, []).append(t)
                 self.stick_times.append(t)
 
     def _stick_answer(self, tag: dict, record, rows: list, t_end: float, stretch: int):
@@ -346,14 +381,20 @@ class AidConfirm:
             return None
         if tag["status"] == "unknown" and tag["unknown_reason"] in ("no_frames", "no_main_user_box"):
             return None
-        if key not in self.stick_answered:
-            pending, self.stick_pending = self.stick_pending, []
-            for t, future in pending:         # live: the reads of the rows up to the window's end
-                if t <= t_end:
-                    future.result()
-                else:
-                    self.stick_pending.append((t, future))
-            if self.stick_counts.get(key, 0) < self.stick_min:
+        answered = key in self.stick_answered
+        if not answered:
+            with self.lock:                   # _stick_row queues under the same lock: no queued read is missed
+                due = [future for t, future in self.stick_pending if t <= t_end]
+                self.stick_pending = [(t, future) for t, future in self.stick_pending if t > t_end]
+            for future in due:                # live: the reads of the rows up to the window's end (outside the lock,
+                future.result()               # which _stick_read takes)
+        with self.lock:                       # the user's stick frames up to the window's end, not later ones
+            frames = sum(1 for t in self.stick_user_times.get(key, ()) if t <= t_end)
+            wheel = self.stick_wheel_t.get(key)
+        if not answered:
+            if wheel is not None and t_end >= wheel:   # from the user's first detector wheelchair row: no stick answer
+                return None
+            if frames < self.stick_min:
                 return None
             self.stick_answered.add(key)
         inside = [r for r in rows if float(r["t_s"]) <= t_end]
@@ -362,7 +403,7 @@ class AidConfirm:
                    evidence=[{"event_id": f"aid_head@{'' if last is None else last['frame_idx']}", "obs": "aid_class",
                               "value": STICK_CLASS, "t": t_end if last is None else float(last["t_s"])}])
         self.stick_windows += 1
-        return {**(record or {"confirmed": None}), "stick": True, "stick_frames": self.stick_counts.get(key, 0),
+        return {**(record or {"confirmed": None}), "stick": True, "stick_frames": frames,
                 "stick_min": self.stick_min}
 
     def snapshot(self, rows: list) -> dict:
@@ -511,7 +552,8 @@ class AidConfirm:
     def new_start(self, t: float, session: str, kind: str = "session") -> None:
         """FrameChain, frame thread: a new stretch starts at row time t (kind session: a new session; user: a counted
         change of main user); an off stretch it ends keeps its windows up to t. With the stick files a new session
-        keeps the walk-in's count (module docstring, 'Stick at the start')."""
+        keeps the walk-in's key when that key was seen as main user within stick_gap_s before t (module docstring,
+        'Stick at the start')."""
         if not self.start_only:
             return
         with self.start_lock:
@@ -520,17 +562,29 @@ class AidConfirm:
             prev = self.stretch
             self.stretch += 1
             if self.stick is not None:
-                walk_in = kind == "session" and self.stick_kind.get(prev) in ("walk_in", "user")
-                self.stick_key[self.stretch] = self.stick_key.get(prev, prev) if walk_in else self.stretch
+                key = self.stick_key.get(prev, prev)
+                seen = self.stick_seen.get(key)   # the key's latest main-user head-box row (module docstring)
+                gap = None if seen is None else round(t - seen, 4)   # at the row clock's precision (t_s, 4 decimals)
+                walk_in = (kind == "session" and self.stick_kind.get(prev) in ("walk_in", "user")
+                           and (self.stick_gap_s is None or (gap is not None and gap <= self.stick_gap_s)))
+                self.stick_key[self.stretch] = key if walk_in else self.stretch
                 self.stick_kind[self.stretch] = kind
             self.start_from = (t, session, self.stretch)
 
     def row_change(self, row: dict, session: str | None) -> None:
         """FrameChain, frame thread, after the row's change columns: a change of main user that events.user_since
-        counts starts a new stretch at that row."""
-        if (self.start_only and session is not None and not _blank(row.get("main_user_prev_track"))
-                and new_user(_change_obs(row))):
-            self.new_start(float(row["t_s"]), session, "user")
+        counts starts a new stretch at that row; before the first session (session None) it starts no stretch and,
+        with the stick files, gives the walk-in a new stick count. With the stick files a row with the main user's head
+        box is the latest main-user observation of the current key (module docstring, 'Stick at the start')."""
+        if (self.start_only and (session is not None or self.stick is not None)
+                and not _blank(row.get("main_user_prev_track")) and new_user(_change_obs(row))):
+            if session is not None:
+                self.new_start(float(row["t_s"]), session, "user")
+            else:
+                with self.start_lock:         # stretch 0's next user: walk-in keys 0, -1, -2, ... (stretches 1, 2, ...)
+                    self.stick_key[0] -= 1
+        if self.start_only and self.stick is not None and row.get("primary_box") is not None:
+            self.stick_seen[self.stick_key.get(self.stretch, self.stretch)] = float(row["t_s"])
 
     def start_skip(self) -> bool:
         """FrameChain, frame thread: whether the current stretch is switched off (the row's detector is not run)."""

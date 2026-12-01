@@ -268,7 +268,8 @@ def load_aid_confirm(paths, cut: float, bundle, threads: int, log, hold: bool = 
                                  f"{reader.size_hw} (one crop serves both)")
     step = AidConfirm(reader, cut, history_s(bundle) + bundle.chain.segment_s, hold, hold_user, log=log,
                       start_only=start_only, stick=stick, stick_min=stick_frames if stick else None,
-                      stick_row_min=bundle.chain.aid_head_min if stick else None)
+                      stick_row_min=bundle.chain.aid_head_min if stick else None,
+                      stick_gap_s=bundle.chain.track_max_gap_s if stick else None)
     if stick:
         log(f"지팡이 시작 판단 켬(--aid-stick-model): 파일 {len(stick)}개. 주 사용자의 사람 crop을 줄마다 읽어 어느 "
             f"파일이든 max(P(crutch), P(cane))가 0.5를 넘으면 지팡이 줄로 세고, 지팡이 줄이 {stick_frames}개 이상인 "

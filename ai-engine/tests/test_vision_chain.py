@@ -6397,21 +6397,24 @@ class AidConfirmTests(unittest.TestCase):
                 return np.array([0.2, 0.1, 0.7, 0.0, 0.0])
             return np.array([0.4, 0.3, 0.3, 0.0, 0.0])
 
-    def stick_step(self, marks, n_min=2):
+    def stick_step(self, marks, n_min=2, gap=None):
+        """gap = stick_gap_s (the runners give track_max_gap_s; None: a session carries without the in-view test)."""
         from app.modules.vision.aid_confirm import AidConfirm
         stick = self.StickReader(marks)
         step = AidConfirm(self.BoxReader(by_frame=True), 0.5, 100.0, start_only=True, stick=[stick], stick_min=n_min,
-                          stick_row_min=0.5)
+                          stick_row_min=0.5, stick_gap_s=gap)
         return step, stick
 
     def feed(self, step, ks, wheel=()):
-        """add_row for the rows k (time k / 10 s, the main user's head box, frame value k); the rows in wheel are read
-        by the detector as a wheelchair above the cut."""
+        """row_change and add_row, as FrameChain calls them, for the rows k (time k / 10 s, the main user's head box,
+        frame value k, no change of main user); the rows in wheel are read by the detector as a wheelchair above the
+        cut."""
         import numpy as np
         for k in ks:
             img = np.full((10, 10, 3), k % 256, np.uint8)
             row = {"frame_idx": k, "t_s": round(k * DT, 6), "primary_box": (0.4, 0.2, 0.6, 0.4),
                    "aid_head_class": "wheelchair" if k in wheel else None, "aid_head_score": 0.9 if k in wheel else 0.0}
+            step.row_change(row, None)
             step.add_row(row, img, self.aids(img))
 
     def stick_check(self, step, t_end, press=3.0, out=None):
@@ -6502,6 +6505,268 @@ class AidConfirmTests(unittest.TestCase):
             self.feed(step, range(10, 91))
             tag, _ = self.stick_check(step, 9.0)
             self.assertEqual(tag["status"] is True, carried, first)
+
+    def test_stick_counts_only_the_rows_up_to_the_windows_end(self):
+        """The same user, stick rows at 1.0 s and 9.5 s with N = 2, or at 9.5 s only with N = 1 (the demonstration's
+        minimum). The 9.0 s window answers no stick both when the rows were read up to 9.0 s and when they were read
+        on to 9.5 s before it was judged, in place (replay) and on the reader thread with those reads done (live
+        read-ahead): a window counts only the stick rows up to its end. The 9.5 s window answers cane with all the
+        stick rows in every order; the run's summary keeps them."""
+        for n_min, marks, times in ((2, {10, 95}, [1.0, 9.5]), (1, {95}, [9.5])):
+            for readahead in (False, True):
+                for read_to in (90, 95):
+                    case = (n_min, readahead, read_to)
+                    step, _ = self.stick_step(marks, n_min)
+                    self.addCleanup(step.stop_readahead)
+                    if readahead:
+                        step.start_readahead(0.5, sit_params().window_s)
+                    step.new_start(0.0, "s1")
+                    self.feed(step, range(read_to + 1))
+                    for _, future in list(step.stick_pending):
+                        future.result()                      # the reader thread has read every row fed so far
+                    tag, rec = self.stick_check(step, 9.0, press=None)
+                    self.assertEqual((tag["status"], rec), (False, None), case)
+                    self.feed(step, range(read_to + 1, 96))
+                    tag, rec = self.stick_check(step, 9.5, press=None)
+                    self.assertIs(tag["status"], True, case)
+                    self.assertEqual(tag["evidence"], [{"event_id": "aid_head@95", "obs": "aid_class",
+                                                        "value": "cane", "t": 9.5}], case)
+                    self.assertEqual(rec, {"confirmed": None, "stick": True, "stick_frames": len(times),
+                                           "stick_min": n_min}, case)
+                    s = step.summary()["stick"]
+                    self.assertEqual((s["stick_frames"], s["stick_frame_t"], s["per_user"]),
+                                     (len(times), times, {"0": len(times)}), case)
+
+    def test_stick_read_queued_while_a_window_takes_the_pending_reads_is_kept(self):
+        """Live read-ahead, stick rows at 1.0 s and 9.1 s, N = 2. The frame thread queues the read of the 9.1 s row
+        while the judge takes the reads the 9.0 s window waits for (the reader thread's submit is held until the judge
+        has returned): that read stays queued. Its read is then held on the reader thread, and the 9.1 s window waits
+        for it and counts it: cane with stick_frames 2."""
+        import threading
+        step, _ = self.stick_step({10, 91})
+        inside, judged, read = threading.Event(), threading.Event(), threading.Event()
+
+        class Gated(self.StickReader):
+            def probs(self, image):
+                if int(image[0, 0, 0]) == 91:
+                    read.wait(10)                                # the 9.1 s row's read waits for the gate
+                return super().probs(image)
+        step.stick = [Gated({10, 91})]
+        step.start_readahead(0.5, sit_params().window_s)
+        pool = step.pool
+        self.addCleanup(pool.shutdown)
+        self.addCleanup(read.set)                                # runs first: no read is left waiting
+        step.new_start(0.0, "s1")
+        self.feed(step, range(91))
+
+        class Held:
+            def submit(self, *args):
+                inside.set()
+                judged.wait(10)
+                return pool.submit(*args)
+        step.pool = Held()
+        frame = threading.Thread(target=self.feed, args=(step, [91]))
+        frame.start()
+        try:
+            self.assertTrue(inside.wait(10))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+        finally:
+            judged.set()
+            frame.join(10)
+        self.assertFalse(frame.is_alive())
+        step.pool = pool
+        self.assertEqual((tag["status"], rec), (False, None))
+        (t, future), = step.stick_pending
+        self.assertEqual((t, future.done()), (9.1, False))
+        threading.Timer(0.2, read.set).start()                   # opens while the 9.1 s window waits
+        tag, rec = self.stick_check(step, 9.1, press=None)
+        self.assertTrue(future.done())
+        self.assertIs(tag["status"], True)
+        self.assertEqual(rec, {"confirmed": None, "stick": True, "stick_frames": 2, "stick_min": 2})
+
+    def test_stick_wheelchair_row_vetoes_the_later_windows_of_a_user_not_answered_yet(self):
+        """A stick row at 9.0 s and the user's first detector wheelchair row at 9.1 s, in three orders: the judge
+        handles the 9.0 s window before the frame thread reaches the wheelchair row, after it, or after it with the
+        9.0 s row's read finishing only then (live read-ahead). N = 1: the 9.0 s window answers cane, and the answered
+        user stays cane at 10.0 s in every order (judged first, the answered user's wheelchair row is not tested;
+        reached first, it sets the time, and the 9.0 s window ends before it). N = 2: 9.0 s false and 10.0 s no stick
+        answer in every order, also with a second stick row at 9.1 s and the wheelchair row at 9.2 s, where two stick
+        rows lie before the wheelchair row and the veto alone withholds the answer."""
+        import threading
+        cane = (True, {"confirmed": None, "stick": True, "stick_frames": 1, "stick_min": 1})
+        none = (False, None)
+        for n_min, marks, wheel, at_9, at_10 in ((1, {90}, 91, cane, cane), (2, {90}, 91, none, none),
+                                                 (2, {90, 91}, 92, none, none)):
+            for order in ("judge_first", "rows_first", "late_read"):
+                case = (n_min, wheel, order)
+                step, _ = self.stick_step(marks, n_min=n_min)
+                read = threading.Event()
+                if order == "late_read":
+                    class Gated(self.StickReader):
+                        def probs(self, image):
+                            if int(image[0, 0, 0]) == 90:
+                                read.wait(10)                    # the 9.0 s row's read ends after the wheelchair row
+                            return super().probs(image)
+                    step.stick = [Gated(marks)]
+                    step.start_readahead(0.5, sit_params().window_s)
+                    self.addCleanup(step.stop_readahead)
+                    self.addCleanup(read.set)
+                step.new_start(0.0, "s1")
+                self.feed(step, range(91 if order == "judge_first" else 101), wheel={wheel})
+                read.set()
+                tag, rec = self.stick_check(step, 9.0, press=None)
+                self.assertEqual((tag["status"], rec), at_9, case)
+                if order == "judge_first":
+                    self.feed(step, range(91, 101), wheel={wheel})
+                tag, rec = self.stick_check(step, 10.0, press=None)
+                self.assertEqual((tag["status"], rec), at_10, case)
+                tested = not (n_min == 1 and order == "judge_first")    # an answered user's row is not tested
+                s = step.summary()["stick"]
+                self.assertEqual((step.stick_wheel_t, s["per_user"], s["stick_frame_t"]),
+                                 ({0: round(wheel * DT, 6)} if tested else {}, {"0": 0 if tested else 1},
+                                  sorted(round(k * DT, 6) for k in marks)), case)
+
+    def test_stick_count_starts_again_at_a_change_of_user_before_the_first_session(self):
+        """With the runners' bound: before the first session a counted change of main user starts a new count, and no
+        stretch. User A (rows to 2 s) has stick rows, user B (from 2 s) has none, then the first session from 3 s: B's
+        window gives no cane. A's detector wheelchair row stops A's count only: B's own stick rows answer cane.
+        Without the change (one user walking in) the walk-in's stick rows carry into the session. Two counted changes
+        (A, B from 2 s, C from 2.5 s) give the keys -1 and -2, and the session answers by C's rows only. A change the
+        engine does not count changes nothing."""
+        from app.modules.vision.params import PilotParams
+        gap = PilotParams().track_max_gap_s
+
+        def run(marks, changes, wheel=()):
+            step, _ = self.stick_step(marks, gap=gap)
+            k0 = 0
+            for k in changes + [30]:
+                self.feed(step, range(k0, k), wheel=wheel)
+                if k < 30:
+                    step.row_change({**self.change_row(k * DT), "frame_idx": k}, None)
+                k0 = k
+            step.new_start(3.0, "s1")
+            self.feed(step, range(30, 91))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+            return step, tag["status"], (rec or {}).get("stick_frames")
+        step, status, frames = run({5, 6}, [20])
+        self.assertEqual((status, frames, step.start_from, step.stick_key),
+                         (False, None, (3.0, "s1", 1), {0: -1, 1: -1}))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"0": 2})
+        step, status, frames = run({5, 6}, [])
+        self.assertEqual((status, frames, step.stick_key), (True, 2, {0: 0, 1: 0}))
+        step, status, frames = run({25, 26}, [20], wheel={5})
+        self.assertEqual((status, frames, step.stick_wheel_t, step.stick_wheelchair), (True, 2, {0: 0.5}, set()))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"-1": 2, "0": 0})
+        step, status, frames = run({5, 22, 27, 28}, [20, 25])
+        self.assertEqual((status, frames, step.stick_key), (True, 2, {0: -2, 1: -2}))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"-2": 2, "-1": 1, "0": 1})
+        step, status, frames = run({5, 6, 22}, [20, 25])
+        self.assertEqual((status, frames), (False, None))
+        step, _ = self.stick_step(())
+        for flags in ({"main_user_reacquired": True}, {"main_user_stitched": True}, {"main_user_prev_settled": False}):
+            step.row_change(self.change_row(2.0, **flags), None)
+        self.assertEqual((step.stick_key, step.stretch, step.start_from), ({0: 0}, 0, None))
+        step.row_change(self.change_row(2.5), None)
+        self.assertEqual((step.stick_key, step.stretch, step.start_from), ({0: -1}, 0, None))
+
+    def test_stick_session_carries_only_a_key_seen_within_the_bound_before_its_start(self):
+        """With the runners' bound (stick_gap_s = track_max_gap_s): a walk-in whose key was last seen as main user no
+        further back than the bound before the session starts carries its count into the session, which then answers
+        cane by that count alone (no stick row after its start); seen further back, the session starts a new count and
+        gives no cane. The same for a stretch started by a counted change of main user. The gap is compared at the
+        rows' four decimals: last seen at 1.2 s with a session at 2.2 s (1.0000000000000002 s in floats) is carried,
+        and 0.1 ms or one row more is not. The runners' loader gives the step the engine's track_max_gap_s."""
+        from unittest import mock
+        from app.modules.vision import replay
+        from app.modules.vision.params import PilotParams
+        gap = PilotParams().track_max_gap_s
+        for start in (3.0, 2.2):
+            last = int(round((start - gap) / DT))                # the last row within the bound before the start
+            for kind in ("walk_in", "user"):
+                for to, carried in ((last, True), (last - 1, False)):
+                    step, _ = self.stick_step({5, 6}, gap=gap)
+                    if kind == "user":
+                        step.new_start(0.0, "s0")
+                        step.row_change({**self.change_row(0.0), "frame_idx": 0}, "s0")
+                    self.feed(step, range(to + 1))
+                    step.new_start(start, "s1")
+                    self.feed(step, range(int(round(start / DT)), 91))   # in view again, no stick row
+                    tag, rec = self.stick_check(step, 9.0, press=None)
+                    self.assertEqual((tag["status"], (rec or {}).get("stick_frames")),
+                                     (True, 2) if carried else (False, None), (start, kind, to))
+        for seen, carried in ((round(2.2 - gap, 4), True), (round(2.2 - gap - 0.0001, 4), False)):   # t_s precision
+            step, _ = self.stick_step({5, 6}, gap=gap)
+            self.feed(step, range(int(round((2.2 - gap) / DT))))
+            step.row_change({"t_s": seen, "primary_box": (0.4, 0.2, 0.6, 0.4)}, None)
+            step.new_start(2.2, "s1")
+            self.feed(step, range(22, 91))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+            self.assertEqual((tag["status"], (rec or {}).get("stick_frames")),
+                             (True, 2) if carried else (False, None), seen)
+
+        class StandIn:
+            def __init__(self, *args, **kwargs):
+                self.classes, self.meta = self.CLASSES, {}
+        StandIn.CLASSES = self.CLASSES
+        path = os.path.join(tempfile.mkdtemp(), "stand_in.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        with mock.patch("app.inference.aid_confirm.AidConfirmReader", StandIn):
+            step, _ = replay.load_aid_confirm([path], 0.5, b, 1, lambda line: None, start_only=True,
+                                              stick_paths=[path], stick_frames=1)
+        self.assertEqual(step.stick_gap_s, b.chain.track_max_gap_s)
+
+    def test_stick_walk_in_through_run_live_carries_only_the_user_at_the_first_session(self):
+        """Through run_live with the runners' bound (stick_gap_s = track_max_gap_s). (1) User A to 10.5 s, user B from
+        12 s, a change of main user the engine counts before any session, the first touch window (s1) at 15 s. (2) A
+        to 6 s, nobody in view, s1 at 12 s, then B from 15 s with no counted change (the chain starts its change
+        tracking again at s1). In both, A read as a stick does not give B the cane answer, and A read as a wheelchair
+        by the detector does not stop B's own stick rows from answering cane. (3) A in view throughout, s1 at 15 s,
+        and the stick file reads a stick only on its first three reads (rows long before s1): s1 answers cane by the
+        count it carries."""
+        from test_vision_links import timed_frames
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        n = 230
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        b_head, b_person = [0.05, 0.25, 0.25, 0.55], [0.0, 0.1, 0.32, 0.97]
+        a_value = int(self.PERSON[0] * timed_frames(1)[0].image.shape[1])   # A's crop value (BoxReader); B's is 0
+
+        def two(a_to, b_from):
+            return dict(heads=[[self.HEAD]] * a_to + [[]] * (b_from - a_to) + [[b_head]] * (n - b_from),
+                        sched=([fake_inference() for _ in range(a_to)]
+                               + [fake_inference(face=False, body=False) for _ in range(b_from - a_to)]
+                               + [fake_inference() for _ in range(n - b_from)]),
+                        person=lambda k: self.PERSON if k < b_from else b_person)
+
+        class FirstReads(self.StickReader):
+            def probs(self, image):                              # a stick on the first three reads only
+                import numpy as np
+                self.calls += 1
+                return np.array([0.2, 0.1, 0.7, 0.0, 0.0] if self.calls <= 3 else [0.4, 0.3, 0.3, 0.0, 0.0])
+
+        def run(stick, first, **kw):
+            step = AidConfirm(self.BoxReader(), 0.5, history_s(b) + b.chain.segment_s, start_only=True,
+                              stick=[stick], stick_min=2, stick_row_min=0.5, stick_gap_s=b.chain.track_max_gap_s)
+            recs, _, _ = self.start_live(step, n, self.touch_at(22, first=first), **kw)
+            return step, [r for r in recs if (r["aid_confirm"] or {}).get("stick")]
+        wheel = []
+        for a_to, b_from, first, keys in ((105, 120, 15, (-1, -1)), (60, 150, 12, (0, 1))):
+            step, answered = run(self.StickReader({a_value}), first, **two(a_to, b_from))
+            self.assertEqual(answered, [], a_to)
+            self.assertGreaterEqual(step.stick_counts[0], 2, a_to)
+            self.assertEqual(((step.stick_key[0], step.stick_key[1]), step.start_from[1:]), (keys, ("s1", 1)), a_to)
+            step, answered = run(self.StickReader({0}), first, wheelchair=set(range(a_to)), **two(a_to, b_from))
+            self.assertTrue(answered, a_to)
+            self.assertGreaterEqual(answered[0]["t"], max(step.start_from[0], b_from * DT), a_to)
+            wheel.append(0 in step.stick_wheel_t)                # A's wheelchair row was seen
+        self.assertEqual(wheel, [True, True])
+        step, answered = run(FirstReads(()), 15)
+        self.assertTrue(answered)
+        self.assertGreaterEqual(answered[0]["t"], step.start_from[0])
+        self.assertTrue(step.stick_times and max(step.stick_times) < step.start_from[0])
+        self.assertEqual((step.stick_key[0], step.stick_key[1]), (0, 0))
 
     def test_stick_option_off_or_never_stick_changes_nothing(self):
         """A replay with a stick file that never reads a stick gives the same windows and detector calls as the step
