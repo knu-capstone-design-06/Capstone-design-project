@@ -258,6 +258,9 @@ export function OrderPage() {
   const busy = state.status === 'loading' || state.status === 'saving';
   // 처음으로 창이 연 뒤에도 결과를 기다리는 음성 요청이 있으면(voice.settling) 그 결과를 반영할 때까지 주문 조작을 받지 않습니다.
   const writeDisabled = state.status !== 'ready' || state.order !== null || voice.settling;
+  // 서버가 받은 음성 요청이 처리 중인 동안에는 [주문하기]도 말로 하는 주문도 받지 않습니다. 그 요청이 장바구니를 바꿀 수 있어서입니다
+  // (주문 확인에 와도 그 요청은 끝까지 따라가고, 결과를 반영한 장바구니로 묻습니다. 아래 주문 확인의 질문).
+  const orderDisabled = writeDisabled || voice.phase === 'processing';
   // 첫 화면이 떠 있는 동안에는 고객이 묻기를 볼 수 없으므로 띄우지 않습니다(touch.scene_signals.can_offer도 false).
   // 말로 주문 말고는 묻기를 막지 않는지: 소리로 물은 1-1 카드는 그 질문이 켠 말로 주문 때문에 닫지 않습니다(useBackendSupport의 voiceAskKept).
   const askOpenBesidesVoice = !startShown && !writeDisabled && !supportOpen && !restartOpen && !cartSheetOpen
@@ -473,7 +476,8 @@ export function OrderPage() {
     setScreen('review');
   }
   // 말로 주문: 화면이 처리하는 말은 같은 일을 하는 버튼과 같은 처리를 하고 서버에 보내지 않습니다(backendSupport.ts의 voiceOrderCommand).
-  // 버튼의 막음도 같습니다: 처리 중이거나 주문을 마쳤으면(writeDisabled), [주문하기]는 담은 메뉴가 없어도 아무것도 하지 않습니다.
+  // 버튼의 막음도 같습니다: 처리 중이거나 주문을 마쳤으면(writeDisabled), [주문하기]는 음성 요청이 처리 중이거나(orderDisabled) 담은 메뉴가
+  // 없어도 아무것도 하지 않습니다.
   // 옵션·화면 도움 창이 열려 있으면 그 버튼을 누를 수 없으므로 지금처럼 서버에 보냅니다.
   const voiceOrderPlaced = useRef(false);
   useLayoutEffect(() => {
@@ -486,7 +490,7 @@ export function OrderPage() {
       setVoiceCommands(current => ({ sessionId, ids: current.sessionId === sessionId ? [...current.ids, commandId] : [commandId] }));
       if (command === 'review-open') { if (!writeDisabled) openReview(); }
       else if (command === 'order-submit') {
-        if (count > 0 && !writeDisabled) {
+        if (count > 0 && !orderDisabled) {
           // 말로 한 주문이 끝나면 완료 화면의 주문번호 문장을 한 번 읽습니다(아래 주문 완료 처리).
           voiceOrderPlaced.current = true;
           void controller.checkout().then(done => { if (!done) voiceOrderPlaced.current = false; });
@@ -511,7 +515,24 @@ export function OrderPage() {
     // 분명히 한 말("주문해 주세요")만 주문입니다.
     reviewAsked.current = null;
     const version = state.cart?.version;
-    voiceController.ask(voiceOrderCopy.review(count, sum), () => true, () => { reviewAsked.current = { version }; });
+    // 서버가 받은 음성 요청이 처리 중이면 그 요청을 버리지 않고 끝까지 따라가(VoiceController.afterRequest: 결과 반영과 안내 읽기는 지금처럼),
+    // 그 뒤의 장바구니로 묻습니다. 그 결과로 장바구니를 다시 읽는 중이면 다 읽을 때까지 기다리고, 장바구니가 바뀌었으면 이 effect가 바뀐 수와
+    // 금액으로 다시 묻습니다. 결과가 손님에게 물었으면(담을지 묻기 등) 그 질문의 대답을 먼저 받고, 실패로 끝났으면 묻지 않습니다(실패 안내는
+    // 지금처럼). 다시 읽기에 실패했으면(refreshCartAfterVoice: 이전 장바구니와 그 실패 안내) 이전 장바구니로 묻지 않습니다.
+    let stopCartWait = () => {};
+    const stopFollow = voiceController.afterRequest(() => {
+      const askNow = () => {
+        const order = controller.getSnapshot();
+        if (order.status === 'saving') return false;
+        if (order.message === orderCopy.voiceCartSyncFailed) return true;
+        if (order.status === 'ready' && order.cart?.version === version && voiceController.getSnapshot().enabled) {
+          voiceController.ask(voiceOrderCopy.review(count, sum), () => true, () => { reviewAsked.current = { version }; });
+        }
+        return true;
+      };
+      if (!askNow()) stopCartWait = controller.subscribe(() => { if (askNow()) stopCartWait(); });
+    });
+    return () => { stopFollow(); stopCartWait(); };
   }, [screen, state.cart?.version]);
   async function restartAfterUncertain() {
     if (!controller.abandonPending()) return;
@@ -699,7 +720,7 @@ export function OrderPage() {
         restart={screen === 'complete' ? null : { ref: restartTrigger, disabled: busy || state.status === 'uncertain', onClick: openRestart }}
         primary={{ target: screen === 'complete' ? 'new-order' : screen === 'menu' ? 'review-open' : 'simulate-payment',
           label: screen === 'complete' ? '새 주문 시작' : screen === 'menu' ? '주문 확인' : '주문하기',
-          disabled: screen === 'complete' ? busy : !count || writeDisabled,
+          disabled: screen === 'complete' ? busy : !count || (screen === 'review' ? orderDisabled : writeDisabled),
           onClick: () => { if (screen === 'complete') { enlargementPreview.reset(); setStartShown(startScreenEnabled); void startNewOrder(); } else if (screen === 'menu') openReview(); else void controller.checkout(); } }}
         armed={barArmed} onBlockedPress={() => setBarChange(count => count + 1)} />
       <EntryRow supportOpen={supportOpen} onToggleSupport={() => setSupportOpen(!supportOpen)} onUndo={enlargementPreview.largeView || automaticOn ? undoSupports : null} />
