@@ -450,10 +450,19 @@ def _window_scopes(inp: WindowInput, state: SessionState) -> tuple[bool, str | N
     return known, name, ("tag", tag, tag_since), ("screen", inp.screen, screen_since), meta
 
 
-def _transition(held: Held | None, row: Row) -> str:
-    """open | replace | keep for the best row against the held decision (JP 0-3 ④⑤⑥)."""
+def _transition(held: Held | None, row: Row, t: float) -> str:
+    """open | replace | keep for the best row against the held decision (JP 0-3 ④⑤⑥) in the window ending at t.
+
+    A decision shown from this very window stays in it against a row that does not rank ahead of it: the 3-1 choice
+    that choose() opened here (JEV_CHOICE_APPLY) answers the window that opens it, and an ask ranked after it (4-1, 2-1)
+    replaces it from the next window on, as it replaces the notice one window after it opened without the switch. A
+    row ranked ahead (2-2, 1-1, 1-2, the 3-2 wait) replaces it in that window as it replaces any shown notice. Every
+    other decision was shown in an earlier window (apply() shows it after the window's decision), so this changes
+    nothing for them."""
     if held is None:
         return "open"
+    if held.status == "shown" and held.shown_t == t and row.rank >= held.rank:
+        return "keep"
     if held.action == "propose":                                                    # an open ask stays
         return "replace" if (row.action == "wait" and row.rank < held.rank) else "keep"
     quiet_shown = held.status == "shown" and held.action == "apply" and held.support in QUIET_APPLY
@@ -464,8 +473,9 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
     """One decision for one window (JP 0-3 order, after a held mode ask or help ring whose gate another screen mode
     now shuts is withdrawn, measurable or not: not measurable -> keep / none, except that the phone path may open or
     keep the 3-2 wait there; withdraw; no row -> keep / none;
-    nothing held -> open; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks
-    ahead or a shown quiet notice meets an ask; else keep)."""
+    nothing held -> open; a decision shown from this window (the 3-1 choice opened here) stays unless the row ranks
+    ahead; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks ahead or a shown
+    quiet notice meets an ask; else keep)."""
     known, name, tag_scope, screen_scope, meta = _window_scopes(inp, state)
     if inp.taps_segment:                                    # a press, measurable or not
         meta["pressed"] = True
@@ -515,7 +525,7 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             return _keep(held, meta, "no candidate row", measurable=True) if held is not None else Decision(
                 "none", meta, reason="no candidate row")
     row = min(rows, key=lambda r: r.rank)
-    transition = _transition(held, row)
+    transition = _transition(held, row, inp.t)
     if transition == "keep":
         return _keep(held, meta, f"held {held.support} stays; row {row.support} waits", measurable=True)
     scope = row.scope if row.scope is not None else (tag_scope if row.from_tag else screen_scope)
@@ -532,7 +542,7 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
 
     The same scopes, filter and transition as decide(): nothing when the window is not measurable or the held
     decision is being withdrawn. Each candidate row is checked with the same transition rule decide() applies
-    (_transition(held, row)); a row the table would answer with keep is left out, so a row that cannot displace
+    (_transition(held, row, inp.t)); a row the table would answer with keep is left out, so a row that cannot displace
     the held decision (e.g. 4-2 against an open ask) is never offered. Nothing when no row is left. The 3-1 row's
     options (notice, defer) are listed as separate choices.
     """
@@ -543,7 +553,7 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
     if held is not None and (_withdraw_met(held, inp) or _mode_shut(held, inp, state)):
         return []
     rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
-    rows = [row for row in rows if _transition(held, row) != "keep"]
+    rows = [row for row in rows if _transition(held, row, inp.t) != "keep"]
     if not rows:
         return []
     supports: list[str] = []

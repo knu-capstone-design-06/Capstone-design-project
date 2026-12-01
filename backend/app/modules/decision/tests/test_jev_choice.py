@@ -17,10 +17,13 @@ from app.infrastructure.external.jev_client import JevClient
 from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, SupportChoiceStage
 from app.modules.decision.repository import RETENTION, DecisionRepository
 from app.modules.decision.rule_table import CHOICE_CRITERIA, decide
-from app.modules.decision.schemas import BIG, DEFER, DELAY, NOTICE, PILOT_PARAMS, QUEUE, SessionState
+from app.modules.decision.schemas import (
+    BIG, BUSY, DEFER, DELAY, HOLD_TIMER, NOTICE, PILOT_PARAMS, QUEUE, SWAP, WAIT, SessionState,
+)
 from app.modules.decision.service import DecisionService, window_input
 from app.modules.decision.tests.test_decision import T0, ending_at, situation, window
-from app.modules.sessions.tests.test_vision_windows import PLACEHOLDER_SUPPORT, FeaturesAppCase
+from app.modules.sessions.tests.test_scene_rows_features import signals
+from app.modules.sessions.tests.test_vision_windows import PLACEHOLDER_SUPPORT, FeaturesAppCase, touch_body
 
 CHOICE_P = replace(PILOT_PARAMS, jev_choice_on=True)
 REAL_CLIENT = httpx.AsyncClient   # kept before FeaturesAppCase patches the class
@@ -274,6 +277,60 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(service.awaiting("s1"))
         self.assertEqual((self.repository.records("s1"), self.repository.windows("s1")), ([], []))
 
+    async def test_a_2_2_question_ranked_ahead_replaces_the_choice_in_the_window_that_shows_it(self):
+        # The window that shows the chosen support keeps it against a row ranked after it only. A new-customer event
+        # pending, a press and a cart that is not empty open 2-2 there as they do without the switch, and that press
+        # uses the event once.
+        event = "main_user_changed@40"
+        for choice_apply in (True, False):
+            with self.subTest(choice_apply=choice_apply):
+                service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)), choice_apply=choice_apply)
+
+                def observe(seconds, tag):
+                    return service.observe("s1", ending_at(seconds), measurable=True, situation=situation(tag),
+                                           gaze=True, fixes_segment=0, cart_items=1)
+
+                observe(2, QUEUE)
+                await service.drain()
+                state = self.repository.state("s1")
+                state.user_changed_seen, state.user_changed_pending = [event], [event]
+                self.repository.save_state("s1", state)
+                asked = observe(4, "none")
+                after = observe(6, "none")
+                await service.drain()
+                self.assertEqual((asked.transition, asked.support, asked.scene, asked.decision_id), ("replace", SWAP, "2-2", "d0002"))
+                self.assertEqual(asked.meta["user_changed_used"], [event])
+                self.assertEqual(self.repository.state("s1").user_changed_pending, [], "used by that press")
+                self.assertEqual((after.transition, after.decision_id, after.meta.get("user_changed_used")), ("keep", "d0002", None),
+                                 "used once: the next press opens no second 2-2")
+                if choice_apply:
+                    self.assertEqual(self.repository.windows("s1")[1].decision["jev_choice"]["support"], DELAY)
+
+    async def test_a_3_2_wait_ranked_ahead_replaces_the_choice_in_the_window_that_shows_it(self):
+        for choice_apply in (True, False):
+            with self.subTest(choice_apply=choice_apply):
+                service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)), choice_apply=choice_apply)
+                _, following, _ = await self.opened_then_next(service, next_tag=BUSY)
+                self.assertEqual((following.transition, following.support, following.scene, following.decision_id,
+                                  following.session_signal), ("replace", WAIT, "3-2", "d0002", {"name": HOLD_TIMER}))
+
+    async def test_without_a_timely_answer_the_default_notice_shows_and_the_4_1_ask_comes_one_window_later(self):
+        # No answer, or an answer that comes after the next window: the default notice is the support of the window that
+        # shows the choice, and the 4-1 ask whose cues still hold replaces it in the window after.
+        for name, handler, drain in (("no answer", lambda request: httpx.Response(529, json={"error": "busy"}), True),
+                                     ("late answer", lambda request: httpx.Response(200, json=jev_answer(DELAY)), False)):
+            with self.subTest(name):
+                service = self.service(handler)
+                first, following, _ = await self.opened_then_next(service, tremor=True, drain=drain)
+                third = self.observe(service, 6, tag="none")
+                await service.drain()
+                self.assertEqual(first.cues["options"], [NOTICE, DELAY, DEFER])
+                self.assertEqual((following.transition, following.support, following.decided_by, following.decision_id),
+                                 ("keep", NOTICE, "rule_placeholder", "d0001"))
+                self.assertEqual([w.inputs["fixes_recent"] for w in self.repository.windows("s1")[1:]], [2, 2],
+                                 "the 4-1 cues hold in both windows")
+                self.assertEqual((third.transition, third.support, third.decision_id), ("replace", BIG, "d0002"))
+
     async def test_off_nothing_changes(self):
         for name, kwargs in (("switch off", {"choice_apply": False}),
                              ("no state_scores stage", {"stages": (SupportChoiceStage(),)})):
@@ -338,9 +395,60 @@ class ChoiceFeaturesTests(FeaturesAppCase):
                                   "name": DELAY, "decision_id": "d0001", "steps_left": 2, "target_id": "cart_progress",
                                   "message_id": "delay_responsibility_notice"})
 
+    def queue_with_tremor(self, choice):
+        """The case of the #112 review: a new session; the queue tag while facing the screen with two near misses fixed
+        at once (the 4-1 ask opens beside 3-1, and the defer joins its options), then two windows facing the screen with
+        no tag. Jev answers `choice` (None: an answer without the choice, no valid answer). [(support of the /features
+        answer, window record)] of the three windows after the session's first one."""
+        self.choice, self.session_id = choice, self.new_session()
+
+        def window(start_s, end_s, tag=None, fixes=0):
+            if tag is not None:
+                self.engine(end_s, tag)
+            body = touch_body(start_s, end_s)
+            body["touch"]["scene_signals"] = signals(fixes=fixes)
+            response = self.client.post(f"/api/v1/sessions/{self.session_id}/features", json=body)
+            self.assertEqual(response.status_code, 200)
+            self.client.portal.call(self.client.app.state.decision_service.drain)
+            return response.json()["support"], self.repository.windows(self.session_id)[-1]
+
+        window(0, 2)
+        return [window(2, 4, QUEUE, fixes=2), window(4, 6, "none"), window(6, 8, "none")]
+
+    def test_the_chosen_notice_or_encouragement_shows_before_the_4_1_ask_that_opened_beside_it(self):
+        # Change request on #112: the 4-1 ask opened in the same window replaced the chosen support before it was
+        # shown (jev_choice d0001 on the record, large_button d0002 in the answer). The window that opens the choice
+        # answers with it; the ask replaces it from the next window, as it replaces the notice without the switch. With
+        # no valid answer the default notice is what that window answers.
+        for choice, shown, message, by in ((DELAY, DELAY, "delay_responsibility_notice", "jev"),
+                                           (NOTICE, NOTICE, "steps_left_notice", "jev"),
+                                           (None, NOTICE, "steps_left_notice", "rule_placeholder")):
+            with self.subTest(choice=choice):
+                (held, first), (opened, second), (asked, third) = self.queue_with_tremor(choice)
+                self.assertEqual((held, first.decision["awaiting_jev"]), (PLACEHOLDER_SUPPORT, True), "the window waits for Jev")
+                self.assertEqual(list(first.decision["policy"]["choice_actions"]), [NOTICE, DELAY, DEFER], "three options")
+                self.assertEqual(opened, {"preset": "step_guide", "requires_confirmation": False, "decided_by": by,
+                                          "name": shown, "decision_id": "d0001", "steps_left": 2,
+                                          "target_id": "cart_progress", "message_id": message})
+                self.assertEqual((second.decision["transition"], second.decision["jev_choice"]),
+                                 ("keep", {"decision_id": "d0001", "support": shown, "decided_by": by}))
+                self.assertEqual((second.inputs["fixes_recent"], second.inputs["gaze"]), (2, True), "the 4-1 cues hold")
+                self.assertEqual((asked["name"], asked["preset"], asked["requires_confirmation"], asked["decision_id"]),
+                                 (BIG, "large_button", True, "d0002"))
+                self.assertEqual((third.decision["transition"], third.decision["support"], third.decision["scene"]),
+                                 ("replace", BIG, "4-1"))
+
 
 class ChoiceOffFeaturesTests(ChoiceFeaturesTests):
     choice_apply = False
+
+    def test_the_chosen_notice_or_encouragement_shows_before_the_4_1_ask_that_opened_beside_it(self):
+        (notice, first), (asked, second), _ = self.queue_with_tremor(DELAY)
+        self.assertEqual((notice["name"], notice["decision_id"], notice["decided_by"]), (NOTICE, "d0001", "rule_placeholder"),
+                         "today: the notice at once")
+        self.assertEqual((asked["name"], asked["decision_id"], second.decision["transition"]), (BIG, "d0002", "replace"),
+                         "today: the 4-1 ask replaces it in the next window")
+        self.assertEqual((set(first.decision), set(second.decision)), (RECORD_KEYS, RECORD_KEYS))
 
     def test_the_encouragement_jev_chose_answers_its_name_message_and_decided_by_jev(self):
         self.drained(0, 2)
@@ -370,6 +478,10 @@ class ChoiceWithoutSendSupportTests(ChoiceFeaturesTests):
     def test_a_next_window_that_is_not_measurable_answers_no_support(self):
         self.drained(0, 2)
         supports = [self.drained(2, 4, QUEUE)[0], self.drained(6, 8, taps=0)[0], self.drained(8, 10)[0]]
+        self.assertEqual(supports, [PLACEHOLDER_SUPPORT] * 3)
+
+    def test_the_chosen_notice_or_encouragement_shows_before_the_4_1_ask_that_opened_beside_it(self):
+        supports = [support for support, _ in self.queue_with_tremor(DELAY)]
         self.assertEqual(supports, [PLACEHOLDER_SUPPORT] * 3)
 
 
