@@ -430,6 +430,41 @@ class PlaceTouchTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_NUMPY, SKIP)
 class TouchEntryTests(unittest.TestCase):
+    def test_neighbouring_windows_share_their_boundary_with_a_jittered_clock(self):
+        """The frame's wall time and camera time are two clock reads, so their difference jitters by up to the wall
+        clock's tick (here a synthetic jitter of up to 16 ms). The 1 s windows of 60 s, each sent at the first frame
+        after its end, are placed with one offset for the run, so every row inside them has exactly one window and a
+        count (0 here); with the offset of each request's latest frame the rows at the seams were blank. The placement
+        is absolute: window (k, k + 1] of the wall clock lies at (k - j, k + 1 - j] on the camera axis, j = the first
+        frame's jitter (the run's offset is EPOCH0 + j), and wall() maps it back to EPOCH0 + k."""
+        import random
+        from app.modules.vision.touch_entry import place_touch
+        rng = random.Random(7)
+        rows = rows_of(facing(604), extra=LIVE)
+        for k, row in enumerate(rows):
+            row["t_s"] = round(0.0993 * k, 4)          # about 10 frames/s, sliding against the window boundaries
+        svc = entry()
+        sent, kept, first = 0, {}, None
+        for row in rows:
+            jitter = rng.uniform(0.0, 0.016)           # synthetic test input, not a measurement
+            first = jitter if first is None else first
+            svc.add_row(row, SimpleNamespace(t_s=row["t_s"], epoch_s=EPOCH0 + row["t_s"] + jitter))
+            while sent + 1 <= row["t_s"]:              # a window has ended: the order screen sends it
+                self.assertEqual(svc.receive(window_body(sent, sent + 1.0))[0], 202)
+                kept.update({(r.t0, r.t1): r for r in svc.touch.snapshot()})   # the entry prunes old reports
+                sent += 1
+        reports = sorted(kept.values(), key=lambda r: r.t0)
+        w0, w1 = reports[0].t1, reports[-1].t0        # the rows between the first and the last window's inner bounds
+        placed = place_touch(rows, reports, w0, w1)
+        blank = [r["t_s"] for r in placed if w0 <= r["t_s"] <= w1 and r["tap_count"] is None]
+        self.assertGreater(sent, 55)
+        self.assertEqual(blank, [])
+        self.assertEqual(len(reports), sent)
+        for k, r in enumerate(reports):                # within the 4-decimal rounding of camera times and float error
+            self.assertAlmostEqual(r.t0, k - first, delta=1e-4)
+            self.assertAlmostEqual(r.t1, k + 1.0 - first, delta=1e-4)
+            self.assertAlmostEqual(svc.wall(r.t0), EPOCH0 + k, delta=1e-4)
+
     def test_a_touch_window_is_accepted_and_kept(self):
         svc = entry(rows_of(facing(30), extra=LIVE))
         self.assertEqual(svc.receive(window_body(0.7, 2.7, tap=1, session_id="s1")), (202, {"status": "accepted"}))

@@ -61,11 +61,14 @@ pages cannot.
 
 Time axis. Window times are on the order screen's clock (Date.now()); on one machine that is the wall clock that
 time.time() reads. Every camera frame carries its wall time (sources.Frame.epoch_s, read right after its monotonic
-capture time); a request time E is placed on the camera axis as E - (epoch_s - t_s) of the latest frame, rounded to
-the rows' 0.1 ms. The runner maps its windows back to the wall clock the same way (TouchEntry.wall). One offset (the
-latest frame's) serves every time: a wall-clock step during the run (set by hand, or stepped by time sync) is not
-corrected, so the rows kept before it, a late touch window and the segments still waiting for their touch are placed
-or stamped with the new offset (a known limit, vision README).
+capture time); a request time E is placed on the camera axis as E - (epoch_s - t_s) of the run's first frame,
+rounded to the rows' 0.1 ms. The runner maps its windows back to the wall clock the same way (TouchEntry.wall). One
+offset (the first frame's) serves every time of the run: the two clocks are read one after the other, so epoch_s -
+t_s moves by up to the wall clock's tick from frame to frame, and an
+offset read again for every frame would place two neighbouring windows with different offsets, leaving the rows at
+their shared boundary in neither window or in both (blank touch counts). A wall-clock step during the run (set
+by hand, or stepped by time sync) is not followed: every later window is placed off by the step (a known limit,
+vision README).
 
 Touch. The reported counts (the order screen's window, frontend interactionFeatures.ts FEATURE_WINDOW_MS, 1 s since
 2026-11-26; the entry reads each window's own times) are the only touch input; every reported window is kept as long
@@ -383,7 +386,7 @@ class TouchEntry:
         self.log = log
         self.lock = threading.Lock()
         self.times = deque()                   # camera times of the kept rows (the runner keeps the rows)
-        self.offset = None                     # wall-clock s minus camera s, of the latest frame
+        self.offset = None                     # wall-clock s minus camera s, of the run's first frame
         self.latest_t = None
         self.frames = 0
         self.stopped = None                    # the stop reason once the camera loop has ended
@@ -407,7 +410,8 @@ class TouchEntry:
         t = float(row["t_s"])
         with self.lock:
             self.times.append(t)
-            self.offset = float(frame.epoch_s) - float(frame.t_s)
+            if self.offset is None:            # one offset for the run, the first frame's (module docstring)
+                self.offset = float(frame.epoch_s) - float(frame.t_s)
             self.latest_t = t
             self.frames += 1
             while self.times and self.times[0] < (t - self.keep_s if kept_from is None else kept_from):
@@ -455,7 +459,7 @@ class TouchEntry:
             return self._is_settled(number)
 
     def wall(self, t: float | None) -> float | None:
-        """A camera time on the wall clock (the latest frame's offset, as the touch windows are placed)."""
+        """A camera time on the wall clock (the run's offset, as the touch windows are placed)."""
         with self.lock:
             offset = self.offset
         return None if t is None or offset is None else t + offset
