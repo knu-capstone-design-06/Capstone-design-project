@@ -877,7 +877,7 @@ for (const interruption of ['modal', 'manual', 'screen', 'hidden', 'session']) {
       } else {
         await page.locator('[data-log-target="order-restart"][data-armed="true"]').waitFor();
         await page.locator('[data-log-target="order-restart"]').click();
-        await page.locator('[data-log-target="order-restart-confirm"]').click();
+        await page.locator('[data-log-target="order-restart-confirm"][data-armed="true"]').click();
         await page.locator('[data-log-target="voice-mode-toggle"]:not([disabled])').waitFor();
         await page.locator('[data-log-target="voice-mode-toggle"]').click();
       }
