@@ -759,6 +759,36 @@ test('음성 설정 적용부: 서버 지원 수락은 같은 설정의 음성 �
   } finally { await browser.close(); }
 });
 
+test('원래대로는 음성 변경을 먼저 해제하고 다음 누름에서 수락한 서버 지원을 해제한다', async () => {
+  const session = 'voice-undo-over-server';
+  const { browser, page, fixture, errors } = await open(bootstrap(session));
+  try {
+    const undo = page.locator('[data-log-target="support-undo"]');
+    assert.equal(await undo.count(), 0);
+    const stored = await page.evaluate(() => localStorage.getItem('kiosk-ui-settings-v1'));
+    assert(await page.evaluate(id => window.kioskSupportDraft.receive({ session_id: id, ai_available: true,
+      support: { preset: 'large_text', requires_confirmation: true, decided_by: 'rule_placeholder' },
+    }), session));
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    await page.locator('[data-log-target="support-confirm:accept"]').click();
+    await page.locator('.kiosk.large-text').waitFor();
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    assert(await prepareSettings(page));
+    assert(await finishSettings(page, { largeText: false, highContrast: true }));
+    await page.locator('.kiosk.high-contrast:not(.large-text)').waitFor();
+    await undo.click();
+    await page.locator('.kiosk.large-text:not(.high-contrast)').waitFor();
+    await page.getByText('음성으로 바꾸기 전 화면으로 돌아갔어요.', { exact: true }).waitFor();
+    await screenshot(page, 'voice-undo-restores-server');
+    await undo.click();
+    await page.locator('.kiosk:not(.large-text):not(.high-contrast)').waitFor();
+    await page.getByText('바꾸기 전 화면으로 돌아갔어요.', { exact: true }).waitFor();
+    assert.equal(await undo.count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem('kiosk-ui-settings-v1')), stored);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 for (const input of ['click', 'tap']) {
   test(`음성 설정 적용부: 적용 안내 중 원래대로를 누르면 복귀 안내가 남는다 (${input})`, async () => {
     const { browser, page, errors, fixture } = await open(bootstrap('voice-settings-undo-notice'), url, false, input === 'tap');
