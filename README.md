@@ -37,7 +37,7 @@
 
 기본 API 모드는 backend 응답을 사용합니다. 2026-10-14 실제 백엔드를 연결한 프론트의 상품 조회·장바구니 변경·모의 주문·새 주문 흐름과 응답 유실 재확인을 검증했습니다([검증 기록](backend/README.md#docker-compose)). 최종 계약·정책 합의는 별도입니다. 주문 API가 없는 서버에서는 연결 대기를 표시합니다. 서버 없이 시연할 때는 개발용 샘플 모드를 명시적으로 켜며, 서버 오류를 샘플로 자동 대체하지 않습니다.
 
-화면 배치·접근성 조합·오류 처리는 고정 HTTP 응답·개발 샘플로 검증했고, 실제 백엔드를 연결한 주문 화면 검증은 위 기록과 구분합니다. 전시 기준은 1080×1920 세로 화면, Windows·브라우저 배율 100%이며 실제 G10에서 F11 전체 화면으로 최종 확인해야 합니다. [화면 개발·검증 기준](frontend/README.md#키오스크-화면-개발-및-검증-기준), [주문 스크린샷](docs/screenshots/order-api/README.md), [메뉴 화면 음성 입력 연결 검증](docs/screenshots/voice-input/README.md), [음성 버튼 미리보기](docs/screenshots/voice-button/README.md)를 참고합니다.
+화면 배치·접근성 조합·오류 처리는 고정 HTTP 응답·개발 샘플로 검증했고, 실제 백엔드를 연결한 주문 화면 검증은 위 기록과 구분합니다. 전시 기준은 1080×1920 세로 화면, Windows·브라우저 배율 100%이며 시험 기기에서 F11 전체 화면으로 최종 확인해야 합니다. [화면 개발·검증 기준](frontend/README.md#키오스크-화면-개발-및-검증-기준), [주문 스크린샷](docs/screenshots/order-api/README.md), [메뉴 화면 음성 입력 연결 검증](docs/screenshots/voice-input/README.md), [음성 버튼 미리보기](docs/screenshots/voice-button/README.md)를 참고합니다.
 
 원시 기록 확인 창은 보관 중인 현재 세션을 요약하며 불편·실패를 판정하지 않습니다. 서버용 집계와 로컬 원시 기록은 구분합니다. 반복 800ms·24 CSS px와 현재 방문의 전경 누적 `dwell_ms`는 프론트 파일럿 기준이며 팀의 최종 계약 확정을 뜻하지 않습니다. [로컬 요약 범위](frontend/src/features/order/README.md#개발용-원시-터치-로그-요약), [특징 전송·서버 제안 연결](frontend/src/features/order/README.md#서버-ui-변경-제안-연결-2026-11-17), [비모달 안내 화면](docs/screenshots/nonmodal-support-2026-11-18/README.md)을 참고합니다.
 
@@ -344,8 +344,8 @@ Capstone-design/
 
 현재 명세 파일:
 
-- [`contract/frontend-backend.openapi.yaml`](contract/frontend-backend.openapi.yaml): 프론트엔드 ↔ 백엔드 0.4.1. 기존 네 API 형식 유지 및 상품·장바구니·모의 주문 API 초안 추가
-- [`contract/backend-ai.openapi.yaml`](contract/backend-ai.openapi.yaml): 백엔드 ↔ ai-engine
+- [`contract/frontend-backend.openapi.yaml`](contract/frontend-backend.openapi.yaml) 0.5.0은 프론트엔드 ↔ 백엔드 계약입니다. 백엔드는 `/features`의 선택형 `touch.interaction`을 검증해 판단 계층까지 전달합니다. 규칙표 평가, 창 기록, Jev 질문은 기존 입력을 사용합니다.
+- [`contract/backend-ai.openapi.yaml`](contract/backend-ai.openapi.yaml)은 백엔드 ↔ ai-engine 계약입니다. 내부 `/v1/analyze`의 터치 입력은 기존 지표 5개로 구성합니다.
 - [`contract/voice.openapi.yaml`](contract/voice.openapi.yaml): 프론트엔드 ↔ 백엔드 음성 요청. 팀 검토 전 제안(판 번호는 파일의 `info.version`)
 
 신규 주문 API 6개는 `x-contract-status: draft`로 표시한 팀 검토용 명세입니다. 설계 이유·미정 정책은 [`docs/Product-Cart-Order-API-Draft.md`](docs/Product-Cart-Order-API-Draft.md)에 기록합니다. 명세 반영은 서버 구현이나 실제 주문·결제 연결 완료를 의미하지 않습니다. 프론트 호출 함수·타입·화면은 초안에 맞춰 준비했으며 `x-frontend-status: prepared`, 서버 주문 API는 `x-backend-status: implemented`로 구분합니다. 백엔드 라우터·서비스·메모리 저장소·시연 상품 데이터는 PR #40에서 구현했습니다. 프론트의 주요 주문 흐름·응답 유실 재확인은 2026-10-14 실제 백엔드를 연결해 검증했습니다. 미정 계약·정책은 팀에서 합의합니다. 구체적인 담당자·일정은 팀에서 정하고 PR에 기록합니다.

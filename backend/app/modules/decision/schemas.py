@@ -81,7 +81,7 @@ class DecisionParams:
     tremor_miss_min_no_gaze: int  # 4-1: the raised criterion when the camera cannot tell the gaze
     lost_back_min: int           # 4-2: backs in the recent span
     lost_pause_s: float          # 4-2: pause after choosing, on a screen with steps left
-    lost_pause_s_vision: float   # 4-2: the lowered pause with looking_around or a gaze at the screen
+    lost_pause_s_vision: float   # 4-2: the lowered pause, with looking_around only (a gaze at the screen does not lower it)
     no_response_s: float         # an unanswered ask is withdrawn after this
     delay_notice_on: bool        # evaluation switch: 3-1 offers the encouragement line (delay_responsibility_notice) instead
     defer_option_on: bool        # evaluation switch: 3-1 may defer the big-button question
@@ -97,7 +97,7 @@ PILOT_PARAMS = DecisionParams(
     tremor_miss_min_no_gaze=3,   # [파일럿] starting value: one more than tremor_miss_min when the gaze is unknown
     lost_back_min=1,             # definition: tree table 3-가 4-2 '되돌아감이 한 번이라도 있음'
     lost_pause_s=8.0,            # [파일럿] starting value: 4-2 '고른 뒤 멈춤'
-    lost_pause_s_vision=4.0,     # [파일럿] starting value: the lowered pause with looking_around or a gaze
+    lost_pause_s_vision=4.0,     # [파일럿] starting value: the lowered pause with looking_around (not with a gaze)
     no_response_s=10.0,          # [파일럿] starting value: JP 0-6 '무응답은 policy의 시간'
     delay_notice_on=False,       # evaluation switch (decision list 2026-10-10 §14)
     defer_option_on=True,        # evaluation switch (JP 0-2)
@@ -131,6 +131,8 @@ class WindowInput:
     screen: str | None = None              # screen id at t
     steps_left: int | None = None          # screens left before the order ends; None = unknown
     gaze: bool | None = None               # facing the screen at the window end; None = the camera cannot tell
+    # misses_recent, backs_recent: this window's own counts (misses_segment, backs_segment) summed with those of the
+    # session's windows that ended in the recent span, as fixes_recent (service.recent_signals)
     misses_recent: int | None = None       # presses outside every button in the recent span
     fixes_recent: int | None = None        # near misses fixed at once in the recent span
     backs_recent: int | None = None        # backs (review -> menu) in the recent span
@@ -139,7 +141,14 @@ class WindowInput:
     progress_segment: bool | None = None   # a screen forward in this window; None = not known
     options_open: bool | None = None       # the options dialog is open at t
     cart_items: int | None = None          # items in the session's cart at t (its total quantity, the backend's own
-                                           # cart; read under DECISION_SEND_SUPPORT for a window with a press); None = not read
+                                           # cart; read under DECISION_SEND_SUPPORT in every window: 2-2 on a press
+                                           # or a voice input, 4-2 on the plain menu, 3-1's withdrawal once it grew);
+                                           # None = not read
+    voice_inputs: int | None = None        # voice requests of the session the voice API accepted, and utterances the
+                                           # order screen handled itself (touch.interaction voice_command_ids), that
+                                           # no window has used yet (DECISION_SEND_SUPPORT; only a placed, measurable
+                                           # window uses them, and not while it leaves a pending 2-2 event for
+                                           # later); None = not read
     # The order screen's block touch.scene_signals, read under DECISION_SEND_SUPPORT: this window's own counts, and
     # zoom_attempt from the counts summed over the recent span like fixes_recent (service.recent_signals).
     fixes_segment: int | None = None       # presses in this window that fix the near miss before them
@@ -149,6 +158,11 @@ class WindowInput:
     # The supports the customer already has on at t (touch.interaction ui_settings and voice_enabled, read under
     # DECISION_SEND_SUPPORT; sessions/service.settings_on): counted as active by the rows. None = not known.
     supports_on: tuple | None = None
+    # This window's own contract counts (touch.miss_tap_count, touch.back_count), the parts misses_recent and
+    # backs_recent are summed from; the press evidence of a window (DecisionService.pressed_before) and the trajectory
+    # history read them.
+    misses_segment: int | None = None
+    backs_segment: int | None = None
 
 
 @dataclass(frozen=True)
@@ -252,9 +266,13 @@ class SessionState:
     # the order they came; the first press after them uses them (rule_table.decide).
     user_changed_seen: list = field(default_factory=list)
     user_changed_pending: list = field(default_factory=list)
-    # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair; from then
-    # on the session gets 1-2 only, whatever class a later window names (rule_table.candidate_rows).
+    # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair in any engine
+    # window of its bound; from then on the session gets 1-2 only, whatever class a later window names
+    # (rule_table.candidate_rows).
     wheelchair_seen: bool = False
+    # 2-2: the session's voice request ids (the voice API's) that a placed, measurable window has used as voice inputs
+    # (DecisionService.voice_inputs); kept here so they expire with the session's other records.
+    voice_used: list = field(default_factory=list)
 
     def snapshot(self) -> dict:
         held = None if self.held is None else {
@@ -275,11 +293,46 @@ class SessionState:
 # plain_menu, a demonstration-switch difference from the vision table awaiting the owners' word); 3-2's phone path
 # (scene tag phone_use true opens or keeps the wait, also in a window that is not measurable; rule_table.phone_path);
 # and the wheelchair rule: aid_use with the class wheelchair opens 1-2, never 1-1, and once a placed window of the
-# session read it, measurable or not, the session gets no 1-1 (SessionState.wheelchair_seen).
-RULES_VERSION = "rule_table_v1"
+# session read it, measurable or not, the session gets no 1-1 (SessionState.wheelchair_seen); and the 2-1 ask: the
+# 크게 보기 ask large_text opens on a zoom attempt or on scene tag face_approach after a press in the session, with no
+# options-dialog gate, so the help ring opens only once that ask was withdrawn in the screen visit; and the 4-2 pause:
+# only looking_around lowers it to lost_pause_s_vision, a gaze at the screen no longer does; and 2-2 on a voice input:
+# a voice request accepted since the previous window counts as the new customer's first action as a press does (in a
+# measurable window).
+# v2 (2026-12-01), against v1:
+# - the order screen's answer to an ask reaches the table (POST /sessions/{id}/support-reactions, rule_table.react):
+#   accept / refuse end the held ask at once and record it active / refused for the session, revert moves it into
+#   refused, answered (the 2-2 dialog) withdraws it in its scope as a lapse; a decision no longer held still records
+#   accept / refuse / revert; a refuse or revert is final for that support in the session (a later accept does not
+#   make it active).
+# - 4-2 points at the next button: cart-add (options dialog open, a back or a pause), review-open (menu, dialog known
+#   closed, the session's cart known not empty, a pause only), order-submit (review screen, a pause only; it replaces
+#   cart:*:decrease); a back opens no 4-2 on the plain menu or the review screen; the session's cart is read in every
+#   window under the demonstration switch.
+# - 3-1's cart_progress: the notice and the encouragement line also go once the session's cart quantity has grown since
+#   the notice opened (the screen-forward withdrawal stays); a withdrawn 3-1 shuts both variants in its tag scope.
+# - the input line's misses_recent and backs_recent are summed over touch_span_s as fixes_recent is (in v1 they were the
+#   window's own counts, now misses_segment and backs_segment).
+# - a held ask of one of the three screen modes (1-1, 1-2, 2-1 / 4-1) or the 2-1 help ring is withdrawn in its scope at
+#   the first window, measurable or not, in which another mode is on (reason "withdraw condition other_mode_on"); in v1
+#   another mode shut only new rows.
+# - the input line's voice_inputs counts the session's voice requests, and the utterances the order screen handled
+#   itself (touch.interaction voice_command_ids), that no window has used yet: only a placed, measurable window uses
+#   them, only voice requests accepted at or before its own request arrived, and not while its decision leaves a
+#   pending 2-2 event for later (a held ask, a window that only withdraws);
+#   in v1: the voice requests accepted since the previous window was read, used up by any window.
+# - the input line's pause_s in a screen visit without input (the order screen sends since_last_input_ms null): the time
+#   spent in that visit (touch.dwell_ms), with the voice and the order not busy and the options dialog's state known, so
+#   the review screen reached by a press of the menu visit can pause (in v1 the pause stayed unknown there).
+RULES_VERSION = "rule_table_v2"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
-QUESTIONS_VERSION = "jev_questions_v2"
+# v3 (2026-12-01): large_text's fit criteria name both of its cues, the zoom attempt and the face close to the screen
+# (the face path of the 2-1 ask), and the stages' state carries the keys the decision's own question adds
+# (jev_questions.with_decision_cues: the 2-1 keys reach Jev with the 2-1 question, which names them).
+# v4 (2026-12-01): the touch counts misses_recent and backs_recent given to Jev are sums over touch_span_s (before: the
+# window's own counts).
+QUESTIONS_VERSION = "jev_questions_v4"
 
 
 @dataclass(frozen=True)
@@ -343,13 +396,21 @@ class PairedVision:
         (rule_table.scene_tag): status true when ANY window in the bound says true, with t the end (epoch seconds) of
         the freshest such window; otherwise false when the latest window says false; otherwise "unknown". One item per
         name that some window in the bound carries. The aid_use item also carries aid_class: the class in the evidence
-        of the window that gave it its true status (AID_CLASS_EVENT, AID_CLASS_OBS), None without one.
+        of the window that gave it its true status (AID_CLASS_EVENT, AID_CLASS_OBS), None without one; and, apart from
+        it, wheelchair_seen: whether any window in the bound that says true names the class wheelchair, so an earlier
+        wheelchair is not lost behind a later stick class (1-1).
 
         A tag may hold in one 1 s segment only, and one touch window reads two segments: a true in the earlier one must
         not be lost behind the later one. No number: the bound is the pairing's own. (user_changed holds in about three
         windows in a row for one change; 2-2 counts its events by id when the engine window arrives, not from here.)
         """
         windows = self.windows or (self.latest,)
+
+        def named_class(tag: dict) -> str | None:   # the class in the tag's aid_head evidence, None without one
+            return next((e.get("value") for e in tag.get("evidence") or ()
+                         if str(e.get("event_id", "")).startswith(AID_CLASS_EVENT + "@")
+                         and e.get("obs") == AID_CLASS_OBS), None)
+
         states = []
         for name in names:
             carried = [(w, tag) for w in windows for tag in w.scene_tags if tag.get("name") == name]
@@ -361,10 +422,8 @@ class PairedVision:
             freshest = max(trues, key=lambda item: item[0]) if trues else None
             state = {"name": name, "status": status, "t": freshest[0].timestamp() if freshest else None}
             if name == AID_USE:
-                state["aid_class"] = None if freshest is None else next(
-                    (e.get("value") for e in freshest[1].get("evidence") or ()
-                     if str(e.get("event_id", "")).startswith(AID_CLASS_EVENT + "@") and e.get("obs") == AID_CLASS_OBS),
-                    None)
+                state["aid_class"] = None if freshest is None else named_class(freshest[1])
+                state["wheelchair_seen"] = any(named_class(tag) == WHEELCHAIR for _, tag in trues)
             states.append(state)
         return states
 

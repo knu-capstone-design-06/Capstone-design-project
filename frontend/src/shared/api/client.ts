@@ -10,6 +10,7 @@ import type {
   Order,
   OrderCreateRequest,
   ProductList,
+  SupportReactionRequest,
 } from './types.ts';
 
 const ORDER_REQUEST_TIMEOUT_MS = 15_000;
@@ -119,6 +120,18 @@ export function createBackendApi(baseUrl: string, fetcher: typeof fetch = fetch)
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(features),
+        signal,
+      });
+    },
+    /**
+     * 손님이 지원 묻기에 한 대답을 알립니다(시연 스위치). 응답 본문은 없습니다(204). 부르는 쪽은 기다리지 않습니다.
+     * 세션의 다른 요청과 같은 시간 제한(ORDER_REQUEST_TIMEOUT_MS)을 둬, 답이 오지 않는 요청이 그 세션의 다음 대답을 막지 않게 합니다.
+     */
+    sendSupportReaction(sessionId: string, body: SupportReactionRequest, signal?: AbortSignal): Promise<unknown> {
+      return orderRequest(`${sessionPath(sessionId)}/support-reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
         signal,
       });
     },

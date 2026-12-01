@@ -67,7 +67,7 @@ class VisionWindowEntryTests(unittest.TestCase):
         self.assertIsNotNone(kept.received_at.tzinfo)
 
     def test_the_body_may_leave_out_its_session_id_and_other_keys_are_not_read(self):
-        # The engine sends no `detectors` (review row 13): the model does not carry it; a key it does not know is
+        # The engine sends no `detectors`: the model does not carry it; a key it does not know is
         # ignored, as for every request model here.
         session_id = self.session()
         body = engine_window(session_id, detectors={"heads": "yes"})
@@ -500,7 +500,7 @@ class PairedFeaturesTests(FeaturesAppCase):
                                                      "face_seen", "scene_tags", "situation_window_end"})
         self.assertEqual(record.vision_window["situation_window_end"], at(2), "one window gave both")
         self.assertEqual(record.vision_window["scene_tags"], ENGINE_WINDOW["observations"]["scene_tags"],
-                         "the paired window's scene tags, for the later rows (review row 13)")
+                         "the paired window's scene tags, for the later rows")
         self.assertEqual((record.vision_window["window_start"], record.vision_window["window_end"]), (at(1), at(2)))
 
     def test_a_tag_in_the_earlier_of_two_segments_opens_3_1(self):
@@ -562,18 +562,21 @@ class PairedFeaturesTests(FeaturesAppCase):
 
     def test_without_an_engine_window_record_and_answer_are_those_of_the_pre_integration_backend(self):
         # Fixed values: the same window (menu, one tap and one back, 10:00:00-10:00:02) through the backend of the base
-        # commit 1a8852c, before this integration, with the same ai-engine stub (review row 11).
+        # commit 1a8852c, before this integration, with the same ai-engine stub, so the integration is shown to leave
+        # them unchanged.
         response, record = self.features(0, 2, backs=1)
         self.assertEqual(response.content, b'{"session_id":"' + self.session_id.encode()
                          + b'","ai_available":true,"states":{"normal":0.167,"touch_difficulty":0.833,'
                            b'"navigation_difficulty":0.0,"visual_difficulty":0.056,"hesitation":0.1},'
                            b'"model_version":"dummy-0.1"' + PLACEHOLDER_BYTES)
-        # The input fields the scene rows added after it are None without the switch.
+        # The input fields the scene rows added after it are None without the switch, but for the window's own contract
+        # counts that misses_recent and backs_recent are summed from (misses_segment, backs_segment).
         self.assertEqual(record.inputs, {
             "t": 1795600802.0, "measurable": True, "situation": None, "screen": "menu", "steps_left": 2, "gaze": None,
             "misses_recent": 0, "fixes_recent": None, "backs_recent": 1, "pause_s": None, "taps_segment": 1,
             "progress_segment": None, "options_open": None, "cart_items": None, "fixes_segment": None,
-            "zoom_attempts_segment": None, "zoom_attempt": None, "can_offer": None, "supports_on": None})
+            "zoom_attempts_segment": None, "zoom_attempt": None, "can_offer": None, "supports_on": None,
+            "voice_inputs": None, "misses_segment": 0, "backs_segment": 1})
         self.assertEqual(record.decision, {
             "transition": "open", "support": "highlight_next_action", "scene": "4-2", "action": "apply",
             "decision_id": "d0001", "reason": "row 4-2 rank 7", "tag": None,
@@ -658,9 +661,27 @@ class SwitchOnTests(FeaturesAppCase):
             "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
             "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 2})
         other = self.new_session()
-        self.assertEqual(self.support(0, 2, session_id=other, backs=1, screen="review"), {
+        self.assertEqual(self.support(0, 2, session_id=other, backs=1, screen="review"), PLACEHOLDER_SUPPORT,
+                         "a back on the review screen points at nothing")
+        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
+        self.assertEqual(self.support(2, 4, session_id=other, screen="review", interaction=paused), {
             "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
-            "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 1, "target_id": "cart:*:decrease"})
+            "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 1, "target_id": "order-submit"})
+
+    def test_a_pause_on_the_menu_with_a_cart_answers_the_highlight_on_the_review_button(self):
+        # The session's own cart is read in a window without a press (a pause): empty, no row; one item, [주문 확인].
+        paused = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
+        response, record = self.features(0, 2, interaction=paused)
+        self.assertEqual((record.inputs["cart_items"], response.json()["support"]), (0, PLACEHOLDER_SUPPORT))
+        added = self.client.post(f"/api/v1/sessions/{self.session_id}/cart/items", json={
+            "product_id": "americano", "temperature": "iced", "quantity": 1, "expected_version": 0,
+        }, headers={"Idempotency-Key": str(uuid4())})
+        self.assertEqual(added.status_code, 200)
+        response, record = self.features(2, 4, taps=0, interaction=paused)
+        self.assertEqual((record.inputs["taps_segment"], record.inputs["cart_items"]), (0, 1))
+        self.assertEqual(response.json()["support"], {
+            "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
+            "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 2, "target_id": "review-open"})
 
     def test_a_3_1_notice_answers_step_guide_with_its_message_and_progress_line(self):
         self.engine(2, QUEUE)
@@ -668,6 +689,21 @@ class SwitchOnTests(FeaturesAppCase):
             "preset": "step_guide", "requires_confirmation": False, "decided_by": "rule_placeholder",
             "name": NOTICE, "decision_id": "d0001", "steps_left": 2, "target_id": "cart_progress",
             "message_id": "steps_left_notice"})
+
+    def test_a_3_1_notice_goes_once_the_sessions_cart_has_grown_and_stays_shut_in_its_scope(self):
+        self.engine(2, QUEUE)
+        _, record = self.features(2, 4)
+        self.assertEqual((record.decision["support"], record.inputs["cart_items"]), (NOTICE, 0))
+        added = self.client.post(f"/api/v1/sessions/{self.session_id}/cart/items", json={
+            "product_id": "americano", "temperature": "iced", "quantity": 1, "expected_version": 0,
+        }, headers={"Idempotency-Key": str(uuid4())})
+        self.assertEqual(added.status_code, 200)
+        self.engine(4, QUEUE)
+        response, record = self.features(4, 6)
+        self.assertEqual((record.decision["transition"], record.inputs["cart_items"], response.json()["support"]),
+                         ("withdraw", 1, PLACEHOLDER_SUPPORT))
+        self.engine(6, QUEUE)
+        self.assertEqual(self.support(6, 8), PLACEHOLDER_SUPPORT, "the same tag on the same screen: stays shut")
 
     def test_a_3_2_wait_answers_its_name_with_preset_none(self):
         self.engine(2, BUSY)
@@ -720,7 +756,7 @@ class SwitchOnTests(FeaturesAppCase):
                     "message_id": "steps_left_notice"})
 
     def test_a_face_in_the_window_that_gave_the_situation_makes_a_touchless_window_measurable(self):
-        # Review round 2 row 33: the tag held in the earlier segment with a face; the face was lost in the later one
+        # The tag held in the earlier segment with a face; the face was lost in the later one
         # (a full turn toward the people behind); no tap in the window.
         self.engine(3, QUEUE, face_seen=True)
         self.engine(4, "none", face_seen=False)
@@ -801,9 +837,9 @@ class PilotBlockOnTests(PilotBlockCase):
 
     def test_a_pause_opens_the_4_2_highlight_on_the_options_target_at_the_tables_own_pause(self):
         for name, gaze, pause_min in (("lost_pause_s, gaze away", False, PILOT_PARAMS.lost_pause_s),
-                                      ("lost_pause_s_vision, facing", True, PILOT_PARAMS.lost_pause_s_vision)):
+                                      ("lost_pause_s, facing (a gaze no longer lowers it)", True, PILOT_PARAMS.lost_pause_s)):
             with self.subTest(name):
-                block = interaction_block(since_last_input_excluding_system_busy_ms=pause_min * 1000)
+                block = interaction_block(since_last_input_excluding_system_busy_ms=int(pause_min * 1000))
                 response, record, session_id = self.paused(block, gaze)
                 self.assertEqual((record.inputs["pause_s"], record.inputs["options_open"]), (pause_min, True))
                 self.assertEqual((record.decision["transition"], record.decision["support"]), ("open", HIGHLIGHT))
@@ -812,7 +848,7 @@ class PilotBlockOnTests(PilotBlockCase):
                 self.assertEqual(response.json()["support"], {
                     "preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
                     "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 2, "target_id": "cart-add"})
-                below = interaction_block(since_last_input_excluding_system_busy_ms=pause_min * 1000 - 1)
+                below = interaction_block(since_last_input_excluding_system_busy_ms=int(pause_min * 1000) - 1)
                 _, record, _ = self.paused(below, gaze)
                 self.assertEqual(record.decision["transition"], "none", "one millisecond short of the table's pause")
 
@@ -844,7 +880,9 @@ class PilotBlockOnTests(PilotBlockCase):
                 self.assertEqual((record.inputs["pause_s"], record.decision["support"]),
                                  (PILOT_PARAMS.lost_pause_s, HIGHLIGHT))
 
-    def test_a_malformed_block_is_not_read_and_the_window_is_still_answered(self):
+    def test_a_malformed_block_is_refused_and_records_nothing(self):
+        # touch.interaction is the contract's TouchInteraction (#106): a block that fails it is a 422 and the window is
+        # not judged.
         malformed = {
             "not an object": "oops", "a list": [1, 2], "no schema_version": {"options_open": True},
             "another schema": interaction_block(schema_version="touch-interaction-pilot-v2"),
@@ -856,13 +894,92 @@ class PilotBlockOnTests(PilotBlockCase):
         }
         for name, block in malformed.items():
             with self.subTest(name):
-                response, record, _ = self.paused(block)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual((record.inputs["pause_s"], record.inputs["options_open"]), (None, None))
+                session_id = self.new_session()
+                response = self.client.post(f"/api/v1/sessions/{session_id}/features",
+                                            json=touch_body(2, 4, taps=0, interaction=block))
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(self.repository.windows(session_id), [])
 
     def test_the_block_never_reaches_ai_engine(self):
         self.paused(interaction_block())
         self.assertEqual(set(self.ai_requests[-1]["touch"]), CONTRACT_TOUCH)
+
+
+# A screen visit in which the customer has made no input yet: the order screen sends since_last_input_ms null.
+NO_INPUT = {"since_last_input_ms": None, "since_last_input_excluding_system_busy_ms": None, "options_open": False}
+
+
+class VisitPauseTests(PilotBlockCase):
+    """A screen visit without input pauses for the time spent in it (touch.dwell_ms), so the review screen reached by a
+    press of the menu visit can open 4-2 on [주문하기]; the pause's other rules stay."""
+
+    def settings(self):
+        return Settings(_env_file=None, openai_api_key=None, decision_send_support=True)
+
+    def visit(self, start_s, end_s, dwell_ms, session_id=None, taps=0, backs=0, screen="menu", **block):
+        """(response, record) of a /features window whose touch.dwell_ms is dwell_ms, after an engine window with a face
+        (measurable without a press)."""
+        session_id = session_id or self.session_id
+        self.engine(end_s, "unknown", gaze=False, session_id=session_id)
+        body = touch_body(start_s, end_s, taps=taps, backs=backs, screen=screen, interaction=interaction_block(**block))
+        body["touch"]["dwell_ms"] = dwell_ms
+        response = self.client.post(f"/api/v1/sessions/{session_id}/features", json=body)
+        self.assertEqual(response.status_code, 200)
+        return response, self.repository.windows(session_id)[-1]
+
+    def target(self, response):
+        support = response.json()["support"]
+        return (support.get("name"), support.get("target_id"))
+
+    def test_a_review_visit_without_input_opens_the_order_button_highlight_after_the_pause(self):
+        bound = int(PILOT_PARAMS.lost_pause_s * 1000)
+        for dwell, opened in ((bound, (HIGHLIGHT, "order-submit")), (bound - 1, (None, None))):
+            with self.subTest(dwell=dwell):
+                response, record = self.visit(2, 4, dwell, session_id=self.new_session(), screen="review", **NO_INPUT)
+                self.assertEqual((record.inputs["pause_s"], self.target(response)), (dwell / 1000, opened))
+
+    def test_a_menu_visit_without_input_after_a_return_opens_the_review_button_highlight_with_a_cart(self):
+        bound = int(PILOT_PARAMS.lost_pause_s * 1000)
+        for dwell, opened in ((bound, (HIGHLIGHT, "review-open")), (bound - 1, (None, None))):
+            with self.subTest(dwell=dwell):
+                session_id = self.new_session()
+                self.assertEqual(self.client.post(f"/api/v1/sessions/{session_id}/cart/items", json={
+                    "product_id": "americano", "temperature": "iced", "quantity": 1, "expected_version": 0,
+                }, headers={"Idempotency-Key": str(uuid4())}).status_code, 200)
+                self.visit(2, 4, 3000, session_id=session_id, taps=1, screen="review", options_open=False,
+                           since_last_input_ms=500, since_last_input_excluding_system_busy_ms=500)   # [메뉴 더 고르기]
+                response, record = self.visit(4, 6, dwell, session_id=session_id, backs=1, **NO_INPUT)
+                self.assertEqual((record.inputs["cart_items"], record.inputs["pause_s"], self.target(response)),
+                                 (1, dwell / 1000, opened))
+
+    def test_the_visit_pause_stays_unknown_while_the_kiosk_listens_or_is_busy_or_the_dialog_state_is_not_known(self):
+        dwell = int(PILOT_PARAMS.lost_pause_s * 1000) * 2
+        cases = {"listening": {"voice_phase": "listening"}, "microphone active": {"microphone_active": True},
+                 "voice busy": {"voice_busy": True}, "order busy": {"order_busy": True},
+                 "busy not known": {"voice_busy": None}, "options dialog not known": {"options_open": None}}
+        for name, changes in cases.items():
+            with self.subTest(name):
+                response, record = self.visit(2, 4, dwell, session_id=self.new_session(), screen="review",
+                                              **{**NO_INPUT, **changes})
+                self.assertEqual((record.inputs["pause_s"], response.json()["support"]), (None, PLACEHOLDER_SUPPORT))
+        older = {k: v for k, v in interaction_block(**NO_INPUT).items() if k != "since_last_input_ms"}
+        session_id = self.new_session()
+        self.engine(4, "unknown", gaze=False, session_id=session_id)
+        body = touch_body(2, 4, taps=0, screen="review", interaction=older)
+        body["touch"]["dwell_ms"] = dwell
+        response = self.client.post(f"/api/v1/sessions/{session_id}/features", json=body)
+        self.assertEqual(response.status_code, 422, "a block without since_last_input_ms is refused (TouchInteraction, #106)")
+        self.assertEqual(self.repository.windows(session_id), [])
+
+    def test_a_visit_with_input_keeps_the_corrected_pause_and_the_options_dialog_case_is_unchanged(self):
+        long_visit = int(PILOT_PARAMS.lost_pause_s * 1000) * 2
+        response, record = self.visit(2, 4, long_visit, session_id=self.new_session(), options_open=True,
+                                      since_last_input_ms=1500, since_last_input_excluding_system_busy_ms=1000)
+        self.assertEqual((record.inputs["pause_s"], response.json()["support"]), (1.0, PLACEHOLDER_SUPPORT),
+                         "a press in the visit: the corrected value, not the visit's time")
+        response, _ = self.visit(2, 4, long_visit, session_id=self.new_session(), options_open=True,
+                                 since_last_input_excluding_system_busy_ms=int(PILOT_PARAMS.lost_pause_s * 1000))
+        self.assertEqual(self.target(response), (HIGHLIGHT, "cart-add"))
 
 
 class PilotBlockOffTests(PilotBlockCase):
@@ -885,7 +1002,7 @@ class PilotBlockOffTests(PilotBlockCase):
 
 
 class KeptExecutionTests(FeaturesAppCase):
-    """A kept support answers with the execution fields of the window being answered (review row 2)."""
+    """A kept support answers with the execution fields of the window being answered."""
 
     def settings(self):
         return Settings(_env_file=None, openai_api_key=None, decision_send_support=True)
@@ -927,7 +1044,7 @@ class KeptExecutionTests(FeaturesAppCase):
 
 
 class DecisionLogTests(FeaturesAppCase):
-    """Under the switch, one INFO line per /features window (review row 9)."""
+    """Under the switch, one INFO line per /features window, so a run can be read afterwards."""
 
     LOGGER = "app.modules.sessions.service"
 
@@ -969,7 +1086,7 @@ class DecisionLogTests(FeaturesAppCase):
 
 class SecondReadTests(FeaturesAppCase):
     """A tagged engine window lies in the bound of the touch window it ended in and of the next one, so it may be
-    read twice; the rule table does not open a second support from it (review round 5)."""
+    read twice; the rule table does not open a second support from it."""
 
     def settings(self):
         return Settings(_env_file=None, openai_api_key=None, decision_send_support=True)

@@ -20,6 +20,8 @@ export type {
   SessionCreateResponse,
   StateScores,
   SupportDecision,
+  SupportReaction,
+  SupportReactionRequest,
   TouchFeatures,
   UIPreset,
   VisionFeatures,

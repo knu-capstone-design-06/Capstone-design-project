@@ -69,6 +69,18 @@ def shadow_state(inp: WindowInput, state: SessionState, touch: TouchFeatures | N
     return result
 
 
+def with_decision_cues(state: dict, decision: Decision) -> dict:
+    """The stage state with the keys the decision's own question adds to its state (the 2-1 rows: touch.zoom_attempt,
+    vision.face_approach; rule_table.jev_request), so that Jev gets the cues the question names: a question about
+    cues its state leaves out cannot be answered from the state."""
+    asked = (decision.jev_request or {}).get("state") or {}
+    for part in ("touch", "vision"):
+        extra = {key: value for key, value in (asked.get(part) or {}).items() if key not in state.get(part, {})}
+        if extra:
+            state = {**state, part: {**state[part], **extra}}
+    return state
+
+
 def shadow_questions(decision: Decision) -> dict[str, dict]:
     """The five state questions, and the decision's own question (fit / choice) when it opened one."""
     questions = dict(STATE_QUESTIONS)
@@ -111,7 +123,8 @@ class ScoreStage:
     name = "state_scores"
 
     def build(self, ctx: StageInput) -> tuple[dict, dict[str, dict]]:
-        return with_previous(shadow_state(ctx.inp, ctx.state, ctx.touch), ctx.previous), shadow_questions(ctx.decision)
+        state = with_decision_cues(shadow_state(ctx.inp, ctx.state, ctx.touch), ctx.decision)
+        return with_previous(state, ctx.previous), shadow_questions(ctx.decision)
 
 
 NO_SUPPORT = "none"
@@ -140,7 +153,7 @@ class SupportChoiceStage:
         offered = [support for support in candidates if support in WHAT]
         criteria = {support: WHAT[support] for support in offered}
         criteria[NO_SUPPORT] = "Show nothing new in this window; the user is doing fine or already has the help they need"
-        state = with_previous(shadow_state(ctx.inp, ctx.state, ctx.touch), ctx.previous)
+        state = with_previous(with_decision_cues(shadow_state(ctx.inp, ctx.state, ctx.touch), ctx.decision), ctx.previous)
         state["candidates"] = offered
         return state, {"support_choice": {
             "type": "choice",

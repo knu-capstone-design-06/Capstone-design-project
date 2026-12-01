@@ -16,10 +16,13 @@ const errorCopy: Record<VoiceInputError, string> = {
   timeout: '음성 응답이 늦어지고 있어요. 화면을 눌러 주문해 주세요.',
 };
 
+/** 장바구니를 바꾸지 않고 끝난 말(completed)의 확인 문장입니다. 말로 주문은 이 문장을 읽은 뒤 다시 듣습니다(OrderPage). */
+export const voiceCheckedCopy = '말씀을 확인했어요.';
+
 function resultCopy(result: VoiceRequestStatus): string {
   switch (result.status) {
     case 'completed': return result.reply_text?.trim() || (result.actions.includes('cart_updated')
-      ? '음성 주문 결과를 장바구니에 반영하고 있어요.' : '말씀을 확인했어요.');
+      ? '음성 주문 결과를 장바구니에 반영하고 있어요.' : voiceCheckedCopy);
     case 'needs_confirmation': return result.reply_text || '말씀하신 내용을 확인해 주세요.';
     case 'needs_clarification': return result.reply_text || '원하는 메뉴와 옵션을 다시 말씀해 주세요.';
     case 'ignored': return '';

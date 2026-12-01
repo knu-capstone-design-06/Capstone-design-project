@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 from app.modules.decision.repository import RETENTION, DecisionRepository
 from app.modules.decision.rule_table import apply, decide, react, scene_tag, tick
 from app.modules.decision.schemas import (
-    AID_USE, APPROACH, BIG, BUSY, CHANGED, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW, LOWER, NO_FIRST_PRESS,
-    NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS, PHONE, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, QUEUE, SEATED, SWAP, UNKNOWN,
+    AID_USE, APPROACH, AROUND, BIG, BUSY, CHANGED, DELAY, HIGHLIGHT, HOLD_TIMER, LARGE_TEXT, LARGE_VIEW, LOWER,
+    NO_FIRST_PRESS, NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS, NOTICE, PHONE, PILOT_PARAMS, PREVIOUS_BEFORE_PRESS, QUEUE, SEATED, SWAP, UNKNOWN,
     VOICE, WAIT, ChangeNote, PairedVision, SessionState, VisionWindow, WindowInput,
 )
 from app.modules.decision.service import DecisionService, recent_signals
@@ -387,7 +387,7 @@ class StartAskTests(unittest.TestCase):
                     self.assertEqual([opened(d) for d in decisions], [None, None, support])
 
     def test_no_other_row_reads_the_screens_ask_gate(self):
-        cases = (({"tags": {APPROACH: True}}, LARGE_VIEW), ({"zoom_attempt": True}, LARGE_TEXT),
+        cases = (({"tags": {APPROACH: True}}, LARGE_TEXT), ({"zoom_attempt": True}, LARGE_TEXT),
                  (FACING_TREMOR, BIG), ({"backs_recent": P.lost_back_min}, HIGHLIGHT))
         for fields, row in cases:
             with self.subTest(row):
@@ -460,6 +460,28 @@ class StartAskTests(unittest.TestCase):
         _, (fresh,) = play(SessionState(), line(3, tags=tags, aid_class="cane"))
         self.assertEqual(opened(fresh), VOICE, "a new session's cane and first press: the voice ask")
 
+    def test_a_wheelchair_in_the_earlier_engine_window_of_the_bound_shuts_1_1_behind_a_later_cane(self):
+        # Review of #107 on 653d140: the engine windows ending at 1 s (wheelchair) and 2 s (cane), both in the bound of
+        # the first-press window (1, 2]; the class of aid_use stays the freshest one's (cane).
+        def aid(end_s, cls):
+            window = engine(end_s, aid_use=True)
+            window.scene_tags[0]["evidence"] = [
+                {"event_id": f"aid_head@{end_s}", "obs": "aid_class", "value": cls, "t": float(end_s)}]
+            return window
+
+        def first_press(*windows):
+            situation = {"name": "none", "evidence": [], "confidence": "unknown",
+                         "tags": paired(*windows).scene_tag_states()}
+            return WindowInput(t=2, measurable=True, situation=situation, screen="menu", steps_left=STEPS["menu"],
+                               taps_segment=1)
+
+        state, (none,) = play(SessionState(), first_press(aid(1, "wheelchair"), aid(2, "cane")))
+        self.assertEqual((opened(none), state.wheelchair_seen), (None, True), "no voice ask, and none in the session")
+        _, (lower,) = play(SessionState(), first_press(aid(1, "cane"), aid(2, "wheelchair")))
+        self.assertEqual(opened(lower), LOWER, "the order reversed: the freshest class is the wheelchair")
+        _, (voice,) = play(SessionState(), first_press(aid(2, "cane")))
+        self.assertEqual(opened(voice), VOICE, "a new session's cane alone: the voice ask")
+
     def test_only_stick_classes_leave_the_session_without_the_wheelchair_record(self):
         tags = {SEATED: False, AID_USE: True}
         state, decisions = play(SessionState(), line(10, tags=tags, aid_class="crutch"),
@@ -496,17 +518,29 @@ class StartAskTests(unittest.TestCase):
 
 
 class RecentSignalsTests(unittest.TestCase):
-    """The two scene-signal counts summed over touch_span_s, window by window."""
+    """The two scene-signal counts and the contract's misses and backs summed over touch_span_s, window by window."""
 
     @staticmethod
-    def counts(fixes, zooms=0):
-        return {"fixes_segment": fixes, "zoom_attempts_segment": zooms}
+    def counts(fixes, zooms=0, misses=0, backs=0):
+        return {"fixes_segment": fixes, "zoom_attempts_segment": zooms, "misses_segment": misses, "backs_segment": backs}
 
     def test_the_windows_ending_inside_the_span_are_summed_with_this_one(self):
-        earlier = [(4.0, self.counts(5)), (5.0, self.counts(1, 1)), (8.0, self.counts(2, 1)), (10.0, self.counts(7))]
-        self.assertEqual(recent_signals(self.counts(1), earlier, 10.0, P.touch_span_s),
-                         {"fixes_recent": 3, "zoom_attempt": True},
+        earlier = [(4.0, self.counts(5, backs=1)), (5.0, self.counts(1, 1, misses=4)), (8.0, self.counts(2, 1, 1, 1)),
+                   (10.0, self.counts(7, misses=9, backs=9))]
+        self.assertEqual(recent_signals(self.counts(1, misses=2), earlier, 10.0, P.touch_span_s),
+                         {"fixes_recent": 3, "zoom_attempt": True, "misses_recent": 3, "backs_recent": 1},
                          "(5, 10): the window ending at 5 s is out, and one recorded at 10 s is not this one")
+
+    def test_a_back_counts_while_its_window_ends_in_the_span(self):
+        # A back and the options dialog opened in a later 1 s window both reach 4-2 (the back is counted over the span).
+        backs = {6: 1}                                    # the order screen's 1 s windows; a back in the one ending 6 s
+
+        def backs_recent(t):
+            earlier = [(float(end), self.counts(0, backs=backs.get(end, 0))) for end in range(1, t)]
+            return recent_signals(self.counts(0, backs=backs.get(t, 0)), earlier, float(t), P.touch_span_s)["backs_recent"]
+
+        self.assertEqual([backs_recent(t) for t in range(5, 13)], [0, 1, 1, 1, 1, 1, 0, 0],
+                         "counted in the windows ending 6 s to 10 s; out from 11 s (6 s is not after 11 - 5)")
 
     def test_with_1_s_windows_the_sum_covers_this_window_and_the_four_before_it(self):
         def windows(fixes):
@@ -520,10 +554,11 @@ class RecentSignalsTests(unittest.TestCase):
 
     def test_no_zoom_attempt_is_false_and_a_missing_count_unknown(self):
         self.assertEqual(recent_signals(self.counts(0), [(8.0, self.counts(0))], 10.0, P.touch_span_s),
-                         {"fixes_recent": 0, "zoom_attempt": False})
+                         {"fixes_recent": 0, "zoom_attempt": False, "misses_recent": 0, "backs_recent": 0})
         self.assertEqual(recent_signals(self.counts(1), [(8.0, self.counts(None, None))], 10.0, P.touch_span_s),
-                         {"fixes_recent": None, "zoom_attempt": None})
-        self.assertEqual(recent_signals({}, [], 10.0, P.touch_span_s), {"fixes_recent": None, "zoom_attempt": None},
+                         {"fixes_recent": None, "zoom_attempt": None, "misses_recent": 0, "backs_recent": 0})
+        self.assertEqual(recent_signals({}, [], 10.0, P.touch_span_s),
+                         {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None},
                          "no block in this window (the switch off)")
 
 
@@ -536,12 +571,49 @@ def changed_state(*ids):
 class NewCustomerRowTests(unittest.TestCase):
     """2-2 continue_or_new_order: a press with a cart after a new-customer event; the first press uses the event."""
 
+    def test_a_press_that_withdraws_a_held_3_2_wait_keeps_the_event_for_the_next_press(self):
+        # The leaving customer's phone opened the 3-2 wait; the new customer's first press only withdraws it.
+        state, (wait,) = play(changed_state(), phone_line(10))
+        self.assertEqual(opened(wait), WAIT)
+        state, (withdrawn,) = play(state, line(12, cart_items=1))
+        self.assertEqual((withdrawn.transition, withdrawn.support, state.user_changed_pending), ("withdraw", WAIT, [A]),
+                         "the withdrawing press does not use the event")
+        _, (asked,) = play(state, line(14, cart_items=1))
+        self.assertEqual(opened(asked), SWAP, "the next press opens 2-2")
+
+    def test_a_press_that_withdraws_a_held_4_2_highlight_with_progress_keeps_the_event_for_the_next_press(self):
+        # A held 4-2 (or 3-1) withdrawn by a press that moves the order on (cart_progress).
+        state, (shown,) = play(changed_state(), line(10, screen="review", taps=0, pause_s=P.lost_pause_s))
+        self.assertEqual(opened(shown), HIGHLIGHT)
+        state, (withdrawn,) = play(state, line(12, screen="review", cart_items=1, progress_segment=True))
+        self.assertEqual((withdrawn.transition, withdrawn.support, state.user_changed_pending), ("withdraw", HIGHLIGHT, [A]))
+        _, (asked,) = play(state, line(14, screen="review", cart_items=1))
+        self.assertEqual(opened(asked), SWAP)
+
     def test_a_press_with_a_cart_after_the_event_opens_the_question(self):
         state, (asked,) = play(changed_state(), line(10, cart_items=1))
         self.assertEqual((asked.transition, asked.support, asked.scene, asked.action, asked.rank, asked.scope),
                          ("open", SWAP, "2-2", "propose", 0, ("swap", A)))
         self.assertEqual(asked.form(), ("none", True))
         self.assertEqual(state.user_changed_pending, [], "used up")
+
+    def test_a_voice_input_counts_as_the_new_customers_first_press(self):
+        """Voice ordering has no press: a voice request the session's voice API accepted since the previous window is the
+        new customer's first action, as a press is."""
+        state, (asked,) = play(changed_state(), line(10, taps=0, voice_inputs=1, cart_items=1))
+        self.assertEqual((asked.transition, asked.support, asked.scope, state.user_changed_pending),
+                         ("open", SWAP, ("swap", A), []), "a cart: 2-2 opens and the event is used")
+        state, (none,) = play(changed_state(), line(10, taps=0, voice_inputs=1, cart_items=0))
+        self.assertEqual((opened(none), state.user_changed_pending), (None, []), "an empty cart: the event is used, no question")
+        state, (none,) = play(SessionState(first_press=True), line(10, taps=0, voice_inputs=1, cart_items=1))
+        self.assertEqual((opened(none), state.user_changed_pending, state.user_changed_seen), (None, [], []),
+                         "no event: nothing new")
+        quiet = replace(line(10, taps=0, voice_inputs=1, cart_items=1), measurable=False)
+        state, (none,) = play(changed_state(), quiet)
+        self.assertEqual((opened(none), state.user_changed_pending), (None, [A]),
+                         "a window that is not measurable cannot open 2-2, so the event waits")
+        state, (asked,) = play(SessionState(), line(10, taps=0, voice_inputs=1))
+        self.assertFalse(state.first_press, "a voice input is not the session's first press")
 
     def test_not_without_the_event_the_press_or_the_cart(self):
         _, (none,) = play(SessionState(first_press=True), line(10, cart_items=1))
@@ -609,39 +681,73 @@ FACING_TREMOR = {"fixes_recent": P.tremor_miss_min, "gaze": True}   # what opens
 
 
 class LowVisionRowTests(unittest.TestCase):
-    """2-1: the 크게 보기 ask on a zoom attempt, the help ring on a face approach alone."""
+    """2-1: the 크게 보기 ask on a zoom attempt or on a face approach after a press; the help ring once that ask lapsed."""
 
     def test_a_zoom_attempt_opens_the_large_view_ask_and_no_attempt_does_not(self):
         _, (asked,) = play(SessionState(), line(10, zoom_attempt=True, tags={APPROACH: True}))
         self.assertEqual((asked.support, asked.scene, asked.action, asked.rank, asked.scope[0]),
                          (LARGE_TEXT, "2-1", "propose", 6, "screen"))
         self.assertEqual(asked.form(), ("large_text", True))
-        self.assertEqual(asked.cues, {"zoom_attempt": True, APPROACH: True})
+        self.assertEqual(asked.cues, {"zoom_attempt": True, APPROACH: True, "held_by": ["zoom_attempt", APPROACH]})
         self.assertEqual(asked.policy["kind"], "fit")
         state = asked.jev_request["state"]
         self.assertEqual((state["touch"]["zoom_attempt"], state["vision"]["face_approach"]), (True, True))
         question = asked.jev_request["questions"]["proposal_fits"]
         self.assertEqual(question["instructions"]["proposed_support"]["what"],
                          "Ask the user whether the text should become bigger")
+        _, (asked,) = play(SessionState(), line(10, taps=0, zoom_attempt=True))
+        self.assertEqual((opened(asked), asked.cues["held_by"]), (LARGE_TEXT, ["zoom_attempt"]),
+                         "the zoom path as before: no other press needed")
         for zoom in (False, None):
             with self.subTest(zoom=zoom):
-                _, (none,) = play(SessionState(), line(10, zoom_attempt=zoom))
+                _, (none,) = play(SessionState(), line(10, taps=0, zoom_attempt=zoom))
                 self.assertIsNone(opened(none))
 
-    def test_a_face_approach_after_a_press_rings_the_help_entry(self):
-        _, (ring,) = play(SessionState(), line(10, tags={APPROACH: True}))
-        self.assertEqual((ring.support, ring.scene, ring.action, ring.rank, ring.form()),
-                         (LARGE_VIEW, "2-1", "apply", 8, ("none", False)))
+    def test_a_face_approach_after_a_press_opens_the_large_view_ask_with_the_options_dialog_open_or_closed(self):
+        for options_open in (False, True, None):
+            with self.subTest(options_open=options_open):
+                _, (asked,) = play(SessionState(), line(10, options_open=options_open, tags={APPROACH: True}))
+                self.assertEqual((asked.support, asked.scene, asked.action, asked.rank, asked.form()),
+                                 (LARGE_TEXT, "2-1", "propose", 6, ("large_text", True)))
+                self.assertEqual(asked.cues, {"zoom_attempt": False, APPROACH: True, "held_by": [APPROACH]})
+                self.assertEqual(asked.jev_request["questions"]["proposal_fits"]["criteria"]["true"],
+                                 "The user tries to zoom in on the screen (spreads two fingers or taps text twice), or "
+                                 "the user's face comes close to the screen while operating it, so bigger text would "
+                                 "help")
+        state, _ = play(SessionState(), line(10, screen="review"))
+        _, (asked,) = play(state, line(12, taps=0, tags={APPROACH: True}))
+        self.assertEqual(opened(asked), LARGE_TEXT, "a press earlier in the session counts")
+
+    def test_a_face_approach_without_a_press_in_the_session_opens_nothing(self):
+        for options_open in (False, True):
+            with self.subTest(options_open=options_open):
+                _, (none,) = play(SessionState(), line(10, taps=0, options_open=options_open, tags={APPROACH: True}))
+                self.assertIsNone(opened(none))
+        for status in (False, None):
+            with self.subTest(status=status):
+                _, (none,) = play(SessionState(), line(10, tags={APPROACH: status}))
+                self.assertIsNone(opened(none), "a face that is not close, or not known")
+
+    def test_the_help_ring_opens_only_after_the_ask_lapsed_unanswered_with_the_face_still_close(self):
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        state, (asked, waiting, ring) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                                             line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(asked), LARGE_TEXT)
+        self.assertEqual((waiting.transition, waiting.support), ("keep", LARGE_TEXT),
+                         "the ring waits behind the held ask")
+        self.assertEqual([w["support"] for w in state.withdrawn], [LARGE_TEXT])
+        self.assertEqual((ring.transition, ring.support, ring.action, ring.rank, ring.form()),
+                         ("open", LARGE_VIEW, "apply", 8, ("none", False)))
         self.assertEqual(ring.execution["target_id"], "support-toggle")
         self.assertEqual(ring.jev_request["questions"]["proposal_fits"]["criteria"]["true"],
                          "The user's face comes close to the screen while operating it, so pointing at the help "
                          "button for a bigger screen helps")
-
-    def test_the_ring_waits_for_a_press_and_a_closed_options_dialog_and_skips_a_known_large_view(self):
-        _, (none,) = play(SessionState(), line(10, taps=0, tags={APPROACH: True}))
-        self.assertIsNone(opened(none), "no press in the session yet")
-        _, (none,) = play(SessionState(), line(10, options_open=True, tags={APPROACH: True}))
+        _, (_, _, none) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                               line(lapse, taps=0, options_open=True, tags=face))
         self.assertIsNone(opened(none), "the ring target sits outside the options dialog")
+
+    def test_a_known_large_view_opens_neither_the_ask_nor_the_ring(self):
         for kind in ("active", "refused"):
             for support in (LARGE_TEXT, BIG):
                 with self.subTest(kind=kind, support=support):
@@ -649,16 +755,48 @@ class LowVisionRowTests(unittest.TestCase):
                     self.assertIsNone(opened(none))
 
     def test_the_shown_ring_gives_way_to_an_ask(self):
-        state, (ring,) = play(SessionState(), line(10, tags={APPROACH: True}))
-        _, (asked,) = play(state, line(12, zoom_attempt=True, tags={APPROACH: True}))
-        self.assertEqual((asked.transition, asked.support), ("replace", LARGE_TEXT))
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        state, (_, _, ring) = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face),
+                                   line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(ring), LARGE_VIEW)
+        _, (asked,) = play(state, line(lapse + 2, screen="review", tags=face))
+        self.assertEqual((asked.transition, asked.support), ("replace", LARGE_TEXT),
+                         "the ask again in a new screen visit")
+
+    def test_the_face_ask_and_4_1_block_each_other_in_one_screen_visit(self):
+        face = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        _, (tremor, held, after) = play(SessionState(), line(10, tags=face, **FACING_TREMOR),
+                                        line(12, taps=0, tags=face), line(lapse, taps=0, tags=face))
+        self.assertEqual(opened(tremor), BIG, "4-1's rank 4 before the 2-1 ask's 6")
+        self.assertEqual((held.transition, held.support), ("keep", BIG))
+        self.assertEqual(opened(after), LARGE_VIEW, "no 2-1 ask once 4-1 lapsed in this visit; the ring instead")
+        _, (asked, kept) = play(SessionState(), line(10, tags=face), line(12, tags=face, **FACING_TREMOR))
+        self.assertEqual((opened(asked), kept.transition, kept.support), (LARGE_TEXT, "keep", LARGE_TEXT))
+
+    def test_a_new_customer_walking_up_gets_the_2_2_question_at_the_press_and_a_close_face_after_it_asks_2_1(self):
+        """Scene 2-2 as it reaches the table: the engine sets each main user's face-size reference apart and starts the new
+        customer's only after that customer's own press and settling, so face_approach is unknown during the walk-up. The
+        windows without a press open nothing and keep the event; the first press with a cart opens 2-2 and uses it; a face
+        close to the screen once that ask is over opens the 2-1 ask as usual."""
+        walking_up = {APPROACH: "unknown"}
+        state, (walk_up, closer) = play(changed_state(), line(10, taps=0, tags=walking_up),
+                                        line(12, taps=0, tags=walking_up))
+        self.assertEqual([opened(walk_up), opened(closer), state.user_changed_pending], [None, None, [A]])
+        state, (asked,) = play(state, line(14, tags=walking_up, cart_items=1))
+        self.assertEqual((asked.transition, asked.support, state.user_changed_pending), ("open", SWAP, []),
+                         "the new customer's press opens 2-2 and uses the event")
+        _, (again,) = play(state, line(14 + P.no_response_s, taps=0, tags={APPROACH: True}))
+        self.assertEqual((opened(again), again.cues["held_by"]), (LARGE_TEXT, [APPROACH]),
+                         "once the 2-2 hold is over, the face close to the screen asks 2-1")
 
     def test_a_setting_on_counts_as_active_for_the_rows(self):
         cases = (   # (input fields, the support that is on, the row it closes)
             ({"tags": {SEATED: True}}, LOWER, LOWER), ({"tags": {AID_USE: True}}, VOICE, VOICE),
             ({"zoom_attempt": True}, LARGE_TEXT, LARGE_TEXT), ({"zoom_attempt": True}, BIG, LARGE_TEXT),
             (FACING_TREMOR, BIG, BIG), (FACING_TREMOR, LARGE_TEXT, BIG),
-            ({"tags": {APPROACH: True}}, LARGE_TEXT, LARGE_VIEW), ({"tags": {APPROACH: True}}, BIG, LARGE_VIEW),
+            ({"tags": {APPROACH: True}}, LARGE_TEXT, LARGE_TEXT), ({"tags": {APPROACH: True}}, BIG, LARGE_TEXT),
         )
         for fields, on, row in cases:
             with self.subTest(on=on, row=row):
@@ -685,19 +823,415 @@ class LowVisionRowTests(unittest.TestCase):
                 self.assertIn(opened(review), (BIG, LARGE_TEXT), "a new screen visit")
 
 
+class ScreenModeTests(unittest.TestCase):
+    """말로 주문, 낮은 화면 and 크게 보기 change the screen's mode and are not to be on together (the owner, 2026-12-01): while one
+    of them is on (WindowInput.supports_on), the asks of the other two stay shut; settings not known: as before."""
+
+    OPENERS = {LOWER: {"tags": {SEATED: True}}, VOICE: {"tags": {AID_USE: True}}, LARGE_TEXT: {"zoom_attempt": True},
+               BIG: FACING_TREMOR}
+
+    def test_each_mode_on_keeps_the_other_modes_asks_shut(self):
+        cases = ((VOICE, LOWER), (VOICE, LARGE_TEXT), (VOICE, BIG), (LOWER, VOICE), (LOWER, LARGE_TEXT), (LOWER, BIG),
+                 (LARGE_TEXT, VOICE), (LARGE_TEXT, LOWER), (BIG, VOICE), (BIG, LOWER))   # (the mode on, the ask it shuts)
+        for on, row in cases:
+            with self.subTest(on=on, row=row):
+                _, (none,) = play(SessionState(), line(10, supports_on=(on,), **self.OPENERS[row]))
+                self.assertIsNone(opened(none))
+                for unknown_or_off in (None, ()):
+                    _, (asked,) = play(SessionState(), line(10, supports_on=unknown_or_off, **self.OPENERS[row]))
+                    self.assertEqual(opened(asked), row, "settings not known, or the other mode off: as before")
+
+    def test_the_help_ring_follows_the_large_view_asks(self):
+        face, lapse = {APPROACH: True}, 10 + P.no_response_s
+        state, _ = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face))
+        for on in (VOICE, LOWER):
+            with self.subTest(on=on):
+                _, (none,) = play(state, line(lapse, taps=0, tags=face, supports_on=(on,)))
+                self.assertIsNone(opened(none))
+        _, (ring,) = play(state, line(lapse, taps=0, tags=face, supports_on=()))
+        self.assertEqual(opened(ring), LARGE_VIEW)
+
+    def test_seated_with_a_stick_a_yes_to_lower_screen_keeps_the_voice_ask_shut_and_a_no_or_lapse_lets_it_open(self):
+        both, lapse = {SEATED: True, AID_USE: True}, 10 + P.no_response_s
+        state, (lower,) = play(SessionState(), line(10, tags=both))
+        self.assertEqual(opened(lower), LOWER, "1-2 first")
+        # A yes turns the low screen on (the page's ui_settings); the backend does not hear the answer, so its ask lapses.
+        after_yes, (shut,) = play(state, line(lapse, tags=both, supports_on=(LOWER,)))
+        self.assertIsNone(opened(shut), "the low screen is on: no voice ask")
+        _, (later,) = play(after_yes, line(lapse + 2, tags=both, supports_on=()))
+        self.assertEqual(opened(later), VOICE, "the low screen turned off again: 1-1 under its own rules")
+        _, (after_no,) = play(state, line(lapse, tags=both, supports_on=()))
+        self.assertEqual(opened(after_no), VOICE, "a no or a lapse leaves the low screen off: 1-1 opens")
+
+    def test_a_yes_to_voice_ordering_keeps_the_low_screen_and_large_view_asks_shut_while_it_is_on(self):
+        both, lapse = {SEATED: True, AID_USE: True}, 10 + P.no_response_s
+        state, (voice,) = play(SessionState(), line(10, tags={AID_USE: True}))
+        self.assertEqual(opened(voice), VOICE)
+        state, (shut,) = play(state, line(lapse, tags=both, zoom_attempt=True, supports_on=(VOICE,)))
+        self.assertIsNone(opened(shut), "voice ordering on: no low-screen ask, no 크게 보기 ask")
+        _, (lower,) = play(state, line(lapse + 2, tags=both, supports_on=()))
+        self.assertEqual(opened(lower), LOWER, "voice ordering off again: 1-2 under its own rules")
+
+    def test_voice_ordering_on_keeps_2_2_working(self):
+        _, (asked,) = play(changed_state(), line(10, cart_items=1, supports_on=(VOICE,)))
+        self.assertEqual(opened(asked), SWAP, "a new customer's press with a cart opens 2-2 in voice mode")
+        _, (none,) = play(SessionState(first_press=True), line(10, cart_items=1, supports_on=(VOICE,)))
+        self.assertIsNone(opened(none), "voice ordering on without an event: nothing new")
+
+
+class JevQuestionRowTests(unittest.TestCase):
+    """Every row that can ask Jev builds its question and the stage state from a decision of today's table (JEV_STAGES
+    state_scores, and the 3-1 choice of JEV_CHOICE_APPLY): the five state questions, the row's own question, the 2-1
+    keys in the state for the 2-1 rows, and a state and questions that serialize."""
+
+    def asked(self, inp, state=SessionState(), params=P):
+        import json
+        from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, StageInput
+        decision = decide(inp, state, params)
+        self.assertIsNotNone(decision.jev_request, f"{decision.support} asks Jev")
+        stage_state, questions = ScoreStage().build(StageInput(inp, state, decision, None))
+        self.assertTrue(set(STATE_QUESTIONS) <= set(questions))
+        json.dumps([stage_state, questions])
+        return decision, stage_state, questions
+
+    def test_each_row_that_can_ask_builds_its_question_from_todays_table(self):
+        from app.modules.decision.rule_table import CHOICE_CRITERIA, FIT_CRITERIA
+        queue = lambda inp: replace(inp, situation={**inp.situation, "name": QUEUE})
+        face, lapse = {APPROACH: True}, 10 + P.no_response_s
+        ring_state, _ = play(SessionState(), line(10, tags=face), line(12, taps=0, tags=face))
+        ring_state, _ = tick(ring_state, lapse, P)
+        cases = (   # (row, input, state, params, question name, criteria)
+            ("3-1 notice", queue(line(10, tags={})), SessionState(), P, "proposal_fits", FIT_CRITERIA["remaining_steps_notice"]),
+            ("3-1 choice", queue(line(10, tags={})), SessionState(), replace(P, jev_choice_on=True), "queue_support", None),
+            ("4-1 facing", line(10, tags={}, **FACING_TREMOR), SessionState(), P, "proposal_fits", FIT_CRITERIA[BIG]),
+            ("4-2", line(10, tags={}, backs_recent=P.lost_back_min), SessionState(), P, "proposal_fits", FIT_CRITERIA[HIGHLIGHT]),
+            ("2-1 zoom", line(10, tags={}, zoom_attempt=True), SessionState(), P, "proposal_fits", FIT_CRITERIA[LARGE_TEXT]),
+            ("2-1 face", line(10, tags=face), SessionState(), P, "proposal_fits", FIT_CRITERIA[LARGE_TEXT]),
+            ("2-1 ring", line(lapse, taps=0, tags=face), ring_state, P, "proposal_fits", FIT_CRITERIA[LARGE_VIEW]),
+        )
+        for name, inp, state, params, question, criteria in cases:
+            with self.subTest(name):
+                decision, stage_state, questions = self.asked(inp, state, params)
+                self.assertIn(question, questions)
+                if criteria is not None:
+                    self.assertEqual(questions[question]["criteria"], criteria)
+                else:
+                    self.assertEqual(set(questions[question]["criteria"]), set(decision.cues["options"]))
+                    self.assertTrue(set(decision.cues["options"]) <= set(CHOICE_CRITERIA))
+                if decision.scene == "2-1":
+                    self.assertEqual((stage_state["touch"]["zoom_attempt"], stage_state["vision"]["face_approach"]),
+                                     (inp.zoom_attempt, scene_tag(inp, APPROACH)), "the cues the 2-1 question names reach Jev")
+                else:
+                    self.assertNotIn("face_approach", stage_state["vision"])
+
+    def test_rows_that_do_not_ask_build_only_the_state_questions(self):
+        from app.modules.decision.jev_questions import STATE_QUESTIONS, ScoreStage, StageInput
+        for name, inp in (("1-2", line(10, tags={SEATED: True})), ("1-1", line(10, tags={AID_USE: True})),
+                          ("4-1 gaze unknown", line(10, tags={}, fixes_recent=P.tremor_miss_min_no_gaze))):
+            with self.subTest(name):
+                decision = decide(inp, SessionState(), P)
+                self.assertIsNone(decision.jev_request)
+                _, questions = ScoreStage().build(StageInput(inp, SessionState(), decision, None))
+                self.assertEqual(set(questions), set(STATE_QUESTIONS))
+
+
+class SupportReactionTests(unittest.TestCase):
+    """The order screen's answer to an ask (react: accept, refuse, revert, answered) ends the hold at once and is kept
+    for the session; a late or repeated answer is harmless."""
+
+    LOST = {"options_open": True, "pause_s": P.lost_pause_s}     # opens 4-2 (cart-add) once nothing holds it back
+
+    def test_after_accept_or_refuse_the_held_ask_no_longer_blocks_the_next_windows_rows(self):
+        for opening in ({"tags": {SEATED: True}}, {"tags": {APPROACH: True}}):
+            for reaction in ("accept", "refuse", None):
+                with self.subTest(opening=opening, reaction=reaction):
+                    state, (asked,) = play(SessionState(), line(10, **opening))
+                    if reaction is not None:
+                        state = react(state, reaction, decision_id=asked.decision_id, support=asked.support)
+                        self.assertIsNone(state.held)
+                    _, (next_window,) = play(state, line(11, taps=0, **self.LOST))
+                    if reaction is None:
+                        self.assertEqual((next_window.transition, next_window.support), ("keep", asked.support),
+                                         "unanswered: held until no_response_s")
+                    else:
+                        self.assertEqual(opened(next_window), HIGHLIGHT)
+
+    def test_after_a_refused_large_view_ask_neither_ask_nor_the_help_ring_opens_again_in_the_session(self):
+        lapse = 10 + P.no_response_s
+        near = {APPROACH: True}
+        for opening in ({"tags": near}, FACING_TREMOR):
+            with self.subTest(opening=opening):
+                state, (asked,) = play(SessionState(), line(10, **opening))
+                self.assertIn(asked.support, (LARGE_TEXT, BIG))
+                state = react(state, "refuse", decision_id=asked.decision_id, support=asked.support)
+                _, decisions = play(state, line(11, taps=0, tags=near), line(lapse + 1, taps=0, tags=near),
+                                    line(lapse + 2, tags=near, zoom_attempt=True, **FACING_TREMOR),
+                                    line(lapse + 3, screen="review", tags=near, zoom_attempt=True),
+                                    line(lapse + 4, tags=near, **FACING_TREMOR))
+                self.assertEqual([opened(d) for d in decisions], [None] * 5)
+        _, decisions = play(SessionState(), line(10, tags=near), line(lapse + 1, taps=0, tags=near))
+        self.assertEqual([opened(d) for d in decisions], [LARGE_TEXT, LARGE_VIEW], "the control: a lapse, then the ring")
+
+    def test_after_an_accept_the_other_two_mode_asks_are_shut_before_the_screens_settings_show_it(self):
+        cues = {LOWER: {"tags": {SEATED: True}}, VOICE: {"tags": {AID_USE: True}},
+                LARGE_TEXT: {"tags": {APPROACH: True}}}
+        for accepted in cues:
+            with self.subTest(accepted=accepted):
+                state, (asked,) = play(SessionState(), line(10, **cues[accepted]))
+                self.assertEqual(opened(asked), accepted)
+                state = react(state, "accept", decision_id=asked.decision_id, support=accepted)
+                self.assertEqual((state.held, state.active), (None, [accepted]))
+                others = [cue for other, cue in cues.items() if other != accepted]
+                if accepted != LARGE_TEXT:
+                    others.append({"zoom_attempt": True})            # the 크게 보기 ask's touch path as well
+                for cue in others:
+                    _, (none,) = play(state, line(11, supports_on=(), **cue))
+                    self.assertIsNone(opened(none), f"{cue} with nothing on in the screen's settings yet")
+                _, (control,) = play(SessionState(), line(11, supports_on=(), **others[0]))
+                self.assertIsNotNone(opened(control), "the same window in a session without the accept")
+
+    def test_answered_releases_a_held_2_2_ask_and_the_same_event_is_not_asked_again(self):
+        state, (asked,) = play(changed_state(), line(10, cart_items=1))
+        self.assertEqual(opened(asked), SWAP)
+        state = react(state, "answered", decision_id=asked.decision_id, support=SWAP)
+        self.assertEqual((state.held, state.active, state.refused), (None, [], []), "nothing active or refused")
+        self.assertEqual([(w["support"], tuple(w["scope"]), w["reason"]) for w in state.withdrawn],
+                         [(SWAP, ("swap", A), "answered")])
+        _, (released,) = play(state, line(11, taps=0, **self.LOST))
+        self.assertEqual(opened(released), HIGHLIGHT, "released at once, not after no_response_s")
+        state.user_changed_pending = [A]                          # the same event once more
+        state, (none,) = play(state, line(12, cart_items=1))
+        self.assertIsNone(opened(none), "withdrawn in the event's own scope")
+        state.user_changed_pending = [B]                          # a later event opens it again
+        _, (again,) = play(state, line(13, cart_items=1))
+        self.assertEqual((opened(again), again.scope), (SWAP, ("swap", B)))
+
+    def test_a_late_or_repeated_answer_is_harmless(self):
+        lapse = 10 + P.no_response_s
+        state, (asked,) = play(SessionState(), line(10, tags={SEATED: True}))
+        accepted = react(state, "accept", decision_id=asked.decision_id, support=LOWER)
+        again = react(accepted, "accept", decision_id=asked.decision_id, support=LOWER)
+        self.assertEqual((again.held, again.active, again.refused), (None, [LOWER], []), "repeated: recorded once")
+        lapsed, _ = play(state, line(lapse, taps=0))
+        self.assertIsNone(lapsed.held)
+        late = react(lapsed, "refuse", decision_id=asked.decision_id, support=LOWER)
+        self.assertEqual((late.held, late.refused, late.withdrawn), (None, [LOWER], lapsed.withdrawn),
+                         "late: the support is still recorded as the answer defines")
+        self.assertEqual(react(lapsed, "answered", decision_id=asked.decision_id, support=LOWER).snapshot(),
+                         lapsed.snapshot(), "a late answered changes nothing")
+        other = react(state, "refuse", decision_id="d9999", support=VOICE)
+        self.assertEqual((other.held.decision_id, other.refused), (asked.decision_id, [VOICE]),
+                         "another id: the held ask stays")
+        reverted = react(accepted, "revert", decision_id=None, support=LOWER)
+        self.assertEqual((reverted.active, reverted.refused), ([], [LOWER]))
+        self.assertEqual(react(SessionState(), "revert", support=LARGE_TEXT).refused, [LARGE_TEXT])
+        with self.assertRaises(ValueError):
+            react(state, "maybe", decision_id=asked.decision_id)
+
+    def test_a_refuse_or_a_revert_is_final_for_the_support_in_the_session(self):
+        state, (asked,) = play(SessionState(), line(10, tags={APPROACH: True}))
+        accepted = react(state, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        reverted = react(accepted, "revert", support=LARGE_TEXT)
+        late = react(reverted, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual((late.active, late.refused), ([], [LARGE_TEXT]), "revert, then the accept delivered late")
+        refused = react(state, "refuse", decision_id=asked.decision_id, support=LARGE_TEXT)
+        late = react(refused, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual((late.active, late.refused), ([], [LARGE_TEXT]), "refuse, then an accept")
+        twice = react(accepted, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual(twice.active, [LARGE_TEXT])
+        reverted = react(twice, "revert", support=LARGE_TEXT)
+        self.assertEqual((reverted.active, reverted.refused), ([], [LARGE_TEXT]), "accept twice, then revert")
+        _, (none,) = play(late, line(11, screen="review", tags={APPROACH: True}, supports_on=()))
+        self.assertIsNone(opened(none), "refused for the session: not asked again on a new screen")
+        _, (voice,) = play(late, line(12, tags={AID_USE: True}, supports_on=()))
+        self.assertEqual(opened(voice), VOICE, "and no 크게 보기 left on to shut the other modes")
+
+
+class VoiceInputBookkeepingTests(unittest.TestCase):
+    """The voice requests a placed, measurable window used are kept in the session state, once each, and expire with it."""
+
+    def test_used_voice_requests_count_once_and_expire_with_the_sessions_other_records(self):
+        now = {"t": T0}
+        repository = DecisionRepository(clock=lambda: now["t"])
+        service = DecisionService(repository, P, None, stages=())
+        self.assertEqual(service.voice_inputs("s1", frozenset({"r1"}), use=False), 1)
+        self.assertEqual(repository.state("s1").voice_used, [], "a window that cannot use it leaves it")
+        self.assertEqual(service.voice_inputs("s1", frozenset({"r1"}), use=True), 1)
+        self.assertEqual(service.voice_inputs("s1", frozenset({"r1", "r2"}), use=False), 1, "r1 is used once")
+        self.assertEqual(repository.state("s1").voice_used, ["r1"])
+        now["t"] = T0 + RETENTION + timedelta(seconds=1)
+        self.assertEqual(repository.state("s1").voice_used, [], "dropped with the idle session's state")
+
+
+class HeldModeAskTests(unittest.TestCase):
+    """A held ask of one screen mode (or the 2-1 help ring) goes at the first window that shows another mode on, in its
+    scope, so the kiosk never shows it over the other mode; a held ask with no other mode on stays."""
+
+    def test_a_held_large_view_ask_goes_when_the_low_screen_is_turned_on_and_stays_shut_while_it_is_on(self):
+        near = {APPROACH: True}
+        low = (LOWER,)
+        state, decisions = play(SessionState(), line(10, tags=near),          # the ask, hidden behind the help sheet
+                                line(11, tags=near, supports_on=low),          # the low screen turned on by hand
+                                line(12, taps=0, tags=near, supports_on=low), line(13, tags=near, zoom_attempt=True,
+                                                                                   supports_on=low),
+                                line(14, tags=near, supports_on=()))            # off again, the same screen visit
+        self.assertEqual([(d.transition, d.support) for d in decisions],
+                         [("open", LARGE_TEXT), ("withdraw", LARGE_TEXT), ("none", None), ("none", None),
+                          ("open", LARGE_VIEW)],
+                         "off again in the same visit: the ask stays withdrawn there, the help ring opens as after a lapse")
+        self.assertEqual(decisions[1].reason, "withdraw condition other_mode_on")
+        self.assertEqual([(w["support"], w["scope"]) for w in state.withdrawn][0], (LARGE_TEXT, decisions[0].scope))
+        _, (again,) = play(state, line(15, screen="review", tags=near, supports_on=()))
+        self.assertEqual(opened(again), LARGE_TEXT, "its own scope: a new screen visit may ask again")
+
+    def test_each_mode_ask_and_the_help_ring_go_under_another_mode_measurable_or_not(self):
+        lapse = 10 + P.no_response_s
+        cases = (({"tags": {SEATED: True}}, LOWER, (VOICE,)), ({"tags": {AID_USE: True}}, VOICE, (LARGE_TEXT,)),
+                 (FACING_TREMOR, BIG, (LOWER,)), ({"tags": {APPROACH: True}}, LARGE_TEXT, (VOICE,)))
+        for cues, ask, other in cases:
+            for measurable in (True, False):
+                with self.subTest(ask=ask, measurable=measurable):
+                    state, (asked,) = play(SessionState(), line(10, **cues))
+                    self.assertEqual(opened(asked), ask)
+                    _, (gone,) = play(state, replace(line(11, taps=0, supports_on=other), measurable=measurable))
+                    self.assertEqual((gone.transition, gone.support), ("withdraw", ask))
+        state, decisions = play(SessionState(), line(10, tags={APPROACH: True}),
+                                line(lapse + 1, taps=0, tags={APPROACH: True}),
+                                line(lapse + 2, taps=0, tags={APPROACH: True}, supports_on=(LOWER,)))
+        self.assertEqual([(d.transition, d.support) for d in decisions],
+                         [("open", LARGE_TEXT), ("open", LARGE_VIEW), ("withdraw", LARGE_VIEW)])
+
+    def test_a_held_ask_with_no_other_mode_on_or_its_own_on_stays(self):
+        for cues, ask, on in (({"tags": {SEATED: True}}, LOWER, ()), ({"tags": {SEATED: True}}, LOWER, None),
+                              ({"tags": {APPROACH: True}}, LARGE_TEXT, (BIG,)), ({"tags": {AID_USE: True}}, VOICE, ())):
+            with self.subTest(ask=ask, on=on):
+                state, (asked,) = play(SessionState(), line(10, **cues))
+                _, (kept,) = play(state, line(11, taps=0, supports_on=on))
+                self.assertEqual((kept.transition, kept.support, kept.decision_id), ("keep", ask, asked.decision_id))
+        state, (highlight,) = play(SessionState(), line(10, taps=0, options_open=True, pause_s=P.lost_pause_s))
+        _, (kept,) = play(state, line(11, taps=0, options_open=True, supports_on=(LOWER, VOICE)))
+        self.assertEqual((kept.transition, kept.support), ("keep", HIGHLIGHT), "a quiet support is no mode ask")
+
+    def test_an_accepted_mode_also_shuts_a_held_ask_of_another(self):
+        state, (asked,) = play(SessionState(), line(10, tags={SEATED: True}))
+        state = react(state, "accept", decision_id="d9999", support=VOICE)      # a late accept of voice ordering
+        _, (gone,) = play(state, line(11, taps=0, supports_on=()))
+        self.assertEqual((gone.transition, gone.support), ("withdraw", LOWER))
+
+
+class LargeViewAfterWaitTests(unittest.TestCase):
+    """A 크게 보기 ask that a 3-2 wait replaced (rank 2 before 6 and 4) opens again in the same screen visit once the
+    wait has ended and its own cues hold again: the replacement withdraws it only while the wait is held (_end gives
+    the items a decision displaced back when it ends)."""
+
+    @staticmethod
+    def talking(t, **fields):
+        inp = line(t, taps=0, **fields)
+        return replace(inp, situation={**(inp.situation or {"evidence": [], "confidence": "unknown"}), "name": BUSY})
+
+    def test_the_replaced_ask_opens_again_after_the_wait_in_the_same_screen_visit(self):
+        near = {"tags": {APPROACH: True}}
+        for cues, ask in ((near, LARGE_TEXT), (FACING_TREMOR, BIG)):
+            with self.subTest(ask=ask):
+                state, decisions = play(SessionState(), line(10, **cues), self.talking(11, **cues),
+                                        self.talking(12, **cues), line(13, **cues), line(14, **cues))
+                self.assertEqual([(d.transition, d.support) for d in decisions],
+                                 [("open", ask), ("replace", WAIT), ("keep", WAIT), ("withdraw", WAIT), ("open", ask)])
+                first, again = decisions[0], decisions[-1]
+                self.assertEqual(again.scope, first.scope, "the same screen visit")
+                self.assertNotEqual(again.decision_id, first.decision_id, "a new decision the order screen shows anew")
+
+
+def queue_line(t, cart, screen="menu", **fields):
+    """A window whose situation is people behind with a look back (3-1) and the session's cart quantity."""
+    inp = line(t, taps=0, screen=screen, cart_items=cart, **fields)
+    return replace(inp, situation={"name": QUEUE, "evidence": [], "confidence": "unknown", "tags": []})
+
+
+class RemainingStepsCartTests(unittest.TestCase):
+    """3-1's notice (and the encouragement line of its row) also goes once the session's cart quantity has grown since
+    it opened (the design's 장바구니가 나아가면 지움); the screen-forward withdrawal stays; the scope stays shut after it."""
+
+    def test_the_notice_goes_once_the_cart_has_grown_and_its_scope_stays_shut(self):
+        _, decisions = play(SessionState(), queue_line(10, 1), queue_line(11, 1), queue_line(12, 2), queue_line(13, 2),
+                            queue_line(14, 3), queue_line(15, 3, screen="review"))
+        self.assertEqual([(d.transition, d.support) for d in decisions],
+                         [("open", NOTICE), ("keep", NOTICE), ("withdraw", NOTICE), ("none", None), ("none", None),
+                          ("open", NOTICE)])
+        self.assertEqual((decisions[0].cues["cart_items"], decisions[2].reason), (1, "withdraw condition cart_progress"))
+        self.assertEqual(decisions[-1].execution["steps_left"], 1, "a new screen visit: a new tag scope, as today")
+
+    def test_a_cart_that_stays_shrinks_or_is_not_known_keeps_it(self):
+        for opened_with, later in ((2, (2, 1, None)), (None, (5,))):
+            with self.subTest(opened_with=opened_with):
+                _, decisions = play(SessionState(), queue_line(10, opened_with),
+                                    *(queue_line(11 + i, cart) for i, cart in enumerate(later)))
+                self.assertEqual([d.transition for d in decisions], ["open"] + ["keep"] * len(later))
+
+    def test_the_encouragement_line_goes_the_same_way(self):
+        params = replace(P, delay_notice_on=True)
+        state, transitions = SessionState(), []
+        for inp in (queue_line(10, 0), queue_line(11, 1)):
+            state, _ = tick(state, inp.t, params)
+            state, decision = apply(state, decide(inp, state, params))
+            transitions.append((decision.transition, decision.support))
+        self.assertEqual(transitions, [("open", DELAY), ("withdraw", DELAY)])
+
+    def test_both_variants_stay_shut_after_the_withdrawal_with_the_choice_switch(self):
+        params = replace(P, jev_choice_on=True)
+        state, transitions = SessionState(), []
+        for inp in (queue_line(10, 1), queue_line(11, 2), queue_line(12, 2), queue_line(13, 3)):
+            state, _ = tick(state, inp.t, params)
+            state, decision = apply(state, decide(inp, state, params))
+            transitions.append((decision.transition, decision.support))
+        self.assertEqual(transitions, [("open", NOTICE), ("withdraw", NOTICE), ("none", None), ("none", None)])
+        self.assertEqual([w["support"] for w in state.withdrawn], [NOTICE, DELAY])
+
+    def test_a_screen_forward_still_withdraws_it_and_a_growing_cart_does_not_withdraw_4_2(self):
+        _, decisions = play(SessionState(), queue_line(10, 1), queue_line(11, 1, progress_segment=True))
+        self.assertEqual([d.transition for d in decisions], ["open", "withdraw"])
+        lost = {"options_open": True, "pause_s": P.lost_pause_s}
+        _, decisions = play(SessionState(), line(10, taps=0, cart_items=1, **lost), line(11, cart_items=2, **lost))
+        self.assertEqual([(d.transition, d.support) for d in decisions], [("open", HIGHLIGHT), ("keep", HIGHLIGHT)])
+
+
 LOST = ({"pause_s": P.lost_pause_s}, {"backs_recent": P.lost_back_min})   # what opens 4-2: a pause, a back
 
 
 class NextActionRowTests(unittest.TestCase):
-    """4-2 highlight_next_action: not on the menu while the options dialog is known closed (nothing chosen yet)."""
+    """4-2 highlight_next_action points at the next button: [담기] (cart-add) in the options dialog, [주문 확인]
+    (review-open) on the menu with the dialog closed and a cart, [주문하기] (order-submit) on the review screen; the
+    last two on a pause only. Not on the menu with the dialog known closed and the cart empty or unknown."""
 
-    def test_on_the_menu_with_the_options_dialog_known_closed_4_2_stays_shut_and_the_help_ring_opens(self):
-        for opening in LOST:
-            with self.subTest(opening):
-                _, (none,) = play(SessionState(), line(10, options_open=False, **opening))
-                self.assertIsNone(opened(none))
-                _, (ring,) = play(SessionState(), line(10, options_open=False, tags={APPROACH: True}, **opening))
-                self.assertEqual((opened(ring), ring.execution["target_id"]), (LARGE_VIEW, "support-toggle"))
+    def test_on_the_menu_with_the_options_dialog_known_closed_and_no_known_cart_4_2_stays_shut(self):
+        for cart in (None, 0):
+            for opening in LOST:
+                with self.subTest(cart=cart, opening=opening):
+                    _, (none,) = play(SessionState(), line(10, options_open=False, cart_items=cart, **opening))
+                    self.assertIsNone(opened(none))
+                    _, (asked,) = play(SessionState(), line(10, options_open=False, cart_items=cart,
+                                                            tags={APPROACH: True}, **opening))
+                    self.assertEqual(opened(asked), LARGE_TEXT)
+
+    def test_on_the_menu_with_the_options_dialog_known_closed_and_a_cart_a_pause_points_at_the_review_button(self):
+        for raised in (False, True):
+            with self.subTest(looking_around=raised):
+                pause = P.lost_pause_s_vision if raised else P.lost_pause_s
+                inp = line(10, taps=0, options_open=False, cart_items=1, pause_s=pause)
+                if raised:
+                    inp = replace(inp, situation={"name": AROUND, "evidence": [], "confidence": "unknown", "tags": []})
+                _, (shown,) = play(SessionState(), inp)
+                self.assertEqual((opened(shown), shown.rank, shown.execution["target_id"]),
+                                 (HIGHLIGHT, 7, "review-open"))
+                _, (short,) = play(SessionState(), replace(inp, pause_s=pause - 0.001))
+                self.assertIsNone(opened(short), "the pause bounds stay as they are")
+
+    def test_a_back_does_not_point_at_the_review_or_the_order_button(self):
+        back = {"backs_recent": P.lost_back_min}
+        _, (menu,) = play(SessionState(), line(10, options_open=False, cart_items=2, **back))
+        _, (review,) = play(SessionState(), line(10, screen="review", options_open=False, cart_items=2, **back))
+        self.assertEqual((opened(menu), opened(review)), (None, None),
+                         "just back from the review screen: not pointed at [주문 확인] at once, nor at [주문하기]")
 
     def test_with_the_options_dialog_open_on_the_menu_4_2_opens_on_the_add_button(self):
         for opening in LOST:
@@ -711,14 +1245,25 @@ class NextActionRowTests(unittest.TestCase):
                 _, (shown,) = play(SessionState(), line(10, **opening))
                 self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, None))
                 _, (shown,) = play(SessionState(), line(10, tags={APPROACH: True}, **opening))
-                self.assertEqual(opened(shown), HIGHLIGHT, "rank 7 before the help ring's 8")
+                self.assertEqual(opened(shown), LARGE_TEXT, "the 2-1 ask's rank 6 before 4-2's 7")
 
-    def test_on_the_review_screen_4_2_opens_on_the_decrease_buttons_as_before(self):
+    def test_on_the_review_screen_a_pause_points_at_the_order_button(self):
         for options_open in (False, None):
-            for opening in LOST:
-                with self.subTest(options_open=options_open, opening=opening):
-                    _, (shown,) = play(SessionState(), line(10, screen="review", options_open=options_open, **opening))
-                    self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "cart:*:decrease"))
+            for cart in (None, 0, 1):
+                with self.subTest(options_open=options_open, cart=cart):
+                    _, (shown,) = play(SessionState(), line(10, screen="review", options_open=options_open,
+                                                            cart_items=cart, pause_s=P.lost_pause_s))
+                    self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "order-submit"))
+
+    def test_a_kept_highlight_follows_the_screen_it_is_answered_on(self):
+        from app.modules.decision.rule_table import execution
+        menu = line(10, taps=0, options_open=False, cart_items=1, pause_s=P.lost_pause_s)
+        self.assertEqual(execution(HIGHLIGHT, menu)["target_id"], "review-open")
+        self.assertEqual(execution(HIGHLIGHT, replace(menu, options_open=True))["target_id"], "cart-add")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, cart_items=0))["target_id"], "an empty cart: none")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, cart_items=None))["target_id"], "a cart not known: none")
+        self.assertIsNone(execution(HIGHLIGHT, replace(menu, options_open=None))["target_id"], "as before")
+        self.assertEqual(execution(HIGHLIGHT, replace(menu, screen="review"))["target_id"], "order-submit")
 
 
 def phone_line(t, measurable=True, name="none", status=True, tag=PHONE, taps=0, **fields):

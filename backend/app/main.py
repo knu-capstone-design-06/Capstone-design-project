@@ -105,10 +105,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stages=build_stages(settings.jev_stages),
                 choice_apply=settings.jev_choice_apply and settings.decision_send_support,
             )
+            # The voice requests are kept for the voice service, and the session service counts a session's requests
+            # as voice inputs for 2-2 (VoiceRepository.request_ids, read under the switch only).
+            voice_repository = VoiceRepository()
             # DECISION_SEND_SUPPORT (demonstration, off by default): the rule table's decision goes into the answer.
             app.state.session_service = SessionService(
                 session_repository, app.state.ordering_repository, decision=app.state.decision_service,
-                send_support=settings.decision_send_support,
+                send_support=settings.decision_send_support, voice_requests=voice_repository.request_ids,
             )
             openai = None
             if settings.openai_api_key is not None:
@@ -127,7 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # Voice changes the cart through the same service as touch ordering.
                 executor = OrderingCartExecutor(ordering_service, app.state.ordering_repository)
             app.state.voice_service = VoiceService(
-                session_repository.exists, VoiceRepository(),
+                session_repository.exists, voice_repository,
                 # A server that changes carts by voice or stores orders is not a development run:
                 # without a key it answers with the outage reply instead of the development sentence.
                 build_voice_interpreter(openai, development=not settings.voice_execute_tools and settings.database_url is None),

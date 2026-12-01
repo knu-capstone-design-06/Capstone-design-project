@@ -98,6 +98,30 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.repository.state("s1").held.support, choice, "the tag is gone: the choice still opens")
                 self.assertIn(DELAY, self.bodies[0]["questions"]["queue_support"]["criteria"])
 
+    async def test_a_choice_withdrawn_for_a_grown_cart_does_not_come_back_under_the_other_name(self):
+        # The notice and the encouragement line are one sentence on the order screen: once the cart grew, neither
+        # comes back in that tag scope.
+        for choice, other in ((DELAY, NOTICE), (NOTICE, DELAY)):
+            with self.subTest(choice=choice):
+                service = self.service(lambda request, c=choice: httpx.Response(200, json=jev_answer(c)))
+
+                def observe(seconds, cart):
+                    return service.observe("s1", ending_at(seconds), measurable=True, situation=situation(QUEUE),
+                                           gaze=True, fixes_segment=0, cart_items=cart)
+
+                observe(2, 1)
+                await service.drain()
+                shown = observe(4, 1)
+                await service.drain()
+                self.assertEqual((shown.transition, shown.support, shown.decided_by), ("keep", choice, "jev"))
+                gone = observe(6, 2)
+                await service.drain()
+                after = observe(8, 2)
+                await service.drain()
+                self.assertEqual(((gone.transition, gone.support), (after.transition, after.support)),
+                                 (("withdraw", choice), ("none", None)), f"{other} stays shut too")
+                self.assertEqual({w["support"] for w in self.repository.state("s1").withdrawn}, {NOTICE, DELAY})
+
     async def test_the_window_that_opens_the_choice_holds_it_for_jev(self):
         service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)))
         first = self.observe(service, 2)

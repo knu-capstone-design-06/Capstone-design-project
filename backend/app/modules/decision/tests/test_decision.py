@@ -71,10 +71,18 @@ class RuleTableTests(unittest.TestCase):
         self.assertEqual(list(request["questions"]), ["proposal_fits"])
         self.assertEqual(request["questions"]["proposal_fits"]["instructions"]["proposed_support"]["name"], HIGHLIGHT)
 
-    def test_a_pause_needs_the_lowered_threshold_only_with_vision(self):
-        _, (none, opened) = run(SessionState(), window(10.0, pause_s=5.0), window(12.0, pause_s=5.0, gaze=True))
-        self.assertEqual(none.transition, "none")
-        self.assertEqual((opened.transition, opened.support, opened.cues["pause_min_s"]), ("open", HIGHLIGHT, P.lost_pause_s_vision))
+    def test_only_looking_around_lowers_the_pause_and_a_gaze_at_the_screen_does_not(self):
+        # The owner, 2026-11-30 and 2026-12-01: the highlight came too soon; facing the screen no longer lowers the pause.
+        for fields in ({}, {"gaze": True}):
+            with self.subTest(**fields):
+                _, (short,) = run(SessionState(), window(10.0, pause_s=5.0, **fields))
+                self.assertEqual(short.transition, "none", "a 5 s pause opens nothing, facing the screen or not")
+                _, (opened,) = run(SessionState(), window(10.0, pause_s=P.lost_pause_s, **fields))
+                self.assertEqual((opened.transition, opened.support, opened.cues["pause_min_s"], opened.cues["facing_screen"]),
+                                 ("open", HIGHLIGHT, P.lost_pause_s, fields.get("gaze")))
+        _, (around,) = run(SessionState(), window(10.0, pause_s=P.lost_pause_s_vision, gaze=True, situation=situation(AROUND)))
+        self.assertEqual((around.transition, around.support, around.cues["pause_min_s"]), ("open", HIGHLIGHT, P.lost_pause_s_vision),
+                         "looking around lowers it")
 
     def test_companion_opens_the_wait_with_the_hold_timer_and_touch_resumes_withdraws(self):
         state, (opened, kept, withdrawn) = run(
@@ -334,7 +342,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.last_t, (T0 + timedelta(seconds=6)).timestamp())
         rows = self.repository.windows("s1")
         self.assertEqual([r.jev for r in rows], ["asked", "asked", STALE])
-        self.assertEqual(rows[-1].inputs["backs_recent"], 1, "the late window is still a comparison row")
+        self.assertEqual((rows[-1].inputs["backs_segment"], rows[-1].inputs["backs_recent"]), (1, 2),
+                         "the late window is still a comparison row: its own back, and with the back at 2 s in its span")
         self.assertEqual(len(calls), 2, "Jev is not asked about a late window")
         self.assertEqual(len(self.repository.history("s1")), 2, "the trajectory reads judged windows only")
         # The next window reads its previous screen from the last judged window (review), not the late one.
@@ -694,9 +703,9 @@ class ObservationTests(unittest.TestCase):
         repository, clock = DecisionRepository(), {"now": 1000.0}
         service = DecisionService(repository, P, None, now=lambda: clock["now"])
 
-        def send(seconds, screen="menu", back_count=0, passed=2.0):
+        def send(seconds, screen="menu", back_count=0, passed=2.0, pause_s=None):
             clock["now"] += passed
-            return service.observe("s1", ending_at(seconds, screen, back_count), measurable=True)
+            return service.observe("s1", ending_at(seconds, screen, back_count), measurable=True, pause_s=pause_s)
 
         return repository, send
 
@@ -748,7 +757,7 @@ class ObservationTests(unittest.TestCase):
     def test_a_clock_set_back_leaves_the_windows_before_it_out_of_the_history_and_the_previous_screen(self):
         # Review of #77: after the clock moves back, the two timelines overlap in time; only the epoch tells them apart.
         repository, send = self.timed()
-        send(1000, "menu"), send(3000, "review", back_count=1, passed=2000)     # 4-2 opens on the review screen
+        send(1000, "menu"), send(3000, "review", pause_s=P.lost_pause_s, passed=2000)   # 4-2 opens on the review screen
         send(1004, "review"), send(1006, "review"), send(1008, "review")        # the clock was set back by 2,000 s
         self.assertEqual(self.stale(repository), [False, False, True, False, False])
         state = repository.state("s1")
@@ -774,7 +783,7 @@ class ObservationTests(unittest.TestCase):
         for start, moved_to in ((2, 1804), (3000, 1002)):          # the clock set ahead, the clock set back
             with self.subTest(moved_to=moved_to):
                 repository, send = self.timed()
-                send(start, "review", back_count=1)                                  # 4-2 opens on the review screen
+                send(start, "review", pause_s=P.lost_pause_s)                        # 4-2 opens on the review screen
                 send(moved_to, "menu"), send(moved_to + 2, "review"), send(moved_to + 4, "review")
                 self.assertEqual(self.stale(repository), [False, True, False, False])
                 again = repository.windows("s1")[-2]
@@ -841,7 +850,7 @@ class ObservationTests(unittest.TestCase):
         for odd in (4, 86404):                                        # late; a day ahead
             with self.subTest(odd=odd):
                 repository, send = self.timed()
-                send(2), send(6, "review", back_count=1)              # 4-2 opens on the review screen
+                send(2), send(6, "review", pause_s=P.lost_pause_s)    # 4-2 opens on the review screen
                 send(odd, "menu")                                     # recorded only: not "back to the menu"
                 kept = send(8, "review")
                 self.assertEqual((kept.transition, repository.windows("s1")[-1].inputs["progress_segment"]), ("keep", False))
@@ -933,7 +942,7 @@ class ObservationTests(unittest.TestCase):
     def test_progress_hidden_by_a_window_that_was_not_measurable_is_seen_either_way(self):
         repository = DecisionRepository()
         service = DecisionService(repository, P, None)
-        opened = service.observe("s3", ending_at(2, "review", back_count=1), measurable=True)
+        opened = service.observe("s3", ending_at(2, "review"), measurable=True, pause_s=P.lost_pause_s)
         self.assertEqual((opened.transition, opened.support), ("open", HIGHLIGHT))
         service.observe("s3", ending_at(4, "menu"), measurable=False)        # back to the menu, unseen
         again = service.observe("s3", ending_at(6, "review"), measurable=True)

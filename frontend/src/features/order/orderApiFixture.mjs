@@ -37,7 +37,7 @@ export const mutation = (session, suffix, body, options = {}) => ({
 });
 
 export async function installOrderResponses(page, steps) {
-  const queue = [...steps], requests = [], featureRequests = [], errors = [];
+  const queue = [...steps], requests = [], featureRequests = [], reactions = [], errors = [];
   await page.route('**/backend/**', async route => {
     const request = route.request();
     const parsed = new URL(request.url());
@@ -51,6 +51,11 @@ export async function installOrderResponses(page, steps) {
         states: null, model_version: null,
         support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' },
       }) });
+    }
+    // 손님의 대답(support-reactions)은 화면이 기다리지 않는 알림이라 순서 있는 응답 흐름과 따로 모으고 204로 답합니다.
+    if (actual.method === 'POST' && /^\/api\/v1\/sessions\/[^/]+\/support-reactions$/.test(actual.path)) {
+      reactions.push(actual);
+      return await route.fulfill({ status: 204, body: '' });
     }
     requests.push(actual);
     try {
@@ -66,5 +71,5 @@ export async function installOrderResponses(page, steps) {
       await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ detail: '테스트 응답 불일치' }) });
     }
   });
-  return { requests, featureRequests, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
+  return { requests, featureRequests, reactions, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
 }

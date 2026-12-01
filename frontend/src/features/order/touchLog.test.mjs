@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTouchLog, distanceToRect, logLimit, touchLogKey } from './touchLog.ts';
+import { createTouchLog, distanceToRect, lastPressOn, logLimit, touchLogKey } from './touchLog.ts';
 import { summarizeTouchLog } from './touchLogSummary.ts';
 import { measureTouchPilot } from './touchLogFeatures.ts';
 import { captureTouchLogObservation } from './touchLogObservation.ts';
@@ -29,11 +29,12 @@ test('같은 전송기가 기본 통계와 선택적 확장 통계를 보내며 
   transport.setContext('server', 'menu', true, false);
   await transport.tick();
   assert.deepEqual(sent, []);
-  now = 4001;
+  // 세션 화면에 들어온 때(1000)가 첫 확인(1501) 때 아직 끝나지 않은 첫 구간의 시작입니다(곧바로 누른 첫 누름이 구간에 들도록).
+  now = 2001;
   await transport.tick();
   assert.deepEqual(sent[0], {
-    screen_id: 'menu', window_start: new Date(3000).toISOString(), window_end: new Date(4000).toISOString(),
-    touch: { tap_count: 0, miss_tap_count: 0, repeat_tap_count: 0, back_count: 0, dwell_ms: 3000 }, vision: null,
+    screen_id: 'menu', window_start: new Date(1000).toISOString(), window_end: new Date(2000).toISOString(),
+    touch: { tap_count: 0, miss_tap_count: 0, repeat_tap_count: 0, back_count: 0, dwell_ms: 1000 }, vision: null,
   });
   transport.setContext('server', 'menu', true, false, true);
   now = 5001;
@@ -1144,4 +1145,21 @@ test('버퍼 제한으로 시작 기록이 사라지면 보관된 기록만 요�
   assert.equal(result.counts.presses, 0);
   assert.equal(result.counts.scrolls, logLimit);
   assert.equal(result.outsidePressRatio, null);
+});
+
+test('첫 화면 누름 찾기: 지금 로컬 세션에서 그 대상을 누른 마지막 누름과 그 끝을 돌려주고, 다른 세션이나 다른 대상은 보지 않는다', () => {
+  const { saved, emit } = pilotLog();
+  const start = target => ({ target: target && { id: target, kind: 'button', disabled: false }, start: { x: 1, y: 2 }, pointerType: 'touch', isPrimary: true });
+  emit(10, 'pointer_start', start('order-start'), 'old', 'menu', 'previous');
+  assert.equal(lastPressOn(saved, 'order-start'), null, '이전 세션의 누름');
+  const first = emit(100, 'pointer_start', start('order-start'));
+  emit(150, 'pointer_end', { inputId: first, cancelled: false, maxObservedDistance: 0 });
+  const second = emit(300, 'pointer_start', start('order-start'));
+  emit(320, 'pointer_start', start('product:americano'));
+  const ended = emit(400, 'pointer_interrupted', { inputId: second });
+  const held = lastPressOn(saved, 'order-start');
+  assert.deepEqual([held.start.id, held.end.id, held.end.kind], [second, ended, 'pointer_interrupted']);
+  assert.equal(lastPressOn(saved, 'review-open'), null);
+  emit(500, 'pointer_start', start('order-start'));
+  assert.equal(lastPressOn(saved, 'order-start').end, null, '아직 끝나지 않은 누름');
 });

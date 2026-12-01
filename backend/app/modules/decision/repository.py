@@ -267,8 +267,9 @@ class DecisionRepository:
             return [{
                 "t": w.t, "tag": w.decision.get("tag"), "screen": w.inputs.get("screen"), "measurable": w.inputs.get("measurable"),
                 "decision": w.decision.get("transition"), "support": w.decision.get("support"),
-                "touch": {"taps": w.inputs.get("taps_segment"), "misses": w.inputs.get("misses_recent"),
-                          "backs": w.inputs.get("backs_recent")},
+                # each window's own counts (the input line's misses_recent and backs_recent are span sums)
+                "touch": {"taps": w.inputs.get("taps_segment"), "misses": w.inputs.get("misses_segment"),
+                          "backs": w.inputs.get("backs_segment")},
                 **{stage: {name: value for name, value in w.answers[stage].items() if name in HISTORY_SCORES}
                    for stage in HISTORY_STAGES if stage in w.answers},
             } for w in judged[-HISTORY_WINDOWS:]]

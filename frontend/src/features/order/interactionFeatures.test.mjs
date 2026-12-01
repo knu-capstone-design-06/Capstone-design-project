@@ -476,3 +476,34 @@ test('scene_signals는 파일럿 설정에서만 /features 본문과 AI 엔진 �
     transport.dispose();
   }
 });
+
+test('세션의 첫 구간은 세션 화면에 들어온 때부터 시작해, 곧바로 누른 첫 누름을 한 번 싣는다(그 구간이 끝나기 전에 처음 확인할 때)', async () => {
+  const f = fixture();
+  f.press(40);
+  let now = 100;
+  const sent = [];
+  const sender = createTouchFeatureTransport(async (session, body) => { sent.push(body); return { session_id: session }; },
+    () => f.recorder.read(), () => now);
+  sender.setContext('server-1', true);
+  for (now = 100; now <= 3100; now += 250) await sender.tick();
+  assert.deepEqual(sent.map(w => [Date.parse(w.window_start), Date.parse(w.window_end), w.touch.tap_count]), [
+    [0, 1000, 1], [1000, 2000, 0], [2000, 3000, 0],
+  ], '첫 구간이 (0, 1000]이라 40 ms의 누름이 든 첫 창이 먼저 나가고, 이어지는 창에는 다시 세지 않음');
+  sender.dispose();
+});
+
+test('화면이 스스로 처리한 말의 ID는 touch.interaction.voice_command_ids로 늘어 가며 실리고, 없거나 시험 블록을 빼면 싣지 않는다', async () => {
+  const f = fixture();
+  let now = 3001;
+  const sent = [];
+  const sender = createTouchFeatureTransport(async (session, body) => { sent.push(body); return { session_id: session }; }, () => f.recorder.read(), () => now);
+  const context = (ids, includeInteraction = true) => sender.setContext('server-1', true, { key: 'menu', canOffer: false, includeInteraction, receive: () => {}, voiceCommandIds: ids });
+  context([]); await sender.tick();
+  context(['c1']); now = 4001; await sender.tick();
+  context(['c1', 'c2']); now = 5001; await sender.tick();
+  context(['c1', 'c2'], false); now = 6001; await sender.tick();
+  assert.deepEqual(sent.map(body => body.touch.interaction?.voice_command_ids), [undefined, ['c1'], ['c1', 'c2'], undefined]);
+  assert.equal(sent[3].touch.interaction, undefined, '시험 블록을 빼면 함께 빠짐');
+  assert.equal('voice_command_ids' in sent[0].touch.interaction, false, '없으면 싣지 않음');
+  sender.dispose();
+});

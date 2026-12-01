@@ -5,8 +5,8 @@ import { ApiError } from '../../shared/api/client.ts';
 import { OrderController } from './orderController.ts';
 import { OrderResponseError, readOrderResponse } from './orderResponse.ts';
 import { clampPage, menuColumns, menuPageSize, pageCount, pageItems, reviewPageSize } from './utils/paging.ts';
-import { askAppliedNotice, askedSupports, askMemory, askSettings, askSettled, cardAfterAnswer, cardHoldsRestart, createDecisionGate, createDecisionReader, highlightHint, keepAsk, matchesLogTarget, offeredCard, readBackendSupport, readOfferedSupport, readSupportDecision, restartForDecision, restartPlan, supportSettings, voiceOrderAskable } from './backendSupport.ts';
-import { encourageCopy, hintCopy, noticeUnitsFor, queueNoticeCopy, queueNoticeParts, restartWords, stepsLeftCopy, supportCopy } from './copy.ts';
+import { askAppliedNotice, askDismissalDeclines, askedSupports, askMemory, askSettings, askSettled, cardAfterAnswer, cardHoldsRestart, createDecisionGate, createDecisionReader, highlightHint, keepAsk, matchesLogTarget, offeredCard, readBackendSupport, readOfferedSupport, readSupportDecision, restartForDecision, restartPlan, supportSettings, voiceOrderAskable, asksForMoreMenu, asksForOrderReview, ordersExplicitly, isBareYes, voiceOrderCommand, askReaction, revertsFor, withAccepted, highlightLine, highlightTargets, otherModeOn, declinesVoiceOrder, highlightWaitsForVoice, ringTargetReady } from './backendSupport.ts';
+import { encourageCopy, hintCopy, noticeUnitsFor, queueNoticeCopy, queueNoticeParts, restartWords, stepsLeftCopy, supportCopy, voiceOrderCopy } from './copy.ts';
 
 test('서버의 네 가지 제안은 각각의 설정에 연결하고 켜진 설정·잘못된 응답은 무시한다', () => {
   const response = preset => ({ session_id: 'session', ai_available: true, support: { preset, requires_confirmation: true, decided_by: 'jev' } });
@@ -217,6 +217,128 @@ test('1-2 화면 내리기와 1-1 말로 주문은 이름으로 묻고, 이미 �
     assert.equal(readOfferedSupport(value, 'session', initialSettings, true), null, JSON.stringify(value.support));
   }
   assert.equal(readOfferedSupport(named('lower_screen', { preset: 'simple_screen' }), 'session', initialSettings), 'simple_screen', '프리셋이 있으면 그 프리셋');
+});
+
+test('1-1 말로 주문 카드의 아니요 쪽 버튼은 [아니요], 다른 카드는 [이대로 두기]이다', () => {
+  assert.equal(askedSupports.voice_order.decline, '아니요');
+  assert.deepEqual([askedSupports.lower_screen.decline, askedSupports.enlarge.decline], ['이대로 두기', '이대로 두기']);
+});
+
+test('대답하지 않은 1-1 말로 주문 카드만 카드 밖 누름·옵션 창 열기를 [아니요]로 보고, 다른 카드는 지금처럼 닫기만 한다', () => {
+  assert.equal(askDismissalDeclines('voice_order'), true);
+  for (const ask of ['lower_screen', 'enlarge', 'large_text', 'large_button', 'simple_screen', 'step_guide']) {
+    assert.equal(askDismissalDeclines(ask), false, ask);
+  }
+});
+
+test('1-1 질문의 첫 대답: 혼자 쓰는 거절 "아니오"·"아닙니다"도 거절이고, 다른 내용이 섞인 말은 주문으로 보낸다', () => {
+  for (const said of ['아니요', '아니오', '아닙니다', '아니오.', '아니오 괜찮아요', '아닙니다, 됐어요', '아니오 아니오', '싫어요', '괜찮습니다']) {
+    assert.equal(declinesVoiceOrder(said), true, said);
+  }
+  for (const said of ['아니오, 아메리카노 주세요', '아닙니다 라떼 한 잔', '아니오 아이스로', '아메리카노 주세요', '네', '']) {
+    assert.equal(declinesVoiceOrder(said), false, said);
+  }
+  // 말로 주문의 화면 처리: 주문 확인의 "아니오"·"아닙니다"는 [메뉴 더 고르기], 메뉴에서는 지금처럼 서버로 보냅니다.
+  for (const said of ['아니오', '아닙니다']) {
+    assert.equal(voiceOrderCommand(said, { screen: 'review', cartCount: 1 }), 'review-back', said);
+    assert.equal(voiceOrderCommand(said, { screen: 'menu', cartCount: 1 }), null, said);
+    assert.equal(ordersExplicitly(said), false, said);
+    assert.equal(isBareYes(said), false, said);
+    assert.equal(asksForOrderReview(said), false, said);
+    assert.equal(asksForMoreMenu(said), false, said);
+  }
+});
+
+test('세 화면 모드는 하나가 켜져 있으면(손님이 켰든 키오스크가 켰든) 다른 두 모드의 묻기를 띄우지도 받아들이지도 않는다', () => {
+  const on = values => ({ ...initialSettings, ...values });
+  assert.equal(otherModeOn('voice_order', initialSettings, true), false, '말로 주문 카드는 자신이 켠 말로 주문을 다른 모드로 보지 않음');
+  for (const values of [{ lowScreen: true }, { largeText: true }, { largeButton: true }]) assert.equal(otherModeOn('voice_order', on(values), false), true, JSON.stringify(values));
+  assert.equal(otherModeOn('lower_screen', initialSettings, false), false);
+  assert.equal(otherModeOn('lower_screen', initialSettings, true), true, '말로 주문');
+  for (const values of [{ largeText: true }, { largeButton: true }]) assert.equal(otherModeOn('lower_screen', on(values), false), true, JSON.stringify(values));
+  for (const ask of ['enlarge', 'large_text', 'large_button']) {
+    assert.equal(otherModeOn(ask, on({ largeText: true }), false), false, `${ask}: 같은 모드(크게 보기)의 한쪽`);
+    assert.equal(otherModeOn(ask, on({ lowScreen: true }), false), true, `${ask}: 낮은 화면`);
+    assert.equal(otherModeOn(ask, initialSettings, true), true, `${ask}: 말로 주문`);
+  }
+  for (const ask of ['simple_screen', 'step_guide']) assert.equal(otherModeOn(ask, on({ lowScreen: true, largeText: true }), true), false, ask);
+});
+
+test('말로 주문: 메뉴에서 담은 메뉴가 있을 때 주문으로 나아가자는 말뿐이면 [주문 확인]이고, 다른 내용이 든 말이나 빈 장바구니는 지금처럼 서버로 보낸다', () => {
+  const menu = { screen: 'menu', cartCount: 2 };
+  for (const said of ['주문 확인', '주문 확인해 줘', '주문 확인해 주세요', '네, 주문 확인해 주세요', '주문할게요', '주문해 주세요', '결제할게요', '결제해 주세요', '주문확인!', '주문 하기']) {
+    assert.equal(asksForOrderReview(said), true, said);
+    assert.equal(voiceOrderCommand(said, menu), 'review-open', said);
+  }
+  for (const said of ['아메리카노 주문할게요', '라떼 하나 더 주문', '주문 취소', '주문', '결제', '아이스 아메리카노 한 잔 주세요', '네', '아니요', '']) {
+    assert.equal(asksForOrderReview(said), false, said);
+    assert.equal(voiceOrderCommand(said, menu), null, said);
+  }
+  assert.equal(voiceOrderCommand('주문 확인', { screen: 'menu', cartCount: 0 }), null, '빈 장바구니는 지금처럼 서버로');
+  assert.equal(voiceOrderCommand('주문 확인', { screen: 'complete', cartCount: 2 }), null);
+});
+
+test('말로 주문: 주문 확인에서 주문하자는 말을 분명히 하면 언제든 [주문하기], 대답 하나("네")는 키오스크의 주문 확인 질문에 바로 한 대답일 때만 [주문하기]이다', () => {
+  const review = { screen: 'review', cartCount: 1 };
+  const answered = { ...review, yesConfirms: true };
+  for (const said of ['네 주문해 주세요', '주문해 주세요', '주문할게요', '주문하기', '결제해 주세요', '네, 결제할게요', '이대로 주문해 주세요', '네 이대로 주문할게요']) {
+    assert.equal(ordersExplicitly(said), true, said);
+    assert.equal(voiceOrderCommand(said, review), 'order-submit', `${said}: 질문과 관계없이`);
+  }
+  for (const said of ['네', '예', '응', '넵!', '좋아요', '맞아요', '그래요']) {
+    assert.equal(isBareYes(said), true, said);
+    assert.equal(voiceOrderCommand(said, answered), 'order-submit', `${said}: 주문 확인 질문에 바로 한 대답`);
+    assert.equal(voiceOrderCommand(said, review), null, `${said}: 다른 질문(담을지 묻기)이나 바뀐 장바구니에는 서버로`);
+  }
+  // 담을지 묻는 질문에 하는 대답(backend의 ACCEPT_UTTERANCES)은 주문이 아닙니다: 지금처럼 서버로 보냅니다.
+  for (const said of ['담아 주세요', '네, 담아 주세요', '주세요', '해 주세요', '할게요', '부탁해요', '부탁합니다', '그걸로 주세요', '그렇게 해 주세요', '그대로 해 주세요', '그대로요']) {
+    assert.equal(voiceOrderCommand(said, answered), null, said);
+  }
+  for (const said of ['아니요', '아니요 괜찮아요', '싫어요', '메뉴 더 고를게요', '네, 메뉴 더 고를게요', '더 고를게요', '메뉴 더 고르기', '더 고르기']) {
+    assert.equal(ordersExplicitly(said), false, said);
+    assert.equal(voiceOrderCommand(said, answered), 'review-back', said);
+  }
+  for (const said of ['아메리카노 하나 더', '주문 취소', '라떼 하나 더 주문', '네 아메리카노 하나 더 주세요', '주문 확인', '메뉴 더 고를게요 라떼', '네네네', '']) {
+    assert.equal(voiceOrderCommand(said, answered), null, said);
+  }
+  assert.equal(voiceOrderCommand('네', { screen: 'review', cartCount: 0, yesConfirms: true }), 'order-submit', '빈 장바구니의 막음은 [주문하기]처럼 부르는 쪽이 지킴');
+  assert.equal(voiceOrderCommand('네', { screen: 'menu', cartCount: 1, yesConfirms: true }), null, '메뉴의 "네"는 서버로');
+  assert.equal(asksForMoreMenu('메뉴 더 고를게요'), true);
+  assert.equal(asksForMoreMenu('메뉴 고를게요'), false);
+});
+
+test('카드에 한 대답은 결정 이름과 ID로 accept·refuse를 알리고, 이름이 없는 팀의 프리셋 제안은 알리지 않는다', () => {
+  const card = (ask, name, decisionId = 'd0001') => ({ ask, context: 'menu', decisionId, name });
+  assert.deepEqual(askReaction(card('voice_order', 'voice_order'), true), { decision_id: 'd0001', support: 'voice_order', reaction: 'accept' });
+  assert.deepEqual(askReaction(card('voice_order', 'voice_order'), false), { decision_id: 'd0001', support: 'voice_order', reaction: 'refuse' });
+  assert.deepEqual(askReaction(card('enlarge', 'large_button', 'd0007'), true), { decision_id: 'd0007', support: 'large_button', reaction: 'accept' }, '크게 보기는 결정 이름(4-1)으로');
+  assert.equal(askReaction(card('large_text', null, null), true), null, '팀의 프리셋 제안');
+  assert.equal(askReaction({ ask: 'large_text', context: 'menu', decisionId: null }, false), null);
+});
+
+test('키오스크가 켠 설정을 끄면 그 설정을 켠 결정마다 한 번 revert를 알리고, 손님이 켠 설정·다른 세션은 알리지 않는다', () => {
+  const automatic = (values, sessionId = 's1') => ({ sessionId, values });
+  const accept = (support, decision_id) => ({ decision_id, support, reaction: 'accept' });
+  let accepted = withAccepted({ sessionId: '', keys: {} }, 's1', ['largeText', 'largeButton'], accept('large_text', 'd0001'));
+  accepted = withAccepted(accepted, 's1', ['lowScreen'], accept('lower_screen', 'd0002'));
+  const on = automatic({ largeText: true, largeButton: true, lowScreen: true });
+  // 크게 보기의 한 타일을 끄면 그 결정을 한 번 되돌리고, 다른 타일을 꺼도 다시 알리지 않습니다.
+  let result = revertsFor(accepted, 's1', ['largeText'], on);
+  assert.deepEqual(result.reverts, [{ decision_id: 'd0001', support: 'large_text', reaction: 'revert' }]);
+  assert.deepEqual(revertsFor(result.accepted, 's1', ['largeButton'], on).reverts, []);
+  // [원래대로]: 켠 채인 설정 모두, 결정마다 한 번
+  result = revertsFor(accepted, 's1', ['largeText', 'largeButton', 'lowScreen'], on);
+  assert.deepEqual(result.reverts, [{ decision_id: 'd0001', support: 'large_text', reaction: 'revert' }, { decision_id: 'd0002', support: 'lower_screen', reaction: 'revert' }]);
+  assert.deepEqual(result.accepted, { sessionId: 's1', keys: {} });
+  assert.deepEqual(revertsFor(accepted, 's1', ['lowScreen'], automatic({ largeText: true })).reverts, [], '키오스크가 켠 채가 아님(이미 끔)');
+  assert.deepEqual(revertsFor(accepted, 's1', ['highContrast'], on).reverts, [], '받아들인 대답이 켜지 않은 설정');
+  assert.deepEqual(revertsFor(accepted, 's2', ['lowScreen'], automatic({ lowScreen: true }, 's2')).reverts, [], '다른 세션');
+  assert.deepEqual(withAccepted(accepted, 's2', ['lowScreen'], accept('lower_screen', 'd0009')).keys, { lowScreen: { decision_id: 'd0009', support: 'lower_screen' } }, '새 세션은 이전 기록을 버림');
+});
+
+test('말로 주문이 켜진 채 키오스크가 읽는 문장은 주문 확인·완료 화면의 말로 쓴다', () => {
+  assert.equal(voiceOrderCopy.review(3, 12000), '담은 메뉴 3개, 총 주문 금액 12,000원이에요. 이대로 주문할까요?');
+  assert.equal(voiceOrderCopy.done('DEMO-042'), '주문이 끝났어요. 주문번호 DEMO-042');
 });
 
 test('결정 ID로 연 묻기 카드는 이 세션의 응답이 그 결정 ID를 싣지 않으면 내리고, 결정 ID 없이 연 카드는 그대로 둔다', () => {
@@ -561,6 +683,34 @@ test('4-2 강조가 옵션 창의 [담기]를 가리키면 담기 힌트와 같�
   assert.equal(bubble(switched({ name: 'highlight_large_view_help', decision_id: 'd0115', target_id: 'support-toggle' })), null, '2-1 [화면 도움] 강조는 말풍선 없음');
   assert.equal(bubble(switched({ ...highlight.support, decision_id: 'd0116', target_id: 'cart:*:decrease' })), null, '[담기] 밖의 강조는 말풍선 없음');
   assert.equal(highlightHint(null), null);
+});
+
+test('4-2 강조의 review-open은 [주문 확인], order-submit은 [주문하기]에 고리를 두고 그 화면에서 "아래 …를 눌러 주세요" 한 줄을 띄우며, 다른 대상은 지금처럼 맞춘다', () => {
+  const ringed = target => ['review-open', 'cart-sheet-review', 'simulate-payment', 'cart-add', 'support-toggle', 'cart:americano:아이스:decrease', 'cart:americano:아이스:remove']
+    .filter(id => highlightTargets(target).some(pattern => matchesLogTarget(pattern, id)));
+  assert.deepEqual(ringed('review-open'), ['review-open', 'cart-sheet-review'], '하단 주문 바, 열려 있으면 장바구니 창의 [주문 확인]');
+  assert.deepEqual(ringed('order-submit'), ['simulate-payment']);
+  assert.deepEqual(ringed('cart-add'), ['cart-add']);
+  assert.deepEqual(ringed('support-toggle'), ['support-toggle']);
+  assert.deepEqual(ringed('cart:*:decrease'), ['cart:americano:아이스:decrease'], '예전 대상이 와도 지금처럼');
+  assert.equal(highlightLine('review-open', 'menu'), "아래 '주문 확인'을 눌러 주세요");
+  assert.equal(highlightLine('order-submit', 'review'), "아래 '주문하기'를 눌러 주세요");
+  for (const [target, screen] of [['review-open', 'review'], ['order-submit', 'menu'], ['cart-add', 'menu'], ['support-toggle', 'menu'], [null, 'menu']]) {
+    assert.equal(highlightLine(target, screen), null, `${target} ${screen}`);
+  }
+});
+
+test('다음 동작 강조는 그 동작을 지금 할 수 있을 때만 띄운다: 말로 주문이 듣거나 읽는 동안, 비활성이거나 누름 보호 중인 조작에는 두지 않는다', () => {
+  for (const target of ['cart-add', 'review-open', 'order-submit']) {
+    assert.equal(highlightWaitsForVoice(target, true), true, target);
+    assert.equal(highlightWaitsForVoice(target, false), false, target);
+  }
+  assert.equal(highlightWaitsForVoice('support-toggle', true), false, '2-1 화면 도움 강조는 이 조건 밖');
+  assert.equal(highlightWaitsForVoice(null, true), false);
+  assert.equal(ringTargetReady({ disabled: false, armed: 'true' }), true);
+  assert.equal(ringTargetReady({ disabled: false, armed: undefined }), true, '보호가 없는 조작([담기])');
+  assert.equal(ringTargetReady({ disabled: false, armed: 'false' }), false, '누름 보호 중');
+  assert.equal(ringTargetReady({ disabled: true, armed: 'true' }), false, '비활성');
 });
 
 test('같은 결정 ID에는 세션마다 한 번만 반응한다', () => {
