@@ -185,6 +185,25 @@ class VisionWindowAccepted(BaseModel):
     status: Literal["accepted"] = "accepted"
 
 
+class SupportReactionRequest(BaseModel):
+    """The order screen's answer to an ask (POST /sessions/{id}/support-reactions), read under DECISION_SEND_SUPPORT by
+    the rule table's react(). decision_id: the ask's decision id (null when the screen has none, e.g. a revert of a
+    setting long after its ask); support: the decision name of the ask (a revert: the name it was accepted under);
+    reaction: accept, refuse or revert, or answered for the 2-2 dialog, whose two buttons are neither. answered is the
+    only reaction for continue_or_new_order (accept, refuse or revert for it would shut 2-2 for the session): any other
+    is a malformed body."""
+
+    decision_id: str | None = None
+    support: Literal["voice_order", "lower_screen", "large_text", "large_button", "continue_or_new_order"]
+    reaction: Literal["accept", "refuse", "revert", "answered"]
+
+    @model_validator(mode="after")
+    def only_answered_for_the_new_customer_question(self) -> Self:
+        if self.support == "continue_or_new_order" and self.reaction != "answered":
+            raise ValueError("continue_or_new_order takes the reaction answered only")
+        return self
+
+
 class SessionCreateResponse(BaseModel):
     session_id: str
     started_at: AwareDatetime

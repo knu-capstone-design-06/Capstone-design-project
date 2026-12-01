@@ -17,7 +17,7 @@ type Place = { sessionId: string; screen: string };
  * 그 상태가 끝날 때까지 남습니다(고객의 터치로는 닫히지 않음).
  * 같은 결정 ID를 실은 응답이 오는 동안 남고 남은 단계 수를 따라가며, 그 결정이 없는 응답·화면 전환·세션 변경에 끝납니다.
  * 전송이 멈추면 내렸다가, 뒤에 받아들인 응답이 같은 결정 ID를 다시 실으면 되살립니다.
- * 2-2 새 손님: onRestart(OrderPage)가 "처음부터 주문할까요?" 창을 열었을 때만 그 결정 ID를 씁니다(이미 열려 있던 창도 연 것으로 침).
+ * 2-2 새 손님: onRestart(OrderPage, 결정 ID를 받음: 그 창의 대답을 backend에 알릴 때 씀)가 "처음부터 주문할까요?" 창을 열었을 때만 그 결정 ID를 씁니다(이미 열려 있던 창도 연 것으로 침).
  * 열지 못했으면(다른 창이나 제안 카드) 같은 결정을 실은 다음 응답에서 다시 부릅니다.
  */
 export function useSupportDecision({ sessionId, screen, root, onRestart, voiceBusy = false }: {
@@ -37,7 +37,7 @@ export function useSupportDecision({ sessionId, screen, root, onRestart, voiceBu
     const { sessionId: session, screen: now, onRestart: openRestart } = latest.current;
     if (!session) return;
     const { status: last, highlight: ring, notice: held, restart } = read(response, session);
-    if (restart && openRestart?.()) read.restartOpened(restart.sessionId, restart.decisionId);
+    if (restart && openRestart?.(restart.decisionId)) read.restartOpened(restart.sessionId, restart.decisionId);
     if (import.meta.env.DEV) {
       setStatus(previous => previous?.name === last?.name && previous?.decisionId === last?.decisionId ? previous : last);
     }

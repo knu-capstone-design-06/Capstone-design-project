@@ -605,17 +605,36 @@ def tick(state: SessionState, t: float, params: DecisionParams) -> tuple[Session
 
 def react(state: SessionState, reaction: str, decision_id: str | None = None, support: str | None = None
           ) -> SessionState:
-    """A reaction from the front end. On the held decision (decision_id): accept -> active, refuse / revert ->
-    refused. On an active support (support): revert -> out of active into refused. Anything else changes nothing."""
-    if reaction not in ("accept", "refuse", "revert"):
+    """A reaction from the front end (the order screen's answer to an ask: POST /sessions/{id}/support-reactions under
+    DECISION_SEND_SUPPORT, DecisionService.react). On the held decision (decision_id), its hold ends at once: accept ->
+    active, refuse / revert -> refused; answered (the 2-2 dialog, whose two buttons are neither) -> withdrawn in its
+    scope as an unanswered ask that lapsed (tick), so it is not asked again there, nothing active or refused. A
+    decision no longer held (a late or repeated call) records `support` all the same: accept -> active, refuse /
+    revert -> out of active into refused; answered changes nothing. A refuse or a revert is final for that support in
+    the session: an accept that arrives after it (reordered or repeated delivery) does not make it active again. A
+    support already recorded is not recorded twice."""
+    if reaction not in ("accept", "refuse", "revert", "answered"):
         raise ValueError(f"unknown reaction {reaction!r}")
     s = copy.deepcopy(state)
-    if decision_id is not None and s.held is not None and s.held.decision_id == decision_id:
-        held_support = s.held.support
+
+    def record(name: str) -> None:
+        if reaction == "accept":
+            if name not in s.refused and name not in s.active:
+                s.active.append(name)
+            return
+        if name in s.active:
+            s.active.remove(name)
+        if name not in s.refused:
+            s.refused.append(name)
+
+    held = s.held
+    if decision_id is not None and held is not None and held.decision_id == decision_id:
         _end(s, decision_id)
         s.held = None
-        (s.active if reaction == "accept" else s.refused).append(held_support)
-    elif reaction == "revert" and support is not None and support in s.active:
-        s.active.remove(support)
-        s.refused.append(support)
+        if reaction == "answered":
+            s.withdrawn.append({"support": held.support, "scope": held.scope, "reason": "answered", "replaced_by": None})
+        else:
+            record(held.support)
+    elif reaction != "answered" and support is not None:
+        record(support)
     return s

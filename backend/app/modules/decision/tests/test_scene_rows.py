@@ -934,6 +934,118 @@ class JevQuestionRowTests(unittest.TestCase):
                 self.assertEqual(set(questions), set(STATE_QUESTIONS))
 
 
+class SupportReactionTests(unittest.TestCase):
+    """The order screen's answer to an ask (react: accept, refuse, revert, answered) ends the hold at once and is kept
+    for the session; a late or repeated answer is harmless."""
+
+    LOST = {"options_open": True, "pause_s": P.lost_pause_s}     # opens 4-2 (cart-add) once nothing holds it back
+
+    def test_after_accept_or_refuse_the_held_ask_no_longer_blocks_the_next_windows_rows(self):
+        for opening in ({"tags": {SEATED: True}}, {"tags": {APPROACH: True}}):
+            for reaction in ("accept", "refuse", None):
+                with self.subTest(opening=opening, reaction=reaction):
+                    state, (asked,) = play(SessionState(), line(10, **opening))
+                    if reaction is not None:
+                        state = react(state, reaction, decision_id=asked.decision_id, support=asked.support)
+                        self.assertIsNone(state.held)
+                    _, (next_window,) = play(state, line(11, taps=0, **self.LOST))
+                    if reaction is None:
+                        self.assertEqual((next_window.transition, next_window.support), ("keep", asked.support),
+                                         "unanswered: held until no_response_s")
+                    else:
+                        self.assertEqual(opened(next_window), HIGHLIGHT)
+
+    def test_after_a_refused_large_view_ask_neither_ask_nor_the_help_ring_opens_again_in_the_session(self):
+        lapse = 10 + P.no_response_s
+        near = {APPROACH: True}
+        for opening in ({"tags": near}, FACING_TREMOR):
+            with self.subTest(opening=opening):
+                state, (asked,) = play(SessionState(), line(10, **opening))
+                self.assertIn(asked.support, (LARGE_TEXT, BIG))
+                state = react(state, "refuse", decision_id=asked.decision_id, support=asked.support)
+                _, decisions = play(state, line(11, taps=0, tags=near), line(lapse + 1, taps=0, tags=near),
+                                    line(lapse + 2, tags=near, zoom_attempt=True, **FACING_TREMOR),
+                                    line(lapse + 3, screen="review", tags=near, zoom_attempt=True),
+                                    line(lapse + 4, tags=near, **FACING_TREMOR))
+                self.assertEqual([opened(d) for d in decisions], [None] * 5)
+        _, decisions = play(SessionState(), line(10, tags=near), line(lapse + 1, taps=0, tags=near))
+        self.assertEqual([opened(d) for d in decisions], [LARGE_TEXT, LARGE_VIEW], "the control: a lapse, then the ring")
+
+    def test_after_an_accept_the_other_two_mode_asks_are_shut_before_the_screens_settings_show_it(self):
+        cues = {LOWER: {"tags": {SEATED: True}}, VOICE: {"tags": {AID_USE: True}},
+                LARGE_TEXT: {"tags": {APPROACH: True}}}
+        for accepted in cues:
+            with self.subTest(accepted=accepted):
+                state, (asked,) = play(SessionState(), line(10, **cues[accepted]))
+                self.assertEqual(opened(asked), accepted)
+                state = react(state, "accept", decision_id=asked.decision_id, support=accepted)
+                self.assertEqual((state.held, state.active), (None, [accepted]))
+                others = [cue for other, cue in cues.items() if other != accepted]
+                if accepted != LARGE_TEXT:
+                    others.append({"zoom_attempt": True})            # the 크게 보기 ask's touch path as well
+                for cue in others:
+                    _, (none,) = play(state, line(11, supports_on=(), **cue))
+                    self.assertIsNone(opened(none), f"{cue} with nothing on in the screen's settings yet")
+                _, (control,) = play(SessionState(), line(11, supports_on=(), **others[0]))
+                self.assertIsNotNone(opened(control), "the same window in a session without the accept")
+
+    def test_answered_releases_a_held_2_2_ask_and_the_same_event_is_not_asked_again(self):
+        state, (asked,) = play(changed_state(), line(10, cart_items=1))
+        self.assertEqual(opened(asked), SWAP)
+        state = react(state, "answered", decision_id=asked.decision_id, support=SWAP)
+        self.assertEqual((state.held, state.active, state.refused), (None, [], []), "nothing active or refused")
+        self.assertEqual([(w["support"], tuple(w["scope"]), w["reason"]) for w in state.withdrawn],
+                         [(SWAP, ("swap", A), "answered")])
+        _, (released,) = play(state, line(11, taps=0, **self.LOST))
+        self.assertEqual(opened(released), HIGHLIGHT, "released at once, not after no_response_s")
+        state.user_changed_pending = [A]                          # the same event once more
+        state, (none,) = play(state, line(12, cart_items=1))
+        self.assertIsNone(opened(none), "withdrawn in the event's own scope")
+        state.user_changed_pending = [B]                          # a later event opens it again
+        _, (again,) = play(state, line(13, cart_items=1))
+        self.assertEqual((opened(again), again.scope), (SWAP, ("swap", B)))
+
+    def test_a_late_or_repeated_answer_is_harmless(self):
+        lapse = 10 + P.no_response_s
+        state, (asked,) = play(SessionState(), line(10, tags={SEATED: True}))
+        accepted = react(state, "accept", decision_id=asked.decision_id, support=LOWER)
+        again = react(accepted, "accept", decision_id=asked.decision_id, support=LOWER)
+        self.assertEqual((again.held, again.active, again.refused), (None, [LOWER], []), "repeated: recorded once")
+        lapsed, _ = play(state, line(lapse, taps=0))
+        self.assertIsNone(lapsed.held)
+        late = react(lapsed, "refuse", decision_id=asked.decision_id, support=LOWER)
+        self.assertEqual((late.held, late.refused, late.withdrawn), (None, [LOWER], lapsed.withdrawn),
+                         "late: the support is still recorded as the answer defines")
+        self.assertEqual(react(lapsed, "answered", decision_id=asked.decision_id, support=LOWER).snapshot(),
+                         lapsed.snapshot(), "a late answered changes nothing")
+        other = react(state, "refuse", decision_id="d9999", support=VOICE)
+        self.assertEqual((other.held.decision_id, other.refused), (asked.decision_id, [VOICE]),
+                         "another id: the held ask stays")
+        reverted = react(accepted, "revert", decision_id=None, support=LOWER)
+        self.assertEqual((reverted.active, reverted.refused), ([], [LOWER]))
+        self.assertEqual(react(SessionState(), "revert", support=LARGE_TEXT).refused, [LARGE_TEXT])
+        with self.assertRaises(ValueError):
+            react(state, "maybe", decision_id=asked.decision_id)
+
+    def test_a_refuse_or_a_revert_is_final_for_the_support_in_the_session(self):
+        state, (asked,) = play(SessionState(), line(10, tags={APPROACH: True}))
+        accepted = react(state, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        reverted = react(accepted, "revert", support=LARGE_TEXT)
+        late = react(reverted, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual((late.active, late.refused), ([], [LARGE_TEXT]), "revert, then the accept delivered late")
+        refused = react(state, "refuse", decision_id=asked.decision_id, support=LARGE_TEXT)
+        late = react(refused, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual((late.active, late.refused), ([], [LARGE_TEXT]), "refuse, then an accept")
+        twice = react(accepted, "accept", decision_id=asked.decision_id, support=LARGE_TEXT)
+        self.assertEqual(twice.active, [LARGE_TEXT])
+        reverted = react(twice, "revert", support=LARGE_TEXT)
+        self.assertEqual((reverted.active, reverted.refused), ([], [LARGE_TEXT]), "accept twice, then revert")
+        _, (none,) = play(late, line(11, screen="review", tags={APPROACH: True}, supports_on=()))
+        self.assertIsNone(opened(none), "refused for the session: not asked again on a new screen")
+        _, (voice,) = play(late, line(12, tags={AID_USE: True}, supports_on=()))
+        self.assertEqual(opened(voice), VOICE, "and no 크게 보기 left on to shut the other modes")
+
+
 class VoiceInputBookkeepingTests(unittest.TestCase):
     """The voice requests a placed, measurable window used are kept in the session state, once each, and expire with it."""
 
@@ -1004,6 +1116,29 @@ class HeldModeAskTests(unittest.TestCase):
         state = react(state, "accept", decision_id="d9999", support=VOICE)      # a late accept of voice ordering
         _, (gone,) = play(state, line(11, taps=0, supports_on=()))
         self.assertEqual((gone.transition, gone.support), ("withdraw", LOWER))
+
+
+class LargeViewAfterWaitTests(unittest.TestCase):
+    """A 크게 보기 ask that a 3-2 wait replaced (rank 2 before 6 and 4) opens again in the same screen visit once the
+    wait has ended and its own cues hold again: the replacement withdraws it only while the wait is held (_end gives
+    the items a decision displaced back when it ends)."""
+
+    @staticmethod
+    def talking(t, **fields):
+        inp = line(t, taps=0, **fields)
+        return replace(inp, situation={**(inp.situation or {"evidence": [], "confidence": "unknown"}), "name": BUSY})
+
+    def test_the_replaced_ask_opens_again_after_the_wait_in_the_same_screen_visit(self):
+        near = {"tags": {APPROACH: True}}
+        for cues, ask in ((near, LARGE_TEXT), (FACING_TREMOR, BIG)):
+            with self.subTest(ask=ask):
+                state, decisions = play(SessionState(), line(10, **cues), self.talking(11, **cues),
+                                        self.talking(12, **cues), line(13, **cues), line(14, **cues))
+                self.assertEqual([(d.transition, d.support) for d in decisions],
+                                 [("open", ask), ("replace", WAIT), ("keep", WAIT), ("withdraw", WAIT), ("open", ask)])
+                first, again = decisions[0], decisions[-1]
+                self.assertEqual(again.scope, first.scope, "the same screen visit")
+                self.assertNotEqual(again.decision_id, first.decision_id, "a new decision the order screen shows anew")
 
 
 def queue_line(t, cart, screen="menu", **fields):

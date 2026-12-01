@@ -308,6 +308,35 @@ test('말로 주문: 주문 확인에서 주문하자는 말을 분명히 하면
   assert.equal(asksForMoreMenu('메뉴 고를게요'), false);
 });
 
+test('카드에 한 대답은 결정 이름과 ID로 accept·refuse를 알리고, 이름이 없는 팀의 프리셋 제안은 알리지 않는다', () => {
+  const card = (ask, name, decisionId = 'd0001') => ({ ask, context: 'menu', decisionId, name });
+  assert.deepEqual(askReaction(card('voice_order', 'voice_order'), true), { decision_id: 'd0001', support: 'voice_order', reaction: 'accept' });
+  assert.deepEqual(askReaction(card('voice_order', 'voice_order'), false), { decision_id: 'd0001', support: 'voice_order', reaction: 'refuse' });
+  assert.deepEqual(askReaction(card('enlarge', 'large_button', 'd0007'), true), { decision_id: 'd0007', support: 'large_button', reaction: 'accept' }, '크게 보기는 결정 이름(4-1)으로');
+  assert.equal(askReaction(card('large_text', null, null), true), null, '팀의 프리셋 제안');
+  assert.equal(askReaction({ ask: 'large_text', context: 'menu', decisionId: null }, false), null);
+});
+
+test('키오스크가 켠 설정을 끄면 그 설정을 켠 결정마다 한 번 revert를 알리고, 손님이 켠 설정·다른 세션은 알리지 않는다', () => {
+  const automatic = (values, sessionId = 's1') => ({ sessionId, values });
+  const accept = (support, decision_id) => ({ decision_id, support, reaction: 'accept' });
+  let accepted = withAccepted({ sessionId: '', keys: {} }, 's1', ['largeText', 'largeButton'], accept('large_text', 'd0001'));
+  accepted = withAccepted(accepted, 's1', ['lowScreen'], accept('lower_screen', 'd0002'));
+  const on = automatic({ largeText: true, largeButton: true, lowScreen: true });
+  // 크게 보기의 한 타일을 끄면 그 결정을 한 번 되돌리고, 다른 타일을 꺼도 다시 알리지 않습니다.
+  let result = revertsFor(accepted, 's1', ['largeText'], on);
+  assert.deepEqual(result.reverts, [{ decision_id: 'd0001', support: 'large_text', reaction: 'revert' }]);
+  assert.deepEqual(revertsFor(result.accepted, 's1', ['largeButton'], on).reverts, []);
+  // [원래대로]: 켠 채인 설정 모두, 결정마다 한 번
+  result = revertsFor(accepted, 's1', ['largeText', 'largeButton', 'lowScreen'], on);
+  assert.deepEqual(result.reverts, [{ decision_id: 'd0001', support: 'large_text', reaction: 'revert' }, { decision_id: 'd0002', support: 'lower_screen', reaction: 'revert' }]);
+  assert.deepEqual(result.accepted, { sessionId: 's1', keys: {} });
+  assert.deepEqual(revertsFor(accepted, 's1', ['lowScreen'], automatic({ largeText: true })).reverts, [], '키오스크가 켠 채가 아님(이미 끔)');
+  assert.deepEqual(revertsFor(accepted, 's1', ['highContrast'], on).reverts, [], '받아들인 대답이 켜지 않은 설정');
+  assert.deepEqual(revertsFor(accepted, 's2', ['lowScreen'], automatic({ lowScreen: true }, 's2')).reverts, [], '다른 세션');
+  assert.deepEqual(withAccepted(accepted, 's2', ['lowScreen'], accept('lower_screen', 'd0009')).keys, { lowScreen: { decision_id: 'd0009', support: 'lower_screen' } }, '새 세션은 이전 기록을 버림');
+});
+
 test('말로 주문이 켜진 채 키오스크가 읽는 문장은 주문 확인·완료 화면의 말로 쓴다', () => {
   assert.equal(voiceOrderCopy.review(3, 12000), '담은 메뉴 3개, 총 주문 금액 12,000원이에요. 이대로 주문할까요?');
   assert.equal(voiceOrderCopy.done('DEMO-042'), '주문이 끝났어요. 주문번호 DEMO-042');

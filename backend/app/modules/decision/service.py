@@ -235,6 +235,18 @@ class DecisionService:
     def in_flight(self, session_id: str) -> bool:
         return session_id in self._in_flight
 
+    def react(self, session_id: str, reaction: str, decision_id: str | None = None, support: str | None = None) -> bool:
+        """The order screen's answer to an ask (sessions/service, under DECISION_SEND_SUPPORT): rule_table.react on the
+        session's state, stored at once. Synchronous with no await, like the window path, so it never interleaves with
+        a window's judgment. False, with nothing recorded, when decision_id names the held decision but support is not
+        that decision's support (the answer is not for the ask it names)."""
+        state = self._repository.state(session_id)
+        held = state.held
+        if decision_id is not None and held is not None and held.decision_id == decision_id and held.support != support:
+            return False
+        self._repository.save_state(session_id, react(state, reaction, decision_id, support))
+        return True
+
     def change_pending(self, session_id: str) -> bool:
         """Whether the session holds a new-customer event no press or voice input has used yet (2-2)."""
         return bool(self._repository.state(session_id).user_changed_pending)

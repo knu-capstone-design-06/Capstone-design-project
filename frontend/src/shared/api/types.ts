@@ -97,6 +97,19 @@ export interface FeatureWindowResponse {
   support: SupportDecision;
 }
 
+/**
+ * 손님이 지원 묻기에 한 대답입니다(시연 스위치, POST /api/v1/sessions/{session_id}/support-reactions, 응답 204).
+ * accept·refuse·revert는 backend 규칙표의 react()로 가고, answered는 2-2 창의 대답으로 그 결정의 붙잡음만 끝냅니다.
+ */
+export type SupportReaction = 'accept' | 'refuse' | 'revert' | 'answered';
+export interface SupportReactionRequest {
+  /** 대답한 결정의 ID입니다. 되돌림처럼 붙잡은 결정이 없으면 null일 수 있습니다. */
+  decision_id: string | null;
+  /** 묻기의 결정 이름: voice_order, lower_screen, large_text, large_button, continue_or_new_order */
+  support: string;
+  reaction: SupportReaction;
+}
+
 export interface ErrorResponse {
   detail: string;
 }

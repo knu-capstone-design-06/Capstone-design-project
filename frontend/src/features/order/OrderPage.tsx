@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { backendApi } from '../../shared/api/index.ts';
-import type { CartItem, Product, Temperature } from '../../shared/api/index.ts';
+import type { CartItem, Product, SupportReactionRequest, Temperature } from '../../shared/api/index.ts';
 import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
 import type { AutomaticSettings, Settings } from './model.ts';
 import { OrderController } from './orderController.ts';
@@ -380,6 +380,7 @@ export function OrderPage() {
   function toggleCombinedEnlargement() {
     const enabled = !(settings.largeText && settings.largeButton);
     setManualSettings(current => ({ ...current, largeText: enabled, largeButton: enabled }));
+    revertSupports(['largeText', 'largeButton']);
     clearAutomaticSettings(['largeText', 'largeButton']);
   }
   function clearAutomaticSettings(keys: (keyof Settings)[]) {
@@ -443,10 +444,12 @@ export function OrderPage() {
   // 열려 있거나 [처음으로]를 누를 수 없는 동안은 열지 않아(false) 같은 결정을 실은 다음 응답을 기다립니다. 처음으로 창이 이미 열려 있으면
   // 연 것으로 칩니다(backendSupport.ts의 restartPlan·restartForDecision). 결정 ID로 연 카드는 이 결정을 실은 같은 응답이 내리므로
   // 기다리게 하지 않습니다(cardHoldsRestart).
-  function openRestartForDecision() {
-    return restartForDecision({ options: selected !== null, help: supportOpen, cart: cartSheetOpen, restart: restartOpen,
+  function openRestartForDecision(decisionId: string) {
+    const opened = restartForDecision({ options: selected !== null, help: supportOpen, cart: cartSheetOpen, restart: restartOpen,
       ask: cardHoldsRestart(backendSupport.card, enlargementPreview.offer !== null), restartDisabled: screen === 'complete' || busy || state.status === 'uncertain' },
     { closeOptions, openRestart: () => { openRestart(); setRestartByDecision(true); } });
+    if (opened) restartDecision.current = decisionId;
+    return opened;
   }
   function closeCartSheet() { setCartSheetOpen(false); cartOpener.current?.focus(); }
   async function addSelected() {
@@ -640,6 +643,7 @@ export function OrderPage() {
   function undoSupports() {
     enlargementPreview.reset();
     if (!automaticOn || !sessionId) return;
+    revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]);
     setAutomaticSettings({ sessionId: '', values: {} });
     // 처리 중·오류 안내가 떠 있으면 되돌림 알림을 두지 않습니다(그 안내가 닫힌 뒤에 뒤늦게 뜨지 않게). 화면이 바뀐 것이 곧 결과입니다.
     setSupportNotice(feedback ? null : { sessionId, text: supportCopy.reverted, at: performance.now() });
@@ -659,7 +663,7 @@ export function OrderPage() {
     {settings.lowScreen && <div className="low-screen-banner">
       {/* 낮은 화면의 비어 있는 위쪽 전체가 하나의 누름 자리입니다(화면 위로 올리기). 터치 기록에 남도록 주문 화면 안에 둡니다.
           키오스크가 켠 낮은 화면(1-2 [내리기])도 끕니다. 키오스크가 켠 값이 남아 있으면 고객 설정을 덮어 화면이 올라가지 않기 때문입니다. */}
-      <button type="button" className="raise-area" data-log-target="screen-position-pad" onClick={() => { setManualSettings(current => ({ ...current, lowScreen: false })); clearAutomaticSettings(['lowScreen']); }}>
+      <button type="button" className="raise-area" data-log-target="screen-position-pad" onClick={() => { setManualSettings(current => ({ ...current, lowScreen: false })); revertSupports(['lowScreen']); clearAutomaticSettings(['lowScreen']); }}>
         <Icon name="arrow_upward" />화면 위로 올리기</button>
       <div className="banner-copy" aria-hidden="true"><p className="store-name">온기 카페</p><StepsBar screen={screen} /></div>
     </div>}
@@ -701,7 +705,7 @@ export function OrderPage() {
       <EntryRow supportOpen={supportOpen} onToggleSupport={() => setSupportOpen(!supportOpen)} onUndo={enlargementPreview.largeView || automaticOn ? undoSupports : null} />
     </section>
     <HelpSheet ref={helpDialog} settings={settings} combined={combinedEnlargement}
-      onToggle={key => { setManualSettings(current => ({ ...current, [key]: !settings[key] })); clearAutomaticSettings([key]); }}
+      onToggle={key => { setManualSettings(current => ({ ...current, [key]: !settings[key] })); revertSupports([key]); clearAutomaticSettings([key]); }}
       onCombined={toggleCombinedEnlargement}
       onReset={() => { enlargementPreview.reset(); revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]); setAutomaticSettings({ sessionId: '', values: {} }); setManualSettings({ ...initialSettings }); }} onClose={() => setSupportOpen(false)}
       readAloud={<ReadAloudControls root={touchLog.root} voiceController={voiceController} screenKey={`${state.session?.session_id}:${screen}:${selected?.product_id ?? ''}:${restartOpen}:${cartSheetOpen}:${startShown}`} newCustomer={startShown} />} />

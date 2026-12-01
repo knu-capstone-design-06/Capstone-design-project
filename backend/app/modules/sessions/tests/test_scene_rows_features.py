@@ -783,6 +783,116 @@ class BackSpanOnTests(SwitchOn, SceneCase):
         self.assertEqual([h["touch"]["backs"] for h in self.repository.history(self.session_id)], [1, 0, 0])
 
 
+class ReactionCase(SceneCase):
+    def react(self, reaction, support="lower_screen", decision_id="d0001", session_id=None):
+        session_id = session_id or self.session_id
+        return self.client.post(f"/api/v1/sessions/{session_id}/support-reactions",
+                                json={"decision_id": decision_id, "support": support, "reaction": reaction})
+
+    add_to_cart = NewCustomerOnTests.add_to_cart
+
+
+class SupportReactionOnTests(SwitchOn, ReactionCase):
+    """POST /sessions/{id}/support-reactions: the order screen's answer reaches the rule table's react()."""
+
+    def test_an_accept_ends_the_held_ask_at_once_and_is_kept_for_the_session(self):
+        self.assertEqual(self.support(0, 2, tags={"seated_height": True}), asked("lower_screen"))
+        response = self.react("accept")
+        self.assertEqual((response.status_code, response.content), (204, b""))
+        state = self.repository.state(self.session_id)
+        self.assertEqual((state.held, state.active, state.refused), (None, ["lower_screen"], []))
+        self.assertEqual(self.support(2, 4, taps=0, tags={"seated_height": True}), PLACEHOLDER_SUPPORT,
+                         "no longer held, and not asked again")
+
+    def test_answered_ends_a_held_2_2_ask_without_recording_it(self):
+        self.add_to_cart()
+        self.window(0, 2)
+        self.engine_tags(2)
+        self.engine_tags(3, change=40, user_changed=True)
+        self.assertEqual(self.support(2, 4)["name"], "continue_or_new_order")
+        self.assertEqual(self.react("answered", support="continue_or_new_order").status_code, 204)
+        state = self.repository.state(self.session_id)
+        self.assertEqual((state.held, state.active, state.refused, state.withdrawn[-1]["reason"]),
+                         (None, [], [], "answered"))
+
+    def test_a_late_or_repeated_call_answers_204(self):
+        self.support(0, 2, tags={"seated_height": True})
+        for decision_id in ("d0001", "d0001", "d9999", None):
+            with self.subTest(decision_id=decision_id):
+                self.assertEqual(self.react("refuse", decision_id=decision_id).status_code, 204)
+        self.assertEqual(self.repository.state(self.session_id).refused, ["lower_screen"])
+
+    def test_an_unknown_session_404_an_ended_one_410_a_malformed_body_422(self):
+        self.assertEqual(self.react("accept", session_id="missing").status_code, 404)
+        self.add_to_cart()
+        ordered = self.client.post(f"/api/v1/sessions/{self.session_id}/orders", json={"expected_version": 1},
+                                   headers={"Idempotency-Key": str(uuid4())})
+        self.assertEqual(ordered.status_code, 201)
+        self.assertEqual(self.react("accept").status_code, 410)
+        other = self.new_session()
+        base = f"/api/v1/sessions/{other}/support-reactions"
+        for body in ({"decision_id": "d0001", "support": "lower_screen", "reaction": "maybe"},
+                     {"decision_id": "d0001", "support": "highlight_next_action", "reaction": "accept"},
+                     {"decision_id": "d0001", "reaction": "accept"}, {"decision_id": 1, "support": "lower_screen",
+                                                                     "reaction": "accept"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.client.post(base, json=body).status_code, 422)
+        self.assertEqual(self.client.post(base, content=b"not json",
+                                          headers={"Content-Type": "application/json"}).status_code, 422)
+
+
+class SupportReactionValidationTests(SwitchOn, ReactionCase):
+    """The route checks what it is told: answered only for 2-2, and the held decision's own support for its id."""
+
+    def test_only_answered_is_taken_for_the_new_customer_question(self):
+        self.add_to_cart()
+        self.window(0, 2)
+        self.engine_tags(2)
+        self.engine_tags(3, change=40, user_changed=True)
+        self.assertEqual(self.support(2, 4)["name"], "continue_or_new_order")
+        before = self.repository.state(self.session_id).snapshot()
+        for reaction in ("accept", "refuse", "revert"):
+            with self.subTest(reaction=reaction):
+                self.assertEqual(self.react(reaction, support="continue_or_new_order").status_code, 422)
+                self.assertEqual(self.react(reaction, support="continue_or_new_order", decision_id="d9999").status_code,
+                                 422)
+        self.assertEqual(self.repository.state(self.session_id).snapshot(), before, "nothing recorded")
+        self.assertEqual(self.react("answered", support="continue_or_new_order").status_code, 204)
+        self.assertIsNone(self.repository.state(self.session_id).held)
+
+    def test_a_support_other_than_the_held_decisions_is_refused_and_nothing_is_recorded(self):
+        self.support(0, 2, tags={"seated_height": True})                     # 1-2 held as d0001
+        before = self.repository.state(self.session_id).snapshot()
+        for reaction, support in (("accept", "voice_order"), ("refuse", "large_text"), ("answered", "large_button")):
+            with self.subTest(reaction=reaction, support=support):
+                response = self.react(reaction, support=support)
+                self.assertEqual((response.status_code, response.json()["detail"]),
+                                 (422, "support does not match the held decision"))
+        self.assertEqual(self.repository.state(self.session_id).snapshot(), before, "the ask is still held")
+        self.assertEqual(self.react("accept").status_code, 204)
+        self.assertEqual(self.repository.state(self.session_id).active, ["lower_screen"])
+
+    def test_late_calls_for_the_mode_supports_stay_204_and_a_refusal_stays_final(self):
+        self.support(0, 2, tags={"seated_height": True})                     # 1-2 held as d0001
+        self.assertEqual(self.react("refuse").status_code, 204)
+        for support in ("voice_order", "lower_screen"):
+            with self.subTest(support=support):
+                self.assertEqual(self.react("accept", support=support, decision_id="d0001").status_code, 204)
+        state = self.repository.state(self.session_id)
+        self.assertEqual((state.active, state.refused), (["voice_order"], ["lower_screen"]),
+                         "the late accept of the refused low screen does not make it active")
+
+
+class SupportReactionOffTests(ReactionCase):
+    def test_with_the_switch_off_the_call_answers_204_and_changes_nothing(self):
+        _, record = self.window(0, 2, backs=1)                    # the shadow table holds a 4-2 as d0001
+        self.assertEqual((record.decision["transition"], record.decision["decision_id"]), ("open", "d0001"))
+        before = self.repository.state(self.session_id).snapshot()
+        for session_id, reaction in ((self.session_id, "refuse"), (self.session_id, "answered"), ("missing", "accept")):
+            with self.subTest(session_id=session_id, reaction=reaction):
+                self.assertEqual(self.react(reaction, session_id=session_id).status_code, 204)
+        self.assertEqual(self.repository.state(self.session_id).snapshot(), before)
+        self.assertIsNotNone(before["held"])
 
 
 class SceneSignalsOffTests(SceneCase):

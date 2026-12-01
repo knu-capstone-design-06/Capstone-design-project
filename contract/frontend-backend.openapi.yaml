@@ -146,6 +146,53 @@ paths:
         "422":
           description: 요청 형식 오류
 
+  /api/v1/sessions/{session_id}/support-reactions:
+    post:
+      summary: 묻기에 손님이 한 답 전송
+      description: |
+        주문 화면은 backend가 support로 보낸 묻기(name이 voice_order, lower_screen, large_text, large_button, continue_or_new_order인 결정)에 손님이 답하면 이 요청을 보냅니다.
+        예 쪽 버튼은 accept, [이대로 두기](1-1 말로 주문 카드에서는 [아니요])는 refuse, 키오스크가 켠 설정을 되돌리면 revert(support는 그 설정을 켠 묻기의 이름), 2-2 창의 두 버튼은 answered입니다. 답 없이 닫힌 묻기는 보내지 않습니다.
+        주문 화면은 응답을 기다리지 않고, 요청이 실패해도 화면을 바꾸지 않습니다.
+        backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 이 답을 판단 층 규칙표(rule_table.react)에 넘기고, 꺼져 있으면 세션도 확인하지 않고 204만 답합니다.
+        accept·refuse는 붙잡은 묻기를 바로 끝내고 그 지원을 세션 동안 켜짐이나 거절로 기억합니다. revert는 그 지원을 켜짐에서 빼고 거절로 기억하며, answered는 그 묻기를 범위 안에서 거둡니다.
+        이미 붙잡지 않은 결정의 늦은 답이나 같은 답의 재전송도 204이며, accept·refuse·revert는 그대로 기억합니다. 다만 refuse나 revert로 거절한 지원은 그 세션에서 끝난 것이라, 그 뒤에 온 accept로 다시 켜지지 않습니다.
+        continue_or_new_order에는 answered만 받습니다. accept·refuse·revert는 422이고 아무것도 기억하지 않습니다(스위치와 관계없는 형식 오류).
+        decision_id가 지금 붙잡은 결정을 가리키면 support는 그 결정의 지원 이름이어야 합니다. 다르면 422이고 아무것도 기억하지 않습니다(스위치를 켰을 때).
+      operationId: sendSupportReaction
+      x-frontend-status: client-only
+      x-backend-status: implemented
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupportReactionRequest"
+            example: { decision_id: d0001, support: lower_screen, reaction: accept }
+      responses:
+        "204":
+          description: 받음(본문 없음). 시연 스위치가 꺼져 있어도 같습니다.
+        "404":
+          description: 없는 세션(시연 스위치를 켰을 때)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { detail: session not found }
+        "410":
+          description: 주문을 완료한 세션(시연 스위치를 켰을 때)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { detail: session_expired }
+        "422":
+          description: 요청 형식 오류, continue_or_new_order에 answered가 아닌 답, 붙잡은 결정과 다른 support(시연 스위치를 켰을 때)
+
   "/api/v1/products":
     "get":
       "x-contract-status": "draft"

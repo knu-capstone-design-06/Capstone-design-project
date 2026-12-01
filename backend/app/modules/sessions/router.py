@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.infrastructure.external.ai_client import AiEngineClient, get_ai_engine_client
-from app.modules.sessions.exceptions import SessionCompleted, SessionNotFound
+from app.modules.sessions.exceptions import ReactionMismatch, SessionCompleted, SessionNotFound
 from app.modules.sessions.schemas import (
-    FeatureWindowRequest, FeatureWindowResponse, SessionCreateResponse, VisionWindowAccepted, VisionWindowRequest,
+    FeatureWindowRequest, FeatureWindowResponse, SessionCreateResponse, SupportReactionRequest, VisionWindowAccepted,
+    VisionWindowRequest,
 )
 from app.modules.sessions.service import SessionService
 
@@ -53,3 +54,27 @@ async def vision_windows(
         raise HTTPException(status_code=404, detail="session not found") from None
     except SessionCompleted:
         raise HTTPException(status_code=410, detail="session_expired") from None
+
+
+@router.post("/{session_id}/support-reactions", status_code=204, response_class=Response,
+             responses={404: {"description": "session not found"},
+                        410: {"description": "session expired"},
+                        422: {"description": "malformed body, a reaction other than answered for "
+                                             "continue_or_new_order, or a support other than the held decision's"}})
+async def support_reactions(
+    session_id: str, reaction: SupportReactionRequest,
+    service: SessionService = Depends(get_session_service),
+):
+    """The order screen's answer to an ask (accept, refuse, revert, or answered for the 2-2 dialog), for the rule
+    table's react() under DECISION_SEND_SUPPORT; without the switch 204 and nothing done. A decision no longer held
+    (a late or repeated call) is no error; a decision_id that names the held decision with another support is 422 and
+    records nothing."""
+    try:
+        await service.react(session_id, reaction)
+    except SessionNotFound:
+        raise HTTPException(status_code=404, detail="session not found") from None
+    except SessionCompleted:
+        raise HTTPException(status_code=410, detail="session_expired") from None
+    except ReactionMismatch:
+        raise HTTPException(status_code=422, detail="support does not match the held decision") from None
+    return Response(status_code=204)

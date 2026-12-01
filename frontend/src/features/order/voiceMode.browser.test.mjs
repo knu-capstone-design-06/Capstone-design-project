@@ -1041,6 +1041,12 @@ test('말로 주문의 주문 확인에서 거절이나 "메뉴 더 고를게요
   }
 });
 
+// 손님의 대답을 backend에 알리는 요청(support-reactions)입니다. 기다리지 않는 알림이라 고정 응답 흐름과 따로 모읍니다.
+async function reactionsAtLeast(fixture, count) {
+  for (let i = 0; i < 50 && fixture.reactions.length < count; i++) await new Promise(resolve => setTimeout(resolve, 100));
+  return fixture.reactions.map(({ path, body }) => ({ path: path.split('/').slice(-2).join('/'), ...body }));
+}
+
 test('1-1 말로 주문 카드의 대답은 backend에 알린다: [말로 주문하기]·"네"는 accept, [아니요]·"아니요"·카드 밖 누름은 refuse', async () => {
   for (const [how, reaction] of [['accept', 'accept'], ['decline', 'refuse'], ['네', 'accept'], ['아니요', 'refuse'], ['press', 'refuse']]) {
     const session = `voice-react-${reaction}-${how.length}`;
@@ -1061,6 +1067,64 @@ test('1-1 말로 주문 카드의 대답은 backend에 알린다: [말로 주문
       fixture.verify(); assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   }
+});
+
+test('받아들인 화면 내리기를 [원래대로]로 되돌리면 그 결정 이름으로 revert를 알리고, 대답 없이 닫은 카드는 알리지 않는다', async () => {
+  const session = 'react-lower';
+  const { browser, page, errors, fixture } = await open(bootstrap(session));
+  try {
+    let reply = decided(session, 'large_text', 'large_text', 'd0001');
+    await answerFeatures(page, () => reply);
+    // 크게 보기 카드는 바깥 누름으로 닫기만 합니다(같은 화면 상태에서 숨김): 알리지 않습니다.
+    await askCard(page).waitFor();
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    reply = decided(session, 'lower_screen', 'none', 'd0002');
+    await page.locator('[data-log-target="category:커피"]').click();
+    await askCard(page).getByText('화면을 내려 드릴까요?').waitFor();
+    assert.equal(fixture.reactions.length, 0, '대답 없이 닫은 카드');
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    await page.locator('[data-log-target="support-confirm:accept"]').click();
+    await page.locator('[data-log-target="support-undo"]').click();
+    assert.deepEqual(await reactionsAtLeast(fixture, 2), [
+      { path: `${session}/support-reactions`, decision_id: 'd0002', support: 'lower_screen', reaction: 'accept' },
+      { path: `${session}/support-reactions`, decision_id: 'd0002', support: 'lower_screen', reaction: 'revert' },
+    ]);
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('받아들인 크게 보기를 화면 도움의 타일로 끄면 그 결정 이름으로 revert를 한 번 알리고, 처음으로 창의 대답은 answered로 알린다', async () => {
+  const session = 'react-enlarge';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open(steps);
+  try {
+    let reply = decided(session, 'large_button', 'large_button', 'd0001');
+    await answerFeatures(page, () => reply);
+    await askCard(page).getByText('글자와 버튼을 크게 해 드릴까요?').waitFor();
+    await page.locator('.support-confirm-actions[data-armed="true"]').waitFor();
+    await page.locator('[data-log-target="support-confirm:accept"]').click();
+    await page.locator('.kiosk.large-text.large-button').waitFor();
+    await page.locator('[data-log-target="support-toggle"]').click();
+    await page.locator('[data-log-target="support:largeButton"]').click();
+    await page.locator('[data-log-target="support:largeText"]').click();
+    await page.locator('[data-log-target="support-close"]').click();
+    const body = (decision_id, support, reaction) => ({ path: `${session}/support-reactions`, decision_id, support, reaction });
+    assert.deepEqual(await reactionsAtLeast(fixture, 2), [body('d0001', 'large_button', 'accept'), body('d0001', 'large_button', 'revert')]);
+    // 2-2 새 손님 창: 두 대답은 answered로 알리고, Esc로 닫으면(대답 없음) 알리지 않습니다.
+    reply = decided(session, 'continue_or_new_order', 'none', 'd0002');
+    const restart = page.locator('dialog[aria-labelledby="restart-title"][open]');
+    await restart.waitFor();
+    await page.locator('[data-log-target="order-restart-cancel"][data-armed="true"]').click();
+    await restart.waitFor({ state: 'hidden' });
+    assert.deepEqual((await reactionsAtLeast(fixture, 3)).at(-1), body('d0002', 'continue_or_new_order', 'answered'));
+    reply = decided(session, 'continue_or_new_order', 'none', 'd0003');
+    await restart.waitFor();
+    await page.keyboard.press('Escape');
+    await restart.waitFor({ state: 'hidden' });
+    await page.waitForTimeout(500);
+    assert.equal(fixture.reactions.length, 3, 'Esc는 대답이 아님');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
 });
 
 test('1-1 질문으로 받아들인 말로 주문이 어떤 길로든 꺼지면(마이크 버튼·처음으로 창) 받아들임마다 한 번 revert를 알리고, 마이크 버튼으로 다시 켠 말로 주문은 알리지 않는다', async () => {

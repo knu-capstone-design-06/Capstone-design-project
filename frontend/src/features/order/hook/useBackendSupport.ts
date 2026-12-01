@@ -143,6 +143,7 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     // 크게 보기는 두 설정을 함께 켭니다. 말로 주문은 켜는 화면 설정 없이 예면 말로 주문을 켜 두고, 아니요면 끕니다.
     if (current.ask === 'voice_order') onVoiceOrder?.(accept);
     else if (accept) for (const key of askSettings(current.ask)) onApply(key);
+    onReaction?.(current, accept);
     setOffer(null);
   }
   function dismiss() {

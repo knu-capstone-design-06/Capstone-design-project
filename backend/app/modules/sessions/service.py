@@ -11,7 +11,7 @@ from app.modules.decision.rule_table import execution
 from app.modules.decision.schemas import BIG, LARGE_TEXT, LOWER, VOICE, Decision, WindowInput
 from app.modules.decision.service import DecisionService, window_input
 from app.modules.ordering.repository import OrderingRepository
-from app.modules.sessions.exceptions import SessionCompleted, SessionNotFound
+from app.modules.sessions.exceptions import ReactionMismatch, SessionCompleted, SessionNotFound
 from app.modules.sessions.repository import SessionRepository
 from app.modules.sessions.schemas import (
     FeatureWindowRequest, FeatureWindowResponse, InteractionPilot, PilotSettings, PilotVisitIdle, PilotVoiceCommands,
@@ -224,6 +224,21 @@ class SessionService:
                     logger.info("new customer event session=%s engine_window_end=%s ids=%s remembered only: %s",
                                 session_id, window.window_end.isoformat(), ",".join(noted.ids), noted.reason)
         return VisionWindowAccepted()
+
+    async def react(self, session_id: str, reaction: SupportReactionRequest) -> None:
+        """The order screen's answer to an ask (accept, refuse, revert, answered) to the rule table's react(), under
+        DECISION_SEND_SUPPORT only: without the switch (or without a judgment layer) nothing is read or done. The same
+        refusals as /features: an unknown session, a session whose order is complete. A decision no longer held is no
+        error (rule_table.react); a decision_id that names the held decision with another support is
+        (ReactionMismatch), and nothing is recorded."""
+        if not self._send_support or self._decision is None:
+            return
+        if not await run_in_threadpool(self._repository.exists, session_id):
+            raise SessionNotFound()
+        if await run_in_threadpool(self._ordering.is_completed, session_id):
+            raise SessionCompleted()
+        if not self._decision.react(session_id, reaction.reaction, reaction.decision_id, reaction.support):
+            raise ReactionMismatch()
 
     async def analyze(
         self, session_id: str, window: FeatureWindowRequest, ai: AiEngineClient
