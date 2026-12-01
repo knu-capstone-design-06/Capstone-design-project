@@ -1590,3 +1590,42 @@ test('말로 담은 뒤(completed, cart_updated) 장바구니 반영을 소리�
     fixture.verify(); assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+test('음성 요청이 처리 중일 때 [주문 확인]으로 가도 그 요청을 끝까지 따라가고, 그동안 [주문하기]를 누를 수 없으며, 결과가 장바구니를 바꾸면 바뀐 수와 금액으로 한 번 묻는다', async () => {
+  const session = 'voice-review-follow';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  // 준비한 흐름에 주문 요청이 없으므로, 요청이 끝나기 전에 주문이 나가면 fixture.verify()가 실패합니다.
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: cartResponse(session, 2, [iced(2)]) }]);
+  try {
+    // 음성 요청은 받아들여졌고(202), 서버는 아직 처리 중입니다(상태 조회가 풀어 줄 때까지 답하지 않음).
+    let finish;
+    const finished = new Promise(resolve => { finish = resolve; });
+    await page.route('**/voice/requests/voice-1', async route => {
+      await finished;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(voiceStatus('completed', { actions: ['cart_updated'] })) }).catch(() => {});
+    });
+    const questions = async () => (await spoken(page)).filter(text => text.includes('이대로 주문할까요?'));
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+    await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+    const submit = page.locator('[data-log-target="simulate-payment"]');
+    await submit.waitFor();
+    await page.waitForTimeout(600);
+    assert.equal(await submit.isDisabled(), true, '그 요청이 끝날 때까지 [주문하기]를 누를 수 없음');
+    await page.evaluate(() => document.querySelector('[data-log-target="simulate-payment"]').click());
+    assert.match(await page.locator('.voice-state').innerText(), /알아듣는 중이에요/, '주문 확인에 와도 그 요청을 버리지 않음');
+    assert.deepEqual(await questions(), [], '요청이 끝나기 전에는 묻지 않음');
+    finish();
+    const question = '담은 메뉴 2개, 총 주문 금액 7,000원이에요. 이대로 주문할까요?';
+    await page.waitForFunction(text => window.ttsFakes.utterances.some(utterance => utterance.text === text), question);
+    await page.locator('[data-log-target="simulate-payment"]:not([disabled])').waitFor();
+    await page.locator('.total').getByText('7,000원').waitFor();
+    await page.waitForTimeout(600);
+    assert.deepEqual(await questions(), [question], '바뀐 장바구니로 한 번만 물음');
+    assert.equal(fixture.requests.filter(request => request.path.endsWith('/orders')).length, 0, '주문 요청이 나가지 않음');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

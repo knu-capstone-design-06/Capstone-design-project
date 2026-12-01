@@ -260,6 +260,34 @@ export class VoiceController {
     this.announcement = null;
   }
 
+  /**
+   * 서버가 받아 처리 중인 음성 요청을 버리지 않고 끝까지 따라간 뒤 run을 한 번 부릅니다(예: 그 요청 중에 온 주문 확인이 그 요청 뒤의 장바구니로
+   * 묻는 질문). 그 요청은 지금처럼 결과를 onResult로 넘기고 안내를 읽으며, run은 그 뒤(안내를 다 읽거나 멈추거나 읽지 못한 뒤)에 부릅니다.
+   * 처리 중인 요청이 없으면 바로 부릅니다. 그 요청이 버려졌거나(모드 끄기·세션 변경·다른 질문), 그동안 말로 주문이 꺼졌거나, 결과가 손님에게
+   * 물었거나(확인·추가 질문: 그 대답을 먼저 받음), 세션이 끝났으면 부르지 않습니다. 실패로 끝났으면(서버 실패 결과, 요청 실패, 해석 지연)
+   * 실패 안내를 지금처럼 남기고 다시 듣지 않도록 부르지 않습니다. 돌려준 함수를 부르면 기다림을 거둡니다.
+   */
+  afterRequest(run: () => void): () => void {
+    const request = this.processing;
+    if (!request) { run(); return () => {}; }
+    const sessionId = this.context.sessionId;
+    let cancelled = false;
+    const stop = this.subscribe(() => {
+      if (this.processing === request || this.state.phase === 'processing' || this.state.phase === 'speaking') return;
+      stop();
+      // 끝을 알리는 set은 onResult보다 먼저 오므로, 결과를 넘긴 뒤(지금 이어지는 처리가 끝난 뒤)에 부릅니다.
+      queueMicrotask(() => {
+        const asked = this.state.lastResult !== null && ASKS_USER.has(this.state.lastResult.status);
+        // 서버 실패 결과(failed)도 요청 실패와 같이 error를 request_failed로 남깁니다(process).
+        const failed = this.state.error === 'request_failed' || this.state.error === 'timeout';
+        if (cancelled || request.signal.aborted || !this.state.enabled || this.sessionExpired || asked || failed
+          || this.context.sessionId !== sessionId) return;
+        run();
+      });
+    });
+    return () => { cancelled = true; stop(); };
+  }
+
   /** 모드가 켜져 있고 쉬는 중일 때 한 문장을 듣습니다(예: 부르는 쪽의 마이크 버튼). */
   listen(): boolean {
     if (this.state.phase === 'idle') this.resetAutoRelisten();
