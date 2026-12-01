@@ -16,8 +16,8 @@
       "post": {
         "summary": "AI 엔진 창 하나(상황 · 시선 · 얼굴 · 장면 태그) 전달",
         "operationId": "postVisionWindow",
-        "x-backend-status": "implemented",
-        "description": "실행기는 터치 창이 알린 세션 안에서 끝난 창만 보냅니다. 창 하나의 구간은 실행기의 segment_s(params.py 기본 1.0초, [파일럿])이고, 그 구간의 터치 창이 도착한 뒤에 판단해 보냅니다(기다림의 한도: 비전 README). 터치 창 하나가 함께 풀어 준 창들은 칸 하나짜리 우편함에 한 묶음으로 들어가 시간 순서로 하나씩 보내지고(아직 보내기 시작하지 않은 묶음은 새 묶음이 통째로 바꿈), 2xx가 아니거나 제한 시간(segment_s)을 넘긴 보내기는 다시 보내지 않습니다. 404(모르는 세션)나 410(주문을 마친 세션)을 받으면 새 세션 ID의 창이 올 때까지 그 세션의 창은 보내지 않습니다(실패와 따로 셈). 시각은 모두 키오스크 PC의 벽시계(주문 화면의 /features 창과 같은 시계)입니다. backend는 /features 창마다 touch_start - (touch_end - touch_start) < 이 창의 window_end <= touch_end인 창들을 읽습니다. 시선과 얼굴은 그 가운데 가장 늦은 창에서, 상황 태그는 태그 이름이 있는 가장 늦은 창에서 읽습니다. 시연 스위치(DECISION_SEND_SUPPORT)를 켜면 누름 · 뒤로가기가 없는 /features 창은 가장 늦은 창이나 상황 태그를 준 창 가운데 하나라도 얼굴을 보았거나, 누름 · 뒤로가기가 있는 같은 세션의 앞 /features 창이 같은 구간(touch_start - (touch_end - touch_start) 뒤) 안에 끝났으면 측정 가능입니다.",
+        "x-backend-status": "pending",
+        "description": "이 경로를 받는 backend 라우터는 아직 main에 없고, backend 연동 변경과 함께 들어옵니다. 실행기는 터치 창이 알린 세션 안에서 끝난 창만 보냅니다. 창 하나의 구간은 실행기의 segment_s(params.py 기본 1.0초, [파일럿])이고, 그 구간의 터치 창이 도착한 뒤에 판단해 보냅니다(기다림의 한도: 비전 README). 터치 창 하나가 함께 풀어 준 창들은 칸 하나짜리 우편함에 한 묶음으로 들어가 시간 순서로 하나씩 보내지고(아직 보내기 시작하지 않은 묶음은 새 묶음이 통째로 바꿈), 2xx가 아니거나 제한 시간(segment_s)을 넘긴 보내기는 다시 보내지 않습니다. 404(모르는 세션)나 410(주문을 마친 세션)을 받으면 새 세션 ID의 창이 올 때까지 그 세션의 창은 보내지 않습니다(실패와 따로 셈). 시각은 모두 키오스크 PC의 벽시계(주문 화면의 /features 창과 같은 시계)입니다. backend는 /features 창마다 touch_start - (touch_end - touch_start) < 이 창의 window_end <= touch_end인 창들을 읽습니다. 시선과 얼굴은 그 가운데 가장 늦은 창에서, 상황 태그는 태그 이름이 있는 가장 늦은 창에서 읽습니다. 시연 스위치(DECISION_SEND_SUPPORT)를 켜면 누름 · 뒤로가기가 없는 /features 창은 가장 늦은 창이나 상황 태그를 준 창 가운데 하나라도 얼굴을 보았거나, 누름 · 뒤로가기가 있는 같은 세션의 앞 /features 창이 같은 구간(touch_start - (touch_end - touch_start) 뒤) 안에 끝났으면 측정 가능입니다.",
         "parameters": [
           {
             "name": "session_id",
