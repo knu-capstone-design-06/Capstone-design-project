@@ -145,3 +145,18 @@ class VoiceRequestStatus(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     actions: list[VoiceAction] = Field(default_factory=list)
     error: VoiceErrorResponse | None = None
+
+
+class VoiceSpeechCreate(BaseModel):
+    """One sentence the kiosk reads aloud. The text is not stored or logged."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=200)
+
+    @field_validator("text")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("text must not be blank")
+        return value

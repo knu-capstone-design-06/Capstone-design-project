@@ -5,4 +5,5 @@ export type { VoiceApi, VoiceRequestStatus, VoiceStatus, VoiceToolCall } from '.
 export { isSpeechSupported } from './speech.ts';
 export { useVoiceInput } from './useVoiceInput.ts';
 export { createReplySpeaker } from './replySpeech.ts';
+export { createServerReplySpeaker } from './serverReplySpeech.ts';
 export type { ReplySpeaker } from './replySpeech.ts';

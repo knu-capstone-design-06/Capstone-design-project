@@ -31,6 +31,7 @@ from app.modules.voice.interpreter import build_voice_interpreter
 from app.modules.voice.repository import VoiceRepository
 from app.modules.voice.router import router as voice_router
 from app.modules.voice.service import VoiceService, cart_from_items, menu_from_products
+from app.modules.voice.speech import VoiceSpeechService
 
 
 class HealthResponse(BaseModel):
@@ -123,12 +124,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # The interpreter reads "하나 더" against the cart touch ordering built.
                 cart_provider=lambda session_id: cart_from_items(ordering_service.cart(session_id).items),
             )
+            # Off by default: a key alone never starts paid speech calls (the browser voice reads).
+            app.state.voice_speech = VoiceSpeechService(
+                session_repository.exists,
+                openai if settings.voice_speech_enabled else None,
+                settings.openai_tts_model, settings.openai_tts_voice, settings.openai_tts_timeout_seconds,
+            )
             try:
                 yield
             finally:
                 del app.state.ai_engine_client
                 del app.state.session_service
                 del app.state.voice_service
+                del app.state.voice_speech
                 await app.state.decision_service.drain()
                 del app.state.decision_service
                 del app.state.decision_repository

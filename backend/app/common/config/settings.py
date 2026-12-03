@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     openai_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     # Off: voice results return tool_calls only. On: completed tool_calls change the cart.
     voice_execute_tools: bool = False
+    # Off: POST .../voice/speech answers 503 and the screen reads with the browser voice.
+    # On (with OPENAI_API_KEY): OpenAI speech synthesis reads the kiosk's spoken replies.
+    voice_speech_enabled: bool = False
+    openai_tts_model: str = "gpt-4o-mini-tts"
+    openai_tts_voice: str = "marin"
+    openai_tts_timeout_seconds: float = Field(default=8.0, gt=0, allow_inf_nan=False)
     # Optional first-demo persistence. The URL is server-only and must use the
     # dedicated kiosk_backend login, never the Supabase postgres/admin account.
     database_url: SecretStr | None = None

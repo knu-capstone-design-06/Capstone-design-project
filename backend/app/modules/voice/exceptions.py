@@ -34,3 +34,15 @@ class IdempotencyKeyReused(VoiceError):
     status_code = 409
     code = "idempotency_key_reused"
     detail = "같은 키로 다른 요청을 보냈습니다."
+
+
+class SpeechRateLimited(VoiceError):
+    status_code = 429
+    code = "rate_limited"
+    detail = "음성 안내 요청이 너무 잦습니다. 잠시 뒤 다시 시도해 주세요."
+
+
+class SpeechUnavailable(VoiceError):
+    status_code = 503
+    code = "speech_unavailable"
+    detail = "서버 음성 안내를 사용할 수 없습니다."

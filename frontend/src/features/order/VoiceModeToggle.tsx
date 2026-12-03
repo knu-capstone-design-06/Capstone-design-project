@@ -99,6 +99,7 @@ export function VoicePanel({ controller, sampleMode, messages = null }: { contro
       {question && failure && <p className="voice-mode-failure" role="status" aria-live="polite">{failure}</p>}
       {voice.replyAudioError && <p className="voice-mode-failure" role="status">음성 안내를 재생하지 못했어요. 화면을 확인하고 ‘다시 말하기’를 눌러 주세요.</p>}
     </div>
+    <p className="voice-ai-note">안내 음성은 AI로 만든 목소리예요.</p>
     {(canListen || speaking || canReplay) && <div className="voice-answers">
       {canListen && <button type="button" className="voice-mode-listen" data-log-target="voice-listen" onClick={() => controller.listen()}>다시 말하기</button>}
       {speaking && <button ref={stopButton} type="button" className="voice-mode-listen" data-log-target="voice-reply-stop" onClick={() => controller.stopReply()}>안내 중단</button>}

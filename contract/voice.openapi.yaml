@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Voice API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     음성 요청을 backend로 전달하는 API 명세입니다. (상태: 팀 검토 전 제안)
     근거 문서: docs/Voice-MCP-Implementation.md
@@ -10,6 +10,12 @@ info:
     - frontend가 Chrome 내장 Web Speech API(SpeechRecognition, ko-KR)로 변환하고 텍스트만 보냅니다.
       인식 시작·종료 방식(말 끝 감지, 버튼 등)은 frontend가 정합니다.
     - 서버 STT(Whisper 등)와 녹음 파일 업로드는 사용하지 않습니다. Chrome 인식을 쓸 수 없으면 터치로 주문합니다.
+
+    TTS(텍스트 → 음성, 0.5.0)
+    - 키오스크가 읽는 문장은 backend가 OpenAI 음성 합성으로 만들어 MP3로 돌려줍니다(`voice/speech`).
+      backend 설정 `VOICE_SPEECH_ENABLED`로 켭니다(기본 꺼짐). 꺼져 있거나 실패하면 503이고,
+      frontend는 같은 문장을 브라우저 내장 음성(speechSynthesis)으로 읽습니다.
+    - 이용자에게 AI가 만든 목소리임을 화면에 알립니다(OpenAI 이용 정책).
 
     처리 원칙
     - 음성 요청(voice/requests)은 접수만 하고 바로 응답합니다. backend가 OpenAI API로 맥락을 해석해
@@ -236,6 +242,56 @@ paths:
               schema: { $ref: "#/components/schemas/VoiceErrorResponse" }
               example: { code: voice_request_not_found, detail: 음성 요청을 찾을 수 없습니다. }
 
+  /api/v1/sessions/{session_id}/voice/speech:
+    post:
+      summary: 키오스크 안내 문장의 서버 음성(MP3)
+      description: |
+        키오스크가 읽는 한 문장을 OpenAI 음성 합성으로 만들어 돌려줍니다. 문장은 저장하거나 로그에 남기지 않습니다.
+        같은 문장은 서버 메모리에 최근 64개까지 보관해 다시 합성하지 않습니다.
+        주문을 마친 세션도 읽을 수 있습니다(주문번호 안내).
+        한 세션은 60초에 30번까지 요청할 수 있습니다.
+        frontend는 5초 안에 음성을 받지 못하거나 재생하지 못하면 브라우저 음성으로 읽습니다.
+      operationId: createVoiceSpeech
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VoiceSpeechCreate"
+            example: { text: 아메리카노 2잔을 담았어요. 12,500원입니다. }
+      responses:
+        "200":
+          description: 문장을 읽은 MP3. `Cache-Control: no-store`
+          content:
+            audio/mpeg:
+              schema: { type: string, format: binary }
+        "404":
+          description: 세션 없음
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VoiceErrorResponse" }
+              example: { code: session_not_found, detail: 세션을 찾을 수 없습니다. }
+        "422":
+          description: 문장이 비었거나 200자를 넘거나 정의되지 않은 칸이 있음
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VoiceErrorResponse" }
+              example: { code: invalid_request, detail: 요청 형식이 올바르지 않습니다. }
+        "429":
+          description: 이 세션의 요청이 너무 잦음
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VoiceErrorResponse" }
+              example: { code: rate_limited, detail: 음성 안내 요청이 너무 잦습니다. 잠시 뒤 다시 시도해 주세요. }
+        "503":
+          description: 서버 음성이 꺼져 있거나(기본값) 합성에 실패함. frontend는 브라우저 음성으로 읽음
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VoiceErrorResponse" }
+              example: { code: speech_unavailable, detail: 서버 음성 안내를 사용할 수 없습니다. }
+
 components:
   parameters:
     SessionId:
@@ -397,6 +453,17 @@ components:
           description: 상품의 허용 온도 중 하나. 온도가 없는 상품은 null
         quantity: { type: integer, minimum: 1, maximum: 20 }
 
+    VoiceSpeechCreate:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 읽을 한 문장. 앞뒤 공백은 지우고, 공백뿐이면 422입니다.
+
     VoiceErrorResponse:
       type: object
       required: [code, detail]
@@ -418,6 +485,8 @@ components:
             - quantity_limit_exceeded
             - invalid_option
             - cart_update_failed
+            - rate_limited
+            - speech_unavailable
           description: |
             frontend 분기용 오류 코드. cart_version_conflict부터 invalid_option까지 여섯 개는 VOICE_EXECUTE_TOOLS=true에서 도구 입력이
             주문 서비스에 거절됐을 때의 주문 오류 코드(frontend-backend.openapi.yaml과 같은 뜻)이며, 이때 장바구니는

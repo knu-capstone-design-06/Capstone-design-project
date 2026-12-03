@@ -67,6 +67,10 @@ API 문서: http://127.0.0.1:8000/docs
 | OPENAI_MODEL | gpt-4o-mini | 모델 이름 |
 | OPENAI_TIMEOUT_SECONDS | 10 | 양의 유한한 초 단위 숫자 |
 | VOICE_EXECUTE_TOOLS | false | true면 completed 음성 결과의 tool_calls를 장바구니에 반영 |
+| VOICE_SPEECH_ENABLED | false | true이고 `OPENAI_API_KEY`가 있으면 `POST .../voice/speech`가 OpenAI 음성 합성 MP3를 돌려줌. 꺼져 있으면 503이고 화면은 브라우저 음성으로 읽음 |
+| OPENAI_TTS_MODEL | gpt-4o-mini-tts | 음성 합성 모델 |
+| OPENAI_TTS_VOICE | marin | 음성 합성 목소리 |
+| OPENAI_TTS_TIMEOUT_SECONDS | 8 | 음성 합성 한 번의 전체 제한, 재시도 없음 |
 | DATABASE_URL | 미설정 | 서버 전용 `kiosk_backend` PostgreSQL URL. 미설정 시 메모리 저장 |
 | JEV_API_KEY | 미설정 | 서버 전용 비밀값. 없으면 Jev를 호출하지 않음 |
 | JEV_API_URL | https://api.typesafe.ai | HTTPS 오리진만. 평문 HTTP는 localhost·127.0.0.1 모의 서버에만 허용 |

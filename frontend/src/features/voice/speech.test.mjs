@@ -3,6 +3,8 @@ import test from 'node:test';
 import { createReplySpeaker } from './replySpeech.ts';
 import { createSpeechCapture, findRecognition, isSpeechSupported } from './speech.ts';
 import { FakeRecognition, factory, tick } from './voiceFakes.mjs';
+// npm test의 목록(package.json)을 바꾸지 않고 서버 음성 검사도 함께 돌립니다.
+import './serverReplySpeech.test.mjs';
 
 function capture(options) {
   const events = [];

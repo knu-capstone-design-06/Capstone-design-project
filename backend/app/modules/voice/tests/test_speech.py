@@ -1,0 +1,144 @@
+import asyncio
+import json
+import unittest
+
+import httpx
+from fastapi.testclient import TestClient
+
+from app.common.config.settings import Settings
+from app.infrastructure.external.openai_client import OpenAiClient
+from app.main import create_app
+from app.modules.voice.speech import RATE_LIMIT, RATE_WINDOW_S, VoiceSpeechService
+
+AUDIO = b"ID3fake-mp3"
+
+
+class FakeSpeechClient:
+    def __init__(self, audio=AUDIO):
+        self.audio = audio
+        self.calls = []
+
+    async def speech(self, text, model, voice, instructions, timeout_seconds):
+        self.calls.append((text, model, voice, timeout_seconds))
+        return self.audio
+
+
+class SpeechApiTests(unittest.TestCase):
+    def setUp(self):
+        app = create_app(Settings(_env_file=None, openai_api_key=None))
+        self.client = self.enterContext(TestClient(app))
+        self.app = app
+        self.session_id = self.client.post("/api/v1/sessions").json()["session_id"]
+
+    def use(self, client):
+        exists = self.app.state.voice_speech._session_exists
+        self.app.state.voice_speech = VoiceSpeechService(exists, client, "gpt-4o-mini-tts", "marin", 8.0)
+
+    def speak(self, body, session_id=None):
+        return self.client.post(f"/api/v1/sessions/{session_id or self.session_id}/voice/speech", json=body)
+
+    def test_off_by_default_answers_speech_unavailable(self):
+        response = self.speak({"text": "주문하시겠어요?"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"code": "speech_unavailable", "detail": "서버 음성 안내를 사용할 수 없습니다."})
+
+    def test_returns_mp3_audio_of_the_trimmed_text(self):
+        fake = FakeSpeechClient()
+        self.use(fake)
+        response = self.speak({"text": "  아메리카노 2잔, 12,500원입니다.  "})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "audio/mpeg")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.content, AUDIO)
+        self.assertEqual(fake.calls, [("아메리카노 2잔, 12,500원입니다.", "gpt-4o-mini-tts", "marin", 8.0)])
+
+    def test_unknown_session_is_not_found_before_any_call(self):
+        fake = FakeSpeechClient()
+        self.use(fake)
+        response = self.speak({"text": "안녕하세요"}, session_id="no-such-session")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["code"], "session_not_found")
+        self.assertEqual(fake.calls, [])
+
+    def test_invalid_bodies_are_rejected_without_a_call(self):
+        fake = FakeSpeechClient()
+        self.use(fake)
+        for body in ({"text": "   "}, {"text": ""}, {"text": "가" * 201}, {"text": "네", "voice": "x"}, {}):
+            with self.subTest(body=body):
+                response = self.speak(body)
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["code"], "invalid_request")
+        self.assertEqual(fake.calls, [])
+
+    def test_failed_synthesis_is_unavailable_and_not_cached(self):
+        fake = FakeSpeechClient(audio=None)
+        self.use(fake)
+        self.assertEqual(self.speak({"text": "다시 말씀해 주세요."}).status_code, 503)
+        fake.audio = AUDIO
+        self.assertEqual(self.speak({"text": "다시 말씀해 주세요."}).status_code, 200)
+        self.assertEqual(len(fake.calls), 2)
+
+
+class SpeechServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.fake = FakeSpeechClient()
+        self.service = VoiceSpeechService(lambda _: True, self.fake, "m", "v", 8.0, clock=lambda: self.now)
+
+    def run_sync(self, session_id, text):
+        return asyncio.run(self.service.synthesize(session_id, text))
+
+    def test_repeated_sentences_come_from_the_cache(self):
+        self.assertEqual(self.run_sync("s1", "주문하시겠어요?"), AUDIO)
+        self.assertEqual(self.run_sync("s2", "주문하시겠어요?"), AUDIO)
+        self.assertEqual(len(self.fake.calls), 1)
+
+    def test_a_session_is_limited_per_window_and_recovers(self):
+        for i in range(RATE_LIMIT):
+            self.run_sync("s1", f"문장 {i}")
+        with self.assertRaises(Exception) as caught:
+            self.run_sync("s1", "하나 더")
+        self.assertEqual(caught.exception.code, "rate_limited")
+        self.run_sync("s2", "다른 세션은 따로 셉니다")
+        self.now += RATE_WINDOW_S
+        self.assertEqual(self.run_sync("s1", "하나 더"), AUDIO)
+
+    def test_unavailable_without_a_client(self):
+        service = VoiceSpeechService(lambda _: True, None, "m", "v", 8.0)
+        self.assertFalse(service.available)
+        with self.assertRaises(Exception) as caught:
+            asyncio.run(service.synthesize("s1", "안녕하세요"))
+        self.assertEqual(caught.exception.code, "speech_unavailable")
+
+
+class OpenAiSpeechTests(unittest.TestCase):
+    def call(self, handler):
+        async def run():
+            async with httpx.AsyncClient(base_url="https://api.openai.com/v1", transport=httpx.MockTransport(handler)) as http:
+                return await OpenAiClient(http, "gpt-4o-mini").speech("네, 담았어요.", "gpt-4o-mini-tts", "marin", "calm", 2.0)
+        return asyncio.run(run())
+
+    def test_posts_the_speech_request_and_returns_the_audio(self):
+        seen = {}
+
+        def handler(request):
+            seen["path"] = request.url.path
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, content=AUDIO, headers={"content-type": "audio/mpeg"})
+
+        self.assertEqual(self.call(handler), AUDIO)
+        self.assertEqual(seen["path"], "/v1/audio/speech")
+        self.assertEqual(seen["body"], {
+            "model": "gpt-4o-mini-tts", "voice": "marin", "input": "네, 담았어요.",
+            "instructions": "calm", "response_format": "mp3",
+        })
+
+    def test_http_errors_and_empty_audio_are_none(self):
+        for response in (httpx.Response(500), httpx.Response(429), httpx.Response(200, content=b"")):
+            with self.subTest(status=response.status_code):
+                with self.assertLogs("app.infrastructure.external.openai_client", "WARNING"):
+                    self.assertIsNone(self.call(lambda request, r=response: r))
+
+
+if __name__ == "__main__":
+    unittest.main()
