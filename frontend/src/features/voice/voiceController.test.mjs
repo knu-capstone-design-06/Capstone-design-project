@@ -19,11 +19,17 @@ function setup(results, options = {}) {
   };
   const controller = new VoiceController({
     // 시간 기준 꺼짐은 따로 시험합니다. 기본 30초 타이머가 테스트를 붙잡지 않게 끕니다.
-    api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: 200, autoOffMs: 0,
+    api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0,
     createKey: () => `key-${calls.length + 1}`, onResult: result => delivered.push(result), ...options,
   });
   controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
   return { api, calls, controller, delivered };
+}
+
+/** 조건이 참이 될 때까지 기다립니다. 타이머가 늦게 울려도 지난 시간이 아니라 일어난 일로 확인합니다. */
+async function until(condition, label) {
+  for (let i = 0; i < 1000 && !condition(); i++) await tick(2);
+  assert(condition(), label);
 }
 
 test('인식 테스트는 세션·해석 요청 없이 짧은 말과 낮은 신뢰도도 표시하고 마이크를 닫는다', async () => {
@@ -727,18 +733,32 @@ test('인식기가 없거나 세션이 없으면 켜지 않고 이유를 남긴�
   assert.deepEqual([noSession.getSnapshot().enabled, noSession.getSnapshot().phase, noSession.getSnapshot().error], [true, 'idle', 'no_session']);
 });
 
-test('요청 실패와 해석 지연은 오류로 남기고 다시 듣지 않는다', async () => {
-  const failed = setup([new ApiError(409, { code: 'request_in_progress' })]);
-  failed.controller.setEnabled(true);
+test('서버가 받지 않은 요청은 오류로 남기고 다시 듣지 않으며, 받은 요청은 처리 중이라는 답이 이어져도 끝났다는 답이 올 때까지 처리 중으로 둔다', async () => {
+  // 접수 요청에 서버가 오류로 답함(다른 요청을 처리 중): 받지 않은 요청이라 기다리지 않습니다.
+  const refused = setup([]);
+  refused.api.submit = async () => { throw new ApiError(409, { code: 'request_in_progress', detail: '이전 음성 요청을 처리하고 있습니다.' }); };
+  refused.controller.setEnabled(true);
   FakeRecognition.last().final(['아메리카노 주세요', 0.9]);
   await tick(20);
-  assert.deepEqual([failed.controller.getSnapshot().phase, failed.controller.getSnapshot().error], ['idle', 'request_failed']);
+  assert.deepEqual([refused.controller.getSnapshot().phase, refused.controller.getSnapshot().error], ['idle', 'request_failed']);
+  assert.equal(FakeRecognition.instances.length, 1, '다시 듣지 않음');
 
-  const slow = setup([status('processing')], { pollTimeoutMs: 10 });
-  slow.controller.setEnabled(true);
-  FakeRecognition.last().final(['아메리카노 주세요', 0.9]);
-  await tick(40);
-  assert.deepEqual([slow.controller.getSnapshot().phase, slow.controller.getSnapshot().error], ['idle', 'timeout']);
+  // 받은 요청: 상태 조회가 처리 중이라고만 답하는 동안에는 시간으로 끝내지 않고 다시 묻습니다.
+  const slow = setup([status('processing')]);
+  let asked = 0;
+  const get = slow.api.get;
+  slow.api.get = async (...args) => { asked += 1; return get(...args); };
+  try {
+    slow.controller.setEnabled(true);
+    FakeRecognition.last().final(['아메리카노 주세요', 0.9]);
+    await until(() => asked >= 3, '처리 중이라는 답 뒤에 같은 간격으로 다시 물음');
+    assert.deepEqual([slow.controller.getSnapshot().phase, slow.controller.getSnapshot().error], ['processing', null]);
+    assert.deepEqual(slow.delivered, []);
+    slow.api.get = async () => status('completed', { actions: ['cart_updated'] });
+    await until(() => slow.delivered.length > 0, '끝났다는 답이 오면 그 결과로 끝남');
+    assert.deepEqual(slow.delivered.map(result => result.status), ['completed']);
+    assert.notEqual(slow.controller.getSnapshot().phase, 'processing');
+  } finally { slow.controller.dispose(); }
 });
 
 test('주문을 마친 세션의 410은 따로 알리고 이전 질문의 대답 대기를 푼다', async () => {
@@ -1020,7 +1040,7 @@ test('모드를 끌 때 settle이면 서버가 받은 요청의 결과를 기다
       async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-01T00:00:00Z' }; },
       get: () => new Promise(resolve => { answer = resolve; }),
     };
-    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: 5000, autoOffMs: 0, createKey: () => 'k',
+    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0, createKey: () => 'k',
       onResult: result => delivered.push(result), replySpeaker: async text => { replies.push(text); return true; } });
     controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
     try {
@@ -1042,69 +1062,139 @@ test('모드를 끌 때 settle이면 서버가 받은 요청의 결과를 기다
   }
 });
 
-test('결과를 기다리는 동안 다시 settle로 끄면(예: 마이크 버튼 뒤의 화면 읽기) 그 요청을 지켜 결과를 한 번 넘기고, 요청의 시간 제한으로 끝나면 넘기지 않고 settling을 푼다', async () => {
-  for (const how of ['settle-twice', 'settle-timeout']) {
+test('결과를 기다리는 동안 다시 settle로 끄면(예: 마이크 버튼 뒤의 화면 읽기) 그 요청을 지켜 결과를 한 번 넘긴다', async () => {
+  FakeRecognition.reset();
+  let answer, aborted = false;
+  const delivered = [];
+  const api = {
+    async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-03T00:00:00Z' }; },
+    get: (sessionId, requestId, signal) => new Promise(resolve => { answer = resolve; signal?.addEventListener('abort', () => { aborted = true; }); }),
+  };
+  const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0,
+    createKey: () => 'k', onResult: result => delivered.push(result) });
+  controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+  try {
+    controller.setEnabled(true);
+    FakeRecognition.last().final(['아메리카노 하나 더', .9]); await tick();
+    assert.equal(controller.getSnapshot().phase, 'processing');
+    controller.setEnabled(false, { settle: true });
+    controller.setEnabled(false, { settle: true });
+    assert.equal(controller.getSnapshot().settling, true);
+    assert.equal(aborted, false, '요청을 끊지 않음');
+    answer?.(status('completed', { actions: ['cart_updated'] }));
+    await tick(20);
+    assert.deepEqual(delivered.map(result => result.status), ['completed']);
+    assert.equal(controller.getSnapshot().settling, false);
+    assert.equal(controller.getSnapshot().enabled, false);
+    assert.equal(FakeRecognition.instances.length, 1, '다시 듣지 않음');
+  } finally { controller.dispose(); }
+});
+
+test('settle로 끈 요청은 서버가 그 요청이 어떻게 끝났는지 답할 때까지 settling으로 남는다: 답이 없거나 실패한 조회와 처리 중이라는 답으로는 끝나지 않고, 끝난 상태는 onResult로, 받지 않았거나 요청·세션이 없다는 답은 settling이 풀리기 전의 onSettledWithoutResult로 끝나며, 요청을 버리면 어느 쪽도 부르지 않는다', async () => {
+  for (const how of ['unanswered-then-result', 'gone-request', 'gone-session', 'not-accepted', 'result', 'dropped-session', 'dropped-off']) {
     FakeRecognition.reset();
-    let answer, aborted = false;
-    const delivered = [];
+    const asked = [];                 // 아직 답하지 않은 상태 조회
+    const delivered = [], ends = [];
+    let refuse;
     const api = {
-      async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-03T00:00:00Z' }; },
-      get: (sessionId, requestId, signal) => new Promise(resolve => { answer = resolve; signal?.addEventListener('abort', () => { aborted = true; }); }),
+      // not-accepted: 접수 요청의 답이 말로 주문을 끈 뒤에 오고, 그 답이 서버의 거절입니다.
+      submit: () => how === 'not-accepted' ? new Promise((resolve, reject) => { refuse = reject; })
+        : Promise.resolve({ request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-04T00:00:00Z' }),
+      get: () => new Promise((resolve, reject) => { asked.push({ resolve, reject }); }),
     };
-    // 시간 제한 경우만 상태 조회의 시간 제한을 짧게 둡니다(시험용 값).
-    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: how === 'settle-timeout' ? 30 : 5000, autoOffMs: 0,
-      createKey: () => 'k', onResult: result => delivered.push(result) });
+    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0,
+      createKey: () => 'k', onResult: result => delivered.push(result.status),
+      onSettledWithoutResult: () => ends.push(controller.getSnapshot().settling) });
     controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+    // 다음 상태 조회: 앞 조회가 끝난 뒤 같은 간격(pollIntervalMs)으로 다시 묻습니다.
+    const next = async () => { await until(() => asked.length > 0, `${how}: 다시 물음`); assert.equal(asked.length, 1, how); return asked.shift(); };
     try {
       controller.setEnabled(true);
       FakeRecognition.last().final(['아메리카노 하나 더', .9]); await tick();
-      assert.equal(controller.getSnapshot().phase, 'processing', how);
       controller.setEnabled(false, { settle: true });
-      if (how === 'settle-twice') controller.setEnabled(false, { settle: true });
       assert.equal(controller.getSnapshot().settling, true, how);
-      assert.equal(aborted, false, `${how}: 요청을 끊지 않음`);
-      if (how === 'settle-twice') answer?.(status('completed', { actions: ['cart_updated'] }));
-      else { await tick(40); answer?.(status('processing')); }
+      if (how === 'unanswered-then-result') {
+        // 답이 없는 조회(요청의 시간 제한 VOICE_REQUEST_TIMEOUT_MS으로 끊김), 연결 실패, 서버 오류, 처리 중이라는 답이 차례로 이어집니다.
+        const unanswered = [
+          request => request.reject(new DOMException('The operation timed out.', 'TimeoutError')),
+          request => request.reject(new TypeError('Failed to fetch')),
+          request => request.reject(new ApiError(503, { detail: 'unavailable' })),
+          request => request.resolve(status('processing')),
+          request => request.resolve(status('accepted')),
+          request => request.reject(new DOMException('The operation timed out.', 'TimeoutError')),
+        ];
+        for (const answer of unanswered) {
+          answer(await next());
+          await tick(5);
+          assert.deepEqual([controller.getSnapshot().settling, ends, delivered], [true, [], []], `${how}: 끝이 아님`);
+        }
+        (await next()).resolve(status('completed', { actions: ['cart_updated'] }));
+      }
+      if (how === 'gone-request') (await next()).reject(new ApiError(404, { code: 'voice_request_not_found', detail: '음성 요청을 찾을 수 없습니다.' }));
+      if (how === 'gone-session') (await next()).reject(new ApiError(404, { code: 'session_not_found', detail: '세션을 찾을 수 없습니다.' }));
+      if (how === 'not-accepted') refuse(new ApiError(409, { code: 'request_in_progress', detail: '이전 음성 요청을 처리하고 있습니다.' }));
+      if (how === 'result') (await next()).resolve(status('completed', { actions: ['cart_updated'] }));
+      if (how === 'dropped-session') controller.setContext({ sessionId: 'session-2', screenId: 'menu' });
+      if (how === 'dropped-off') controller.setEnabled(false);
       await tick(20);
-      assert.deepEqual(delivered.map(result => result.status), how === 'settle-twice' ? ['completed'] : [], how);
+      const withoutResult = ['gone-request', 'gone-session', 'not-accepted'].includes(how);
+      assert.deepEqual(ends, withoutResult ? [true] : [], `${how}: settling이 풀리기 전에 한 번`);
+      assert.deepEqual(delivered, ['unanswered-then-result', 'result'].includes(how) ? ['completed'] : [], how);
       assert.equal(controller.getSnapshot().settling, false, how);
-      assert.equal(controller.getSnapshot().enabled, false, how);
-      assert.equal(FakeRecognition.instances.length, 1, `${how}: 다시 듣지 않음`);
+      if (how.startsWith('dropped')) {
+        // 버린 요청의 늦은 답은 넘기지 않고, 더 묻지도 않습니다.
+        asked.shift()?.resolve(status('completed', { actions: ['cart_updated'] }));
+        await tick(20);
+        assert.deepEqual([delivered, ends, asked.length], [[], [], 0], how);
+      }
     } finally { controller.dispose(); }
   }
 });
 
-test('settle로 끈 요청이 결과 없이 끝나면(상태 조회 실패, 상태 조회의 시간 제한) settling이 풀리기 전에 onSettledWithoutResult를 한 번 부르고, 결과가 오거나 요청을 버리면 부르지 않는다', async () => {
-  for (const how of ['failed-get', 'poll-timeout', 'result', 'dropped']) {
-    FakeRecognition.reset();
-    let answer, fail;
-    const delivered = [], ends = [];
-    const api = {
-      async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-04T00:00:00Z' }; },
-      get: () => new Promise((resolve, reject) => { answer = resolve; fail = reject; }),
-    };
-    // 시간 제한 경우만 상태 조회의 시간 제한을 짧게 둡니다(시험용 값).
-    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: how === 'poll-timeout' ? 30 : 5000, autoOffMs: 0,
-      createKey: () => 'k', onResult: result => delivered.push(result.status),
-      onSettledWithoutResult: () => ends.push(controller.getSnapshot().settling) });
-    controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
-    try {
-      controller.setEnabled(true);
-      FakeRecognition.last().final(['아메리카노 하나 더', .9]); await tick();
-      controller.setEnabled(false, { settle: true });
-      assert.equal(controller.getSnapshot().settling, true, how);
-      // 상태 조회 하나가 요청의 시간 제한으로 끊긴 것과 같습니다(voiceApi의 VOICE_REQUEST_TIMEOUT_MS).
-      if (how === 'failed-get') fail(new Error('status request timed out'));
-      if (how === 'poll-timeout') { await tick(40); answer(status('processing')); }
-      if (how === 'result') answer(status('completed', { actions: ['cart_updated'] }));
-      if (how === 'dropped') controller.setContext({ sessionId: 'session-2', screenId: 'menu' });
-      await tick(20);
-      const withoutResult = how === 'failed-get' || how === 'poll-timeout';
-      assert.deepEqual(ends, withoutResult ? [true] : [], `${how}: settling이 풀리기 전에 한 번`);
-      assert.deepEqual(delivered, how === 'result' ? ['completed'] : [], how);
-      assert.equal(controller.getSnapshot().settling, false, how);
-    } finally { controller.dispose(); }
-  }
+test('접수 요청에 답이 없으면 같은 키로 다시 보내고, 서버가 받은 뒤에도 끝났다는 답이 올 때까지 처리 중으로 둔다(말로 주문이 켜진 채)', async () => {
+  FakeRecognition.reset();
+  const submits = [], delivered = [];
+  let keys = 0, gets = 0, server = 'no-answer';
+  const api = {
+    submit: (sessionId, body, key) => {
+      submits.push([key, body.text]);
+      return server === 'no-answer' ? Promise.reject(new TypeError('Failed to fetch'))
+        : Promise.resolve({ request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-04T00:00:00Z' });
+    },
+    get: () => {
+      gets += 1;
+      return server === 'done' ? Promise.resolve(status('completed', { actions: ['cart_updated'] }))
+        : server === 'processing' ? Promise.resolve(status('processing'))
+        : Promise.reject(new DOMException('The operation timed out.', 'TimeoutError'));
+    },
+  };
+  const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0,
+    createKey: () => `key-${++keys}`, onResult: result => delivered.push(result.status) });
+  controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+  const unresolved = label => assert.deepEqual([controller.getSnapshot().phase, controller.getSnapshot().error, delivered], ['processing', null, []], label);
+  try {
+    controller.setEnabled(true);
+    FakeRecognition.last().final(['아메리카노 하나 더', .9]);
+    await until(() => submits.length >= 3, '답이 없던 접수 요청을 다시 보냄');
+    unresolved('접수 요청에 답이 없는 동안');
+    assert.deepEqual([...new Set(submits.map(([key]) => key))], ['key-1'], '말 하나에 키 하나: 다시 보낼 때도 같은 키');
+    assert.deepEqual([...new Set(submits.map(([, text]) => text))], ['아메리카노 하나 더']);
+    assert.equal(gets, 0, '받았다는 답 전에는 상태를 물을 요청 ID가 없음');
+    server = 'accepted';                 // 접수 응답은 오고, 상태 조회는 답이 없습니다
+    await until(() => gets >= 3, '답이 없던 상태 조회를 다시 보냄');
+    const sent = submits.length;
+    unresolved('상태 조회에 답이 없는 동안');
+    server = 'processing';
+    const before = gets;
+    await until(() => gets >= before + 3, '처리 중이라는 답 뒤에도 다시 물음');
+    unresolved('서버가 처리 중이라고 답하는 동안');
+    assert.equal(submits.length, sent, '받았다는 답 뒤에는 접수 요청을 다시 보내지 않음');
+    assert.equal(FakeRecognition.instances.length, 1, '끝나기 전에는 다시 듣지 않음');
+    server = 'done';
+    await until(() => delivered.length > 0, '끝났다는 답이 오면 그 결과로 끝남');
+    assert.deepEqual(delivered, ['completed']);
+    assert.notEqual(controller.getSnapshot().phase, 'processing');
+  } finally { controller.dispose(); }
 });
 
 test('소리로 물은 질문을 중단한 뒤 "마지막 안내 다시 듣기"로 끝까지 읽으면 played를 부르고, 다른 안내를 다시 읽으면 부르지 않는다', async () => {
@@ -1162,7 +1252,7 @@ function heldRequests(options = {}) {
     async submit(sessionId, body) { calls.push(body.text); return { request_id: `vr_${calls.length}`, status: 'accepted', accepted_at: '2026-12-02T00:00:00Z' }; },
     get: () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); }),
   };
-  const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: 5000, autoOffMs: 0, createKey: () => `key-${calls.length}`,
+  const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, autoOffMs: 0, createKey: () => `key-${calls.length}`,
     onResult: result => { delivered.push(result); events.push(`result:${result.status}`); },
     replySpeaker: async text => { spoken.push(text); events.push(`speak:${text}`); return true; },
     // 주문 화면처럼 "네"는 화면이 받고(주문하기) 서버에 보내지 않습니다.
@@ -1202,11 +1292,11 @@ test('처리 중에 주문 확인으로 가면(afterRequest) 그 요청을 버�
   } finally { controller.dispose(); }
 });
 
-test('afterRequest는 처리 중인 요청이 없으면 바로 부르고, 결과가 손님에게 묻거나 요청이 버려지거나 거두거나 실패·지연으로 끝나면 부르지 않는다', async () => {
-  for (const how of ['idle', 'asks', 'off', 'session', 'cancel', 'ignored', 'failed', 'request_failed', 'timeout']) {
-    // 시간 제한: 결과가 계속 processing이면 요청의 시간 제한(pollTimeoutMs)으로 끝납니다.
-    const slow = { pollTimeoutMs: 30, api: { submit: async () => ({ request_id: 'vr_slow', status: 'accepted', accepted_at: '2026-12-02T00:00:00Z' }), get: async () => status('processing') } };
-    const { controller, answers, delivered, events } = heldRequests(how === 'timeout' ? slow : {});
+test('afterRequest는 처리 중인 요청이 없으면 바로 부르고, 결과가 손님에게 묻거나 요청이 버려지거나 거두거나 실패로 끝나면 부르지 않으며, 서버가 끝났다고 답하지 않는 동안에는 기다린다', async () => {
+  for (const how of ['idle', 'asks', 'off', 'session', 'cancel', 'ignored', 'failed', 'request_failed', 'unresolved']) {
+    // 끝났다고 답하지 않는 서버: 상태 조회가 계속 처리 중이라고 답합니다. 시간으로 끝내지 않으므로 그 요청은 처리 중으로 남습니다.
+    const slow = { api: { submit: async () => ({ request_id: 'vr_slow', status: 'accepted', accepted_at: '2026-12-02T00:00:00Z' }), get: async () => status('processing') } };
+    const { controller, answers, delivered, events } = heldRequests(how === 'unresolved' ? slow : {});
     let runs = 0;
     try {
       controller.setEnabled(true);
@@ -1222,18 +1312,24 @@ test('afterRequest는 처리 중인 요청이 없으면 바로 부르고, 결과
       if (how === 'cancel') cancel();
       await tick();
       assert.equal(runs, 0, `${how}: 요청이 끝나기 전에는 부르지 않음`);
-      if (how === 'request_failed') answers.at(-1).reject(new ApiError(500, { code: 'internal_error' }));
+      // 요청 실패: 서버가 그 요청이 없다고 답합니다(끝이 정해진 답).
+      if (how === 'request_failed') answers.at(-1).reject(new ApiError(404, { code: 'voice_request_not_found', detail: '음성 요청을 찾을 수 없습니다.' }));
       else if (how === 'asks') answers.at(-1).resolve(status('needs_confirmation', { reply_text: '아이스 아메리카노 담을까요?' }));
       else if (how === 'ignored') answers.at(-1).resolve(status('ignored'));
       else if (how === 'failed') answers.at(-1).resolve(status('failed', { reply_text: '다시 말씀해 주세요.' }));
-      else if (how !== 'timeout') answers.at(-1).resolve(status('completed', { actions: ['cart_updated'] }));
+      else if (how !== 'unresolved') answers.at(-1).resolve(status('completed', { actions: ['cart_updated'] }));
       await tick(40); await tick(425);
       assert.equal(runs, how === 'ignored' ? 1 : 0, how);
-      if (['failed', 'request_failed', 'timeout'].includes(how)) {
+      if (['failed', 'request_failed'].includes(how)) {
         // 실패 안내는 지금처럼 남고(질문이 덮지 않음), 다시 듣지 않습니다.
         const snapshot = controller.getSnapshot();
-        assert.deepEqual([snapshot.error, snapshot.phase], [how === 'timeout' ? 'timeout' : 'request_failed', 'idle'], how);
+        assert.deepEqual([snapshot.error, snapshot.phase], ['request_failed', 'idle'], how);
         assert.equal(snapshot.failureReplyText, how === 'failed' ? '다시 말씀해 주세요.' : null, how);
+        assert.equal(FakeRecognition.instances.length, 1, `${how}: 다시 듣지 않음`);
+      }
+      if (how === 'unresolved') {
+        const snapshot = controller.getSnapshot();
+        assert.deepEqual([snapshot.error, snapshot.phase], [null, 'processing'], '끝났다고 답하지 않는 동안에는 처리 중으로 남고 묻지 않음');
         assert.equal(FakeRecognition.instances.length, 1, `${how}: 다시 듣지 않음`);
       }
       if (how === 'asks') {

@@ -84,8 +84,9 @@ export function OrderPage() {
       if (result.status === 'needs_confirmation' || result.status === 'needs_clarification') reviewAsked.current = null;
       if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice();
     },
-    // 말로 주문을 끈 뒤 결과를 기다린 요청이 결과 없이 끝나면(요청 실패, 상태 조회의 시간 제한) 그사이 서버가 장바구니를 바꿨을 수 있으므로,
-    // 주문 조작을 다시 받기 전에 장바구니를 한 번 다시 읽습니다. settling이 풀리기 전에 불리고 읽는 동안은 처리 중(saving)이라 잠금이 이어집니다.
+    // 말로 주문을 끈 뒤 결과를 기다린 요청이 결과 없이 끝나면(서버가 그 요청을 받지 않았거나, 그 요청이나 세션이 없다고 답함) 그사이 서버가
+    // 장바구니를 바꿨을 수 있으므로, 주문 조작을 다시 받기 전에 장바구니를 한 번 다시 읽습니다. settling이 풀리기 전에 불리고 읽는 동안은 처리
+    // 중(saving)이라 잠금이 이어집니다. 서버가 그 요청이 끝났다고 답하지 않는 동안에는 불리지 않고 잠금이 이어집니다(VoiceController의 follow).
     onSettledWithoutResult: () => { settledResult.current = true; rereadCartAfterVoice(); },
     beforeSubmit: text => voiceCommand.current(text),
     // 서버 안내 없이 끝난 주문(completed)에 읽고 다시 들을 확인 문장: 화면이 그때 보이는 문장입니다(장바구니를 바꿨으면 안내 자리의

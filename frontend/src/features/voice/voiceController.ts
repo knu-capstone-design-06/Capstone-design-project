@@ -8,7 +8,7 @@ export type VoicePhase = 'idle' | 'listening' | 'processing' | 'speaking';
 /** 음성 모드가 저절로 꺼진 이유. silence: 마이크가 무음으로 연달아 닫힘. idle: 켜진 채 한동안 쓰지 않음. */
 export type VoiceAutoOffReason = 'silence' | 'idle';
 /** session_expired: 주문을 마친 세션이라 backend가 새 음성 요청을 410으로 거절했습니다. */
-export type VoiceInputError = SpeechErrorCode | 'no_session' | 'request_failed' | 'session_expired' | 'timeout';
+export type VoiceInputError = SpeechErrorCode | 'no_session' | 'request_failed' | 'session_expired';
 export type VoiceSnapshot = {
   supported: boolean;
   /** 음성 모드. 켜져 있어도 마이크는 phase가 listening일 때만 열립니다. */
@@ -31,7 +31,8 @@ export type VoiceSnapshot = {
   replyAudioError: boolean;
   /**
    * 모드를 끈 뒤에도 결과를 기다리는 음성 요청이 있는지입니다(setEnabled(false, { settle: true })). 그 결과는 읽거나 다시 듣지 않고
-   * onResult로만 넘깁니다. 끝나거나(요청의 시간 제한 포함) 다른 끄기·세션 변경이 그 요청을 버리면 false입니다.
+   * onResult로만 넘깁니다. 서버가 그 요청이 어떻게 끝났는지 답하거나(결과, 받지 않음, 요청·세션 없음) 다른 끄기·세션 변경이 그 요청을 버리면 false입니다.
+   * 답이 없거나 실패한 조회로는 끝나지 않습니다.
    */
   settling: boolean;
 };
@@ -44,7 +45,7 @@ export type VoiceControllerOptions = {
   /** 결과가 정해질 때마다 불립니다. 장바구니 반영·MCP 실행은 부르는 쪽이 합니다. */
   onResult?: (result: VoiceRequestStatus) => void;
   /**
-   * 모드를 끈 뒤 결과를 기다린 요청(settle)이 결과 없이 끝날 때(요청 실패, 상태 조회의 시간 제한, 끝난 세션) settling이 거짓이 되기 전에
+   * 모드를 끈 뒤 결과를 기다린 요청(settle)이 결과 없이 끝날 때(서버가 요청을 받지 않음, 그 요청이나 세션이 없다는 답, 끝난 세션) settling이 거짓이 되기 전에
    * 한 번 불립니다(결과가 있으면 onResult가 같은 때에 불림). 부르는 쪽은 그동안 서버가 바꿨을 수 있는 장바구니를 이때 다시 읽습니다.
    */
   onSettledWithoutResult?: () => void;
@@ -68,7 +69,6 @@ export type VoiceControllerOptions = {
   autoOffMs?: number;
   minConfidence?: number;
   pollIntervalMs?: number;
-  pollTimeoutMs?: number;
   createKey?: () => string;
 };
 
@@ -78,19 +78,30 @@ export const VOICE_MIN_CONFIDENCE = 0.3;
 // 손님이 떠났거나 음성을 쓰지 않는 것으로 봅니다. 다음 손님이 켜진 음성 모드를 이어받지 않게 합니다.
 export const VOICE_AUTO_OFF_SILENCES = 2;
 export const VOICE_AUTO_OFF_MS = 30_000;
-// 계약(contract/voice.openapi.yaml)의 상태 조회 간격 1초 이상을 따릅니다.
+// 계약(contract/voice.openapi.yaml)의 상태 조회 간격 1초 이상을 따릅니다. 답이 없던 접수 요청과 상태 조회도 이 간격으로 다시 보냅니다.
 const POLL_INTERVAL_MS = 1_000;
-const POLL_TIMEOUT_MS = 15_000;
 const MAX_AUTO_RELISTENS = 3;
 const POST_REPLY_MIC_DELAY_MS = 400;
 const SETTLED = new Set<VoiceStatus>(['completed', 'needs_confirmation', 'needs_clarification', 'ignored', 'failed']);
 // 손님의 대답이 필요한 결과에서는 마이크를 다시 엽니다.
 const ASKS_USER = new Set<VoiceStatus>(['needs_confirmation', 'needs_clarification']);
 
-function isSessionExpired(error: unknown): boolean {
-  if (!(error instanceof ApiError) || error.status !== 410) return false;
+/** backend가 오류 응답에 실은 code입니다(음성 API의 { code, detail }). 응답이 아니거나 code가 없으면 null입니다. */
+function errorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
   const body = error.body;
-  return typeof body === 'object' && body !== null && 'code' in body && body.code === 'session_expired';
+  return typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string' ? body.code : null;
+}
+
+function isSessionExpired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 410 && errorCode(error) === 'session_expired';
+}
+
+/** 상태 조회에 서버가 그 요청이나 세션이 없다고 답했는지입니다(계약의 404 voice_request_not_found·session_not_found). */
+function isRequestGone(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.status !== 404) return false;
+  const code = errorCode(error);
+  return code === 'voice_request_not_found' || code === 'session_not_found';
 }
 
 function wait(ms: number, signal: AbortSignal): Promise<void> {
@@ -117,7 +128,6 @@ export class VoiceController {
   private readonly completedReply: (result: VoiceRequestStatus) => string | null;
   private readonly minConfidence: number;
   private readonly pollIntervalMs: number;
-  private readonly pollTimeoutMs: number;
   private readonly createKey: () => string;
   private readonly silenceMs: number;
   private readonly autoOffSilences: number;
@@ -165,7 +175,6 @@ export class VoiceController {
     this.autoOffMs = options.autoOffMs ?? VOICE_AUTO_OFF_MS;
     this.minConfidence = options.minConfidence ?? VOICE_MIN_CONFIDENCE;
     this.pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
-    this.pollTimeoutMs = options.pollTimeoutMs ?? POLL_TIMEOUT_MS;
     this.createKey = options.createKey ?? (() => crypto.randomUUID());
     this.state = { supported: this.recognition !== null, enabled: false, microphoneActive: false, phase: 'idle', partialText: '', lastTranscript: '', lastResult: null, failureReplyText: null, lastReplyText: null, error: null, autoOff: null, replyAudioError: false, settling: false };
   }
@@ -271,8 +280,9 @@ export class VoiceController {
    * 서버가 받아 처리 중인 음성 요청을 버리지 않고 끝까지 따라간 뒤 run을 한 번 부릅니다(예: 그 요청 중에 온 주문 확인이 그 요청 뒤의 장바구니로
    * 묻는 질문). 그 요청은 지금처럼 결과를 onResult로 넘기고 안내를 읽으며, run은 그 뒤(안내를 다 읽거나 멈추거나 읽지 못한 뒤)에 부릅니다.
    * 처리 중인 요청이 없으면 바로 부릅니다. 그 요청이 버려졌거나(모드 끄기·세션 변경·다른 질문), 그동안 말로 주문이 꺼졌거나, 결과가 손님에게
-   * 물었거나(확인·추가 질문: 그 대답을 먼저 받음), 세션이 끝났으면 부르지 않습니다. 실패로 끝났으면(서버 실패 결과, 요청 실패, 해석 지연)
-   * 실패 안내를 지금처럼 남기고 다시 듣지 않도록 부르지 않습니다. 돌려준 함수를 부르면 기다림을 거둡니다.
+   * 물었거나(확인·추가 질문: 그 대답을 먼저 받음), 세션이 끝났으면 부르지 않습니다. 실패로 끝났으면(서버 실패 결과, 서버가 받지 않은 요청,
+   * 그 요청이 없다는 답) 실패 안내를 지금처럼 남기고 다시 듣지 않도록 부르지 않습니다. 서버가 그 요청이 끝났다고 답하지 않는 동안에는 부르지
+   * 않고 기다립니다(follow). 돌려준 함수를 부르면 기다림을 거둡니다.
    */
   afterRequest(run: () => void): () => void {
     const request = this.processing;
@@ -286,7 +296,7 @@ export class VoiceController {
       queueMicrotask(() => {
         const asked = this.state.lastResult !== null && ASKS_USER.has(this.state.lastResult.status);
         // 서버 실패 결과(failed)도 요청 실패와 같이 error를 request_failed로 남깁니다(process).
-        const failed = this.state.error === 'request_failed' || this.state.error === 'timeout';
+        const failed = this.state.error === 'request_failed';
         if (cancelled || request.signal.aborted || !this.state.enabled || this.sessionExpired || asked || failed
           || this.context.sessionId !== sessionId) return;
         run();
@@ -473,12 +483,12 @@ export class VoiceController {
   }
 
   private async process(sessionId: string, body: Parameters<VoiceApi['submit']>[1], signal: AbortSignal) {
-    let outcome: VoiceRequestStatus | VoiceInputError;
+    let outcome: VoiceRequestStatus | 'request_failed' | 'session_expired';
     try {
-      const accepted = await this.api.submit(sessionId, body, this.createKey(), signal);
-      outcome = await this.poll(sessionId, accepted.request_id, signal);
-    } catch (error) {
-      outcome = isSessionExpired(error) ? 'session_expired' : 'request_failed';
+      outcome = await this.follow(sessionId, body, this.createKey(), signal);
+    } catch {
+      // follow는 요청을 버렸을 때만 던지고(signal이 끊김: 아래에서 그대로 끝남), 키를 만들지 못했으면 보낸 요청이 없습니다.
+      outcome = 'request_failed';
     }
     if (signal.aborted || this.processing?.signal !== signal) return;
     this.processing = null;
@@ -583,12 +593,27 @@ export class VoiceController {
     });
   }
 
-  private async poll(sessionId: string, requestId: string, signal: AbortSignal): Promise<VoiceRequestStatus | 'timeout'> {
-    const deadline = Date.now() + this.pollTimeoutMs;
+  /**
+   * 서버가 이 말을 받았는지, 받은 요청이 어떻게 끝났는지를 서버의 답으로 알 때까지 따라갑니다. 시간으로 끝내지 않습니다.
+   * - 접수 요청에 서버가 오류로 답하면 받지 않은 것입니다: 끝난 세션의 410은 session_expired, 그 밖의 오류 응답은 request_failed.
+   * - 접수 요청에 답이 없으면(연결 실패, 요청의 시간 제한) 받았는지 알 수 없으므로, 같은 키로 같은 요청을 다시 보냅니다. 서버는 같은 키의
+   *   재시도를 새로 접수하지 않고 처음 접수 결과를 돌려줍니다(contract/voice.openapi.yaml의 Idempotency-Key).
+   * - 받은 요청은 상태 조회가 끝난 상태(SETTLED)를 주면 그 결과로, 그 요청이나 세션이 없다고 답하면(isRequestGone) request_failed로
+   *   끝납니다. 처리 중이라는 답, 답이 없는 조회, 실패한 조회는 끝이 아니라서 같은 간격(pollIntervalMs)으로 다시 묻습니다.
+   * 요청을 버리면(signal이 끊김) 던집니다.
+   */
+  private async follow(sessionId: string, body: Parameters<VoiceApi['submit']>[1], key: string, signal: AbortSignal): Promise<VoiceRequestStatus | 'request_failed' | 'session_expired'> {
+    let requestId: string | null = null;
     for (;;) {
-      const status = await this.api.get(sessionId, requestId, signal);
-      if (SETTLED.has(status.status)) return status;
-      if (Date.now() + this.pollIntervalMs > deadline) return 'timeout';
+      try {
+        if (requestId === null) requestId = (await this.api.submit(sessionId, body, key, signal)).request_id;
+        const status = await this.api.get(sessionId, requestId, signal);
+        if (SETTLED.has(status.status)) return status;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (isSessionExpired(error)) return 'session_expired';
+        if (requestId === null ? error instanceof ApiError : isRequestGone(error)) return 'request_failed';
+      }
       await wait(this.pollIntervalMs, signal);
     }
   }
