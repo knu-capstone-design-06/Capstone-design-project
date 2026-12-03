@@ -216,7 +216,7 @@ Jev에는 상황 태그와 근거, 터치 통계, 현재 화면과 UI 설정, �
 | 비전 모델 학습 | PyTorch | GPU 서버(NVIDIA RTX A6000)에서 머리 탐지기와 보조기구 탐지기를 학습하고 ONNX로 바꿔 키오스크 CPU에서 실행. 가중치는 Git에 올리지 않음(AGENTS.md) |
 | 음성 녹음 | Web MediaRecorder API | 쓰지 않음. Chrome 인식만 쓰고 녹음 파일을 서버로 보내지 않음(PR #36, 멘토·팀 공유 전) |
 | STT | Chrome 내장 인식(Web Speech API) | 독립 모듈 구현(PR #42, `frontend/src/features/voice/`), 메뉴 화면 연결(PR #53), 실제 마이크·OpenAI·G10 검증 대기. 수행계획서의 OpenAI Whisper는 쓰지 않으며 예비 경로도 뺌(PR #36, 멘토·팀 공유 전) |
-| 음성 의도 해석 | OpenAI Chat Completions(구조화 출력) | backend가 호출. 모델은 `OPENAI_MODEL`(기본 `gpt-4o-mini`), 실제 키 검증 전 |
+| 음성 의도 해석 | OpenAI Chat Completions(구조화 출력) | backend가 호출. 모델은 `OPENAI_MODEL`(기본 `gpt-4o-mini`). 실제 키로 개발 PC에서 1건 검증(2026-11-16) |
 | TTS | 미정(수동 화면 읽기는 브라우저 내장 음성 합성으로 구현) | 2026-10-25 로컬 구현. 응답 자동 읽기는 PR #79로 연결. 실제 시험 기기 음성 재생은 미검증이며 TTS 기술 선정은 남아 있음 |
 | 판단 층 | backend 판단 층(Jev 호출, 접근성 기능 선택) | backend에 둠(2026-11-04 결정). PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남김(그림자 모드). 계약은 그대로이며 현재 서버 지원 응답은 자리 표시(`decided_by: rule_placeholder`, `preset: none`). 규칙표만 쓴 조건과 Jev 단계를 더한 조건은 `JEV_STAGES`로 바꿔 ablation으로 비교. Jev 실패 시 규칙표 v0를 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정함 |
 | 실시간 전달 | SSE 또는 WebSocket | 지원 제안·상태 전달. `docs/Voice-MCP-Implementation.md` 3.4는 SSE를 제안(팀 검토 전) |

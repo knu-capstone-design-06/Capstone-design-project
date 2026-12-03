@@ -150,7 +150,7 @@
 
 ### 9.1 자리
 
-backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과는 ai-engine → backend로 오므로 지원 판단의 입력이 모이는 곳이 backend이고, 외부 AI는 backend만 부릅니다(AGENTS.md 4장). 비전의 `jev_request`가 이미 `state`에 상황·화면·터치·시선·세션을 한 덩어리로 넣고 있어, 입력 모양은 그대로 쓰고 **질문만 더합니다**.
+backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과는 ai-engine → backend로 오므로 지원 판단의 입력이 모이는 곳이 backend이고, 외부 AI는 backend만 부릅니다(AGENTS.md 4장). Jev 요청은 backend 판단 층이 만듭니다. `DecisionService`가 규칙표 상태와 터치 입력으로 `state`(상황·화면·터치·시선·세션)를 채우고 **질문만 더합니다**(`backend/app/modules/decision/service.py`, `jev_questions.py`). 2026-11-04에 이 절을 쓸 때는 비전의 `jev_request.state`를 그대로 받는 안이었으나, 지금은 ai-engine이 보내는 비전 창에서 필요한 칸(상황 태그·시선·장면 태그)을 backend가 골라 `state`에 넣습니다. 그 수신과 매핑은 #107·#109 범위입니다.
 
 ### 9.2 질문: 상태 점수 5개
 
@@ -195,7 +195,7 @@ backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과�
 | 단계 | 하는 것 | 화면 |
 |---|---|---|
 | 0 | 터치 통계만으로 상태 점수 5개를 묻고 기록(비전 없이도 가능). 자리표시자 점수와 나란히 저장 | 그대로 |
-| 1 | 비전 `extension` 계약 뒤 `state.vision`을 채움. 진짜 멀티모달 | 그대로 |
+| 1 | ai-engine이 backend로 보내는 비전 창의 계약과 수신(#107·#109) 뒤 `state.vision`을 채움. 진짜 멀티모달 | 그대로 |
 | 2 | 촬영 데이터로 Jev 점수와 실제 상황을 맞춰 보고 임계값 결정 | 그대로 |
 | 3 | `StateScores`를 Jev 답으로 바꾸고(`model_version`에 Jev 버전), 지원 결정도 `decided_by: jev` | 바뀜 |
 
