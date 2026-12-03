@@ -16,7 +16,7 @@ export type ServerReplySpeakerOptions = {
   objectUrls?: { create(blob: Blob): string; revoke(url: string): void };
   /** 서버 음성을 기다리는 최대 시간입니다. 넘으면 브라우저 음성으로 읽습니다. */
   fetchTimeoutMs?: number;
-  /** 서버 음성 재생 전체의 상한입니다. */
+  /** 서버 음성 재생 전체의 상한입니다. 재생을 시작하기 전에 닿으면 브라우저 음성으로 읽고, 시작한 뒤에 닿으면 다시 읽지 않고 끝냅니다. */
   playTimeoutMs?: number;
   /** 서버 음성이 꺼져 있다고(503 speech_disabled) 답하면 이 시간 동안 바로 브라우저 음성을 씁니다. 일시 실패(speech_unavailable)는 다음 문장에서 다시 묻습니다. */
   offRetryMs?: number;
@@ -75,11 +75,13 @@ export function createServerReplySpeaker(options: ServerReplySpeakerOptions): Re
       };
       const abort = () => finish(false);
       // null: 서버 음성을 재생하지 못함 → 브라우저 음성으로 읽음
-      const timer = setTimeout(() => finish(null), playTimeoutMs);
+      // false: 재생이 시작된 뒤 상한에 닿으면 손님이 듣던 문장을 브라우저 음성으로 다시 읽지 않고 끝냄
+      let started = false;
+      const timer = setTimeout(() => finish(started ? false : null), playTimeoutMs);
       signal.addEventListener('abort', abort, { once: true });
       audio.onended = () => finish(true);
       audio.onerror = () => finish(null);
-      audio.play().catch(() => finish(null));
+      audio.play().then(() => { started = true; }, () => finish(null));
     });
   }
 

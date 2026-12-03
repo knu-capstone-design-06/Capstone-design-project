@@ -64,7 +64,7 @@ export function createVoiceApi(baseUrl = '/backend', fetcher: typeof fetch = fet
     get(sessionId: string, requestId: string, signal?: AbortSignal): Promise<VoiceRequestStatus> {
       return request(path(sessionId, requestId), { method: 'GET', signal });
     },
-    /** 한 문장의 서버 음성(MP3)입니다. 꺼져 있으면 503(speech_unavailable)입니다. */
+    /** 한 문장의 서버 음성(MP3)입니다. 꺼져 있으면 503(speech_disabled), 합성에 실패하면 503(speech_unavailable)입니다. */
     async speech(sessionId: string, text: string, signal?: AbortSignal): Promise<Blob> {
       if (!sessionId.trim()) throw new Error('세션 ID가 필요합니다.');
       const timeout = AbortSignal.timeout(VOICE_REQUEST_TIMEOUT_MS);

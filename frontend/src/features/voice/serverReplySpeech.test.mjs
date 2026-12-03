@@ -17,6 +17,7 @@ function fixture({ synthesize, play = 'ended', clock } = {}) {
       const audio = { onended: null, onerror: null, paused: false, pause() { this.paused = true; },
         play() {
           if (play === 'reject') return Promise.reject(new Error('NotAllowedError'));
+          if (play === 'pending') return new Promise(() => {});
           queueMicrotask(() => { if (play === 'ended') audio.onended?.(); if (play === 'error') audio.onerror?.(); });
           return Promise.resolve();
         } };
@@ -67,6 +68,22 @@ test('읽는 중에 취소하면 멈추고 브라우저 음성으로 넘기지 �
   assert.equal(await result, false);
   assert.equal(audios[0].paused, true);
   assert.deepEqual(log, [['server', '안녕하세요']]);
+  assert.deepEqual(urls, { created: 1, revoked: 1 });
+});
+
+test('서버 음성 재생이 시작된 뒤 상한에 닿으면 같은 문장을 브라우저 음성으로 다시 읽지 않습니다', async () => {
+  const { speaker, log, audios, urls } = fixture({ play: 'never' });
+  assert.equal(await speaker('안녕하세요', new AbortController().signal), false);
+  assert.equal(audios[0].paused, true);
+  assert.deepEqual(log, [['server', '안녕하세요']]);
+  assert.deepEqual(urls, { created: 1, revoked: 1 });
+});
+
+test('서버 음성 재생이 시작되기 전에 상한에 닿으면 같은 문장을 브라우저 음성으로 읽습니다', async () => {
+  const { speaker, log, audios, urls } = fixture({ play: 'pending' });
+  assert.equal(await speaker('안녕하세요', new AbortController().signal), true);
+  assert.equal(audios[0].paused, true);
+  assert.deepEqual(log, [['server', '안녕하세요'], ['browser', '안녕하세요', false]]);
   assert.deepEqual(urls, { created: 1, revoked: 1 });
 });
 

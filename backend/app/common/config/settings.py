@@ -30,7 +30,8 @@ class Settings(BaseSettings):
     voice_speech_enabled: bool = False
     openai_tts_model: str = "gpt-4o-mini-tts"
     openai_tts_voice: str = "marin"
-    openai_tts_timeout_seconds: float = Field(default=8.0, gt=0, allow_inf_nan=False)
+    # Shorter than the screen's 5 s wait, so the call ends before the screen gives up on it.
+    openai_tts_timeout_seconds: float = Field(default=4.0, gt=0, allow_inf_nan=False)
     # Optional first-demo persistence. The URL is server-only and must use the
     # dedicated kiosk_backend login, never the Supabase postgres/admin account.
     database_url: SecretStr | None = None

@@ -17,6 +17,8 @@ VoiceErrorCode = Literal[
     # an execution failure that is not one of them (the interpretation itself succeeded).
     "cart_version_conflict", "product_not_found", "product_unavailable",
     "cart_item_not_found", "quantity_limit_exceeded", "invalid_option", "cart_update_failed",
+    # Server speech (POST .../voice/speech).
+    "rate_limited", "speech_unavailable", "speech_disabled",
 ]
 
 

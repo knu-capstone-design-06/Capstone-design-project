@@ -140,7 +140,7 @@ aws ssm start-session --profile $awsProfile --region ap-northeast-2 `
    python -m app.modules.connectivity.smoke --base-url http://127.0.0.1:18080/backend
    ```
 
-   서버 음성 안내를 켠 검증에서는 같은 터널에서 아래 요청이 `200`과 `audio/mpeg`를 돌려주는지 확인한다. `503`의 `speech_disabled`는 설정이 backend 컨테이너에 닿지 않은 것이다.
+   서버 음성 안내를 켠 검증에서는 같은 터널에서 아래 요청이 `200`과 `audio/mpeg`를 돌려주는지 확인한다. `503`의 `speech_disabled`는 `VOICE_SPEECH_ENABLED=true` 또는 `OPENAI_API_KEY`가 backend 컨테이너에 닿지 않은 것이다.
 
    ```powershell
    $api = 'http://127.0.0.1:18080/backend/api/v1'

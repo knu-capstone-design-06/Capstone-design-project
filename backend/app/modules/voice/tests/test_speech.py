@@ -37,7 +37,7 @@ class SpeechApiTests(unittest.TestCase):
     def speak(self, body, session_id=None):
         return self.client.post(f"/api/v1/sessions/{session_id or self.session_id}/voice/speech", json=body)
 
-    def test_off_by_default_answers_speech_unavailable(self):
+    def test_off_by_default_answers_speech_disabled(self):
         response = self.speak({"text": "주문하시겠어요?"})
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"code": "speech_disabled", "detail": "서버 음성 안내가 꺼져 있습니다."})
@@ -78,6 +78,14 @@ class SpeechApiTests(unittest.TestCase):
         fake.audio = AUDIO
         self.assertEqual(self.speak({"text": "다시 말씀해 주세요."}).status_code, 200)
         self.assertEqual(len(fake.calls), 2)
+
+    def test_the_new_error_codes_are_in_the_generated_schema(self):
+        codes = self.app.openapi()["components"]["schemas"]["VoiceErrorResponse"]["properties"]["code"]["enum"]
+        for code in ("rate_limited", "speech_unavailable", "speech_disabled"):
+            self.assertIn(code, codes)
+
+    def test_default_deadline_is_shorter_than_the_screen_wait(self):
+        self.assertLess(Settings.model_fields["openai_tts_timeout_seconds"].default, 5.0)
 
 
 class SpeechServiceTests(unittest.TestCase):
@@ -137,6 +145,72 @@ class SpeechServiceTests(unittest.TestCase):
         with self.assertRaises(Exception) as caught:
             asyncio.run(service.synthesize("s1", "안녕하세요"))
         self.assertEqual(caught.exception.code, "speech_unavailable")
+
+
+class SharedCallTests(unittest.IsolatedAsyncioTestCase):
+    """Requests for a sentence that is still being synthesized share the one call."""
+
+    def make(self):
+        release = asyncio.Event()
+        calls = []
+        checks = []
+        outcome = {"audio": AUDIO}
+
+        def exists(session_id):
+            checks.append(session_id)
+            return True
+
+        class Held:
+            async def speech(self, text, model, voice, instructions, timeout_seconds):
+                calls.append(text)
+                await release.wait()
+                return outcome["audio"]
+
+        self.checks = checks
+        return VoiceSpeechService(exists, Held(), "m", "v", 4.0), release, calls, outcome
+
+    async def both_waiting(self, calls):
+        """Waits until both requests passed the threaded session check and joined the one held call."""
+        for _ in range(500):
+            if len(self.checks) == 2 and len(calls) == 1:
+                await asyncio.sleep(0)
+                return
+            await asyncio.sleep(0.01)
+        self.fail("requests did not reach the shared call")
+
+    async def test_concurrent_requests_for_one_sentence_make_one_call(self):
+        service, release, calls, _ = self.make()
+        first = asyncio.create_task(service.synthesize("s1", "주문하시겠어요?"))
+        second = asyncio.create_task(service.synthesize("s2", "주문하시겠어요?"))
+        await self.both_waiting(calls)
+        release.set()
+        self.assertEqual(await asyncio.gather(first, second), [AUDIO, AUDIO])
+        self.assertEqual(calls, ["주문하시겠어요?"])
+        self.assertEqual(await service.synthesize("s3", "주문하시겠어요?"), AUDIO)
+        self.assertEqual(len(calls), 1)
+
+    async def test_a_failed_shared_call_is_retried_by_the_next_request(self):
+        service, release, calls, outcome = self.make()
+        outcome["audio"] = None
+        first = asyncio.create_task(service.synthesize("s1", "안녕하세요"))
+        second = asyncio.create_task(service.synthesize("s2", "안녕하세요"))
+        await self.both_waiting(calls)
+        release.set()
+        for result in await asyncio.gather(first, second, return_exceptions=True):
+            self.assertEqual(result.code, "speech_unavailable")
+        outcome["audio"] = AUDIO
+        self.assertEqual(await service.synthesize("s1", "안녕하세요"), AUDIO)
+        self.assertEqual(len(calls), 2)
+
+    async def test_a_caller_that_goes_away_does_not_cancel_the_others(self):
+        service, release, calls, _ = self.make()
+        leaving = asyncio.create_task(service.synthesize("s1", "안녕하세요"))
+        staying = asyncio.create_task(service.synthesize("s2", "안녕하세요"))
+        await self.both_waiting(calls)
+        leaving.cancel()
+        release.set()
+        self.assertEqual(await staying, AUDIO)
+        self.assertEqual(len(calls), 1)
 
 
 class OpenAiSpeechTests(unittest.TestCase):

@@ -4,9 +4,11 @@ The screen falls back to the browser voice on any error. A switched-off server a
 speech_disabled (the screen stops asking for a while); a failure that may pass answers 503
 speech_unavailable (the next sentence asks again). Sentences repeat across customers
 ("주문하시겠어요?"), so recent audio is kept in a small in-memory cache: a repeat is free and
-plays at once.
+plays at once. Requests for a sentence that is already being synthesized share that one call.
+Nothing is written to the database, disk or logs; the text and audio live only in this cache.
 """
 
+import asyncio
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -24,11 +26,12 @@ INSTRUCTIONS = (
     "Speak Korean as a calm, friendly kiosk guide for older customers. "
     "Speak a little slowly and clearly. Read numbers, quantities and prices exactly as written."
 )
+# Keeps the repeated prompts (greetings, confirmations); a few MB of MP3 at most.
 CACHE_SIZE = 64
 # Per session. A spoken reply is at most a few per minute; this only stops runaway loops.
 RATE_LIMIT = 30
 RATE_WINDOW_S = 60.0
-# All sessions together, so new sessions cannot add paid calls without bound (cache hits are free).
+# All sessions together, so new sessions cannot add paid calls without bound (cache hits cost nothing but still count).
 GLOBAL_LIMIT = 120
 GLOBAL_KEY = ""
 
@@ -57,6 +60,7 @@ class VoiceSpeechService:
         self._clock = clock
         self._cache: OrderedDict[str, bytes] = OrderedDict()
         self._calls: dict[str, deque[float]] = {}
+        self._pending: dict[str, asyncio.Task[bytes | None]] = {}
 
     @property
     def available(self) -> bool:
@@ -92,12 +96,31 @@ class VoiceSpeechService:
         if cached is not None:
             self._cache.move_to_end(text)
             return cached
-        audio = await self._client.speech(
-            text, self._model, self._voice, INSTRUCTIONS, self._timeout_seconds
-        )
+        task = self._pending.get(text)
+        if task is None:
+            task = asyncio.create_task(self._fetch(text))
+            self._pending[text] = task
+            task.add_done_callback(lambda done, text=text: self._settle(text, done))
+        # A caller that goes away (closed connection) must not cancel the call others wait on.
+        audio = await asyncio.shield(task)
         if audio is None:
             raise SpeechUnavailable()
+        return audio
+
+    async def _fetch(self, text: str) -> bytes | None:
+        return await self._client.speech(
+            text, self._model, self._voice, INSTRUCTIONS, self._timeout_seconds
+        )
+
+    def _settle(self, text: str, task: asyncio.Task[bytes | None]) -> None:
+        """Ends the shared call: success fills the cache, failure leaves the next request to retry."""
+        if self._pending.get(text) is task:
+            del self._pending[text]
+        if task.cancelled() or task.exception() is not None:
+            return
+        audio = task.result()
+        if audio is None:
+            return
         self._cache[text] = audio
         if len(self._cache) > CACHE_SIZE:
             self._cache.popitem(last=False)
-        return audio
