@@ -1042,6 +1042,38 @@ test('모드를 끌 때 settle이면 서버가 받은 요청의 결과를 기다
   }
 });
 
+test('결과를 기다리는 동안 다시 settle로 끄면(예: 마이크 버튼 뒤의 화면 읽기) 그 요청을 지켜 결과를 한 번 넘기고, 요청의 시간 제한으로 끝나면 넘기지 않고 settling을 푼다', async () => {
+  for (const how of ['settle-twice', 'settle-timeout']) {
+    FakeRecognition.reset();
+    let answer, aborted = false;
+    const delivered = [];
+    const api = {
+      async submit() { return { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-03T00:00:00Z' }; },
+      get: (sessionId, requestId, signal) => new Promise(resolve => { answer = resolve; signal?.addEventListener('abort', () => { aborted = true; }); }),
+    };
+    // 시간 제한 경우만 상태 조회의 시간 제한을 짧게 둡니다(시험용 값).
+    const controller = new VoiceController({ api, recognition: factory, pollIntervalMs: 1, pollTimeoutMs: how === 'settle-timeout' ? 30 : 5000, autoOffMs: 0,
+      createKey: () => 'k', onResult: result => delivered.push(result) });
+    controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+    try {
+      controller.setEnabled(true);
+      FakeRecognition.last().final(['아메리카노 하나 더', .9]); await tick();
+      assert.equal(controller.getSnapshot().phase, 'processing', how);
+      controller.setEnabled(false, { settle: true });
+      if (how === 'settle-twice') controller.setEnabled(false, { settle: true });
+      assert.equal(controller.getSnapshot().settling, true, how);
+      assert.equal(aborted, false, `${how}: 요청을 끊지 않음`);
+      if (how === 'settle-twice') answer?.(status('completed', { actions: ['cart_updated'] }));
+      else { await tick(40); answer?.(status('processing')); }
+      await tick(20);
+      assert.deepEqual(delivered.map(result => result.status), how === 'settle-twice' ? ['completed'] : [], how);
+      assert.equal(controller.getSnapshot().settling, false, how);
+      assert.equal(controller.getSnapshot().enabled, false, how);
+      assert.equal(FakeRecognition.instances.length, 1, `${how}: 다시 듣지 않음`);
+    } finally { controller.dispose(); }
+  }
+});
+
 test('소리로 물은 질문을 중단한 뒤 "마지막 안내 다시 듣기"로 끝까지 읽으면 played를 부르고, 다른 안내를 다시 읽으면 부르지 않는다', async () => {
   const speech = deferredSpeaker();
   const { controller } = setup([status('needs_clarification', { reply_text: '어떤 메뉴를 주문할까요?' })], { replySpeaker: speech.speak });

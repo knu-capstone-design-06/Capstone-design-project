@@ -308,6 +308,20 @@ test('말로 주문: 주문 확인에서 주문하자는 말을 분명히 하면
   assert.equal(asksForMoreMenu('메뉴 고를게요'), false);
 });
 
+test('말로 주문: 주문 확인에서 마지막 음성 결과가 backend의 질문이면(backendAsked) 거절뿐인 말은 서버로 보내고, "메뉴 더 고를게요"는 그때도 [메뉴 더 고르기]이다', () => {
+  const review = { screen: 'review', cartCount: 1 };
+  const asked = { ...review, backendAsked: true };
+  for (const said of ['아니요', '아니오', '아닙니다', '아니요 괜찮아요', '싫어요', '됐어요']) {
+    assert.equal(voiceOrderCommand(said, asked), null, `${said}: backend의 질문에 한 대답`);
+    assert.equal(voiceOrderCommand(said, review), 'review-back', `${said}: 키오스크가 물었거나 물은 것이 없을 때`);
+    assert.equal(voiceOrderCommand(said, { ...review, yesConfirms: true }), 'review-back', `${said}: 키오스크의 주문 확인 질문`);
+  }
+  for (const said of ['메뉴 더 고를게요', '네, 메뉴 더 고를게요', '더 고르기']) assert.equal(voiceOrderCommand(said, asked), 'review-back', said);
+  assert.equal(voiceOrderCommand('네', asked), null, '"네"의 규칙은 그대로');
+  assert.equal(voiceOrderCommand('주문해 주세요', asked), 'order-submit', '주문하자는 말은 그대로');
+  assert.equal(voiceOrderCommand('아니요', { screen: 'menu', cartCount: 1, backendAsked: true }), null, '메뉴는 그대로');
+});
+
 test('카드에 한 대답은 결정 이름과 ID로 accept·refuse를 알리고, 이름이 없는 팀의 프리셋 제안은 알리지 않는다', () => {
   const card = (ask, name, decisionId = 'd0001') => ({ ask, context: 'menu', decisionId, name });
   assert.deepEqual(askReaction(card('voice_order', 'voice_order'), true), { decision_id: 'd0001', support: 'voice_order', reaction: 'accept' });

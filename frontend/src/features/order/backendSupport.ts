@@ -165,14 +165,16 @@ export type VoiceOrderCommand = 'review-open' | 'order-submit' | 'review-back';
  * - 주문 확인: 주문하자는 말을 분명히 하면(ordersExplicitly) 언제든 [주문하기]입니다. 대답 하나("네")는 키오스크가 방금 물은 주문 확인의
  *   질문("이대로 주문할까요?")에 바로 한 대답이고 장바구니가 그 질문이 말한 그대로일 때만(yesConfirms) [주문하기]이고, 그 밖에는(backend가
  *   담을지 묻는 질문에 한 대답 등) 지금처럼 서버에 보냅니다. 거절뿐(declinesVoiceOrder)이거나 메뉴를 더 고르겠다는 말뿐이면 [메뉴 더 고르기].
+ *   다만 마지막 음성 결과가 backend의 질문(needs_confirmation·needs_clarification)이면(backendAsked) 거절뿐인 말은 그 질문의 대답이라
+ *   지금처럼 서버에 보냅니다(backend는 제안을 다음 말 하나에만 씀). 메뉴를 더 고르겠다는 말은 그때도 [메뉴 더 고르기]입니다.
  *   "담아 주세요"·"그걸로"처럼 담을지 묻는 질문에 하는 대답은 주문으로 보지 않습니다.
  *   버튼의 막음(처리 중·빈 장바구니)은 부르는 쪽이 버튼과 같이 지킵니다.
  */
-export function voiceOrderCommand(text: string, { screen, cartCount, yesConfirms = false }: { screen: string; cartCount: number; yesConfirms?: boolean }): VoiceOrderCommand | null {
+export function voiceOrderCommand(text: string, { screen, cartCount, yesConfirms = false, backendAsked = false }: { screen: string; cartCount: number; yesConfirms?: boolean; backendAsked?: boolean }): VoiceOrderCommand | null {
   if (screen === 'menu') return cartCount > 0 && asksForOrderReview(text) ? 'review-open' : null;
   if (screen !== 'review') return null;
   if (ordersExplicitly(text) || (yesConfirms && isBareYes(text))) return 'order-submit';
-  return declinesVoiceOrder(text) || asksForMoreMenu(text) ? 'review-back' : null;
+  return (declinesVoiceOrder(text) && !backendAsked) || asksForMoreMenu(text) ? 'review-back' : null;
 }
 
 function validSupport(response: unknown, sessionId: string, requireAi = true): SupportDecision | null {

@@ -125,8 +125,9 @@ export function ReadAloudControls({ root, screenKey, voiceController, newCustome
   return <section data-read-aloud-tools aria-label="음성 안내와 누름 소리" className="read-aloud-tools">
     <h3 className="group-title">음성 안내</h3>
     <div className="support-options cols2">
+      {/* 화면 읽기를 누르면 말로 주문을 끄되, 서버가 이미 받은 음성 요청은 버리지 않고 결과를 기다립니다(settle: 그동안 주문 화면은 주문 조작을 받지 않음). */}
       <SettingTile target="read-aloud-toggle" icon="record_voice_over" label="화면 읽기" on={enabled} disabled={!supported}
-        onClick={() => { voiceController.setEnabled(false); setEnabled(current => !current); }} />
+        onClick={() => { voiceController.setEnabled(false, { settle: true }); setEnabled(current => !current); }} />
       <SettingTile target="touch-sound-toggle" icon="volume_up" label="누름 소리" on={sound} disabled={!soundSupported} onClick={() => {
         try {
           if (!sound) {

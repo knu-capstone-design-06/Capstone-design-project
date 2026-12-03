@@ -175,12 +175,14 @@ export function OrderPage() {
     voiceController.setContext({ sessionId: state.session?.session_id ?? '', screenId: 'menu_list' });
   }, [voiceController, state.session?.session_id]);
   // 말로 주문은 메뉴와 주문 확인에서 이어집니다([주문 확인]·[메뉴 더 고르기]로 오가도 그대로). 주문을 마치면(완료 화면) 끕니다.
+  // 터치 요청이 확인 대기(uncertain)로 끝나 끌 때는 세션이 그대로이므로, 서버가 이미 받은 음성 요청은 결과를 기다립니다(settle).
   useEffect(() => {
-    if (screen === 'complete' || (state.status !== 'ready' && state.status !== 'saving') || state.order) voiceController.setEnabled(false);
+    if (screen === 'complete' || (state.status !== 'ready' && state.status !== 'saving') || state.order) voiceController.setEnabled(false, { settle: state.status === 'uncertain' });
   }, [voiceController, screen, state.status, state.order]);
   useEffect(() => () => voiceController.dispose(), [voiceController]);
+  // 페이지를 숨기면 말로 주문을 끄되, 세션은 그대로이므로 서버가 이미 받은 음성 요청은 결과를 기다립니다(settle: 그동안 주문 조작을 받지 않음).
   useEffect(() => {
-    const suspend = () => voiceController.setEnabled(false);
+    const suspend = () => voiceController.setEnabled(false, { settle: true });
     const hide = () => { if (document.visibilityState !== 'visible') suspend(); };
     document.addEventListener('visibilitychange', hide);
     window.addEventListener('pagehide', suspend);
@@ -255,7 +257,8 @@ export function OrderPage() {
   }, [state.order]);
 
   const busy = state.status === 'loading' || state.status === 'saving';
-  // 처음으로 창이 연 뒤에도 결과를 기다리는 음성 요청이 있으면(voice.settling) 그 결과를 반영할 때까지 주문 조작을 받지 않습니다.
+  // 말로 주문을 끈 뒤에도 결과를 기다리는 음성 요청이 있으면(voice.settling: 처음으로 창, 마이크 버튼, 화면 읽기, 페이지 숨김, 확인 대기)
+  // 그 결과를 반영할 때까지 주문 조작을 받지 않습니다.
   const writeDisabled = state.status !== 'ready' || state.order !== null || voice.settling;
   // 서버가 받은 음성 요청이 처리 중인 동안에는 [주문하기]도 말로 하는 주문도 받지 않습니다. 그 요청이 장바구니를 바꿀 수 있어서입니다
   // (주문 확인에 와도 그 요청은 끝까지 따라가고, 결과를 반영한 장바구니로 묻습니다. 아래 주문 확인의 질문).
@@ -349,9 +352,9 @@ export function OrderPage() {
     accepted.current = result.accepted;
     for (const reaction of result.reverts) sendReaction(reaction);
   }
-  // 1-1 질문으로 받아들인 말로 주문: 어떤 길로든 꺼지면(마이크 버튼, 말이 없어 꺼짐, 처음으로 창, 화면 읽기, 페이지 숨김, 주문 완료, 세션 변경)
+  // 1-1 질문으로 받아들인 말로 주문: 어떤 길로든 꺼지면(마이크 버튼, 말이 없어 꺼짐, 화면 읽기, 페이지 숨김, 주문 완료, 세션 변경)
   // 받아들임마다 한 번 되돌림을 알립니다. backend는 되돌림을 받을 때까지 그 모드를 켜진 것으로 보고 다른 두 모드를 묻지 않기 때문입니다.
-  // 마이크 버튼으로만 켠 말로 주문은 알리지 않습니다.
+  // 마이크 버튼으로만 켠 말로 주문은 알리지 않습니다. 처음으로 창(2-2 창 포함)은 말로 주문을 잠시 끄기만 하므로 아래 restartAccepted에 둡니다.
   const voiceAccepted = useRef<{ sessionId: string; decisionId: string | null } | null>(null);
   useEffect(() => voiceController.subscribe(() => {
     const held = voiceAccepted.current;
@@ -359,6 +362,14 @@ export function OrderPage() {
     voiceAccepted.current = null;
     sendReaction({ decision_id: held.decisionId, support: 'voice_order', reaction: 'revert' }, held.sessionId);
   }), [voiceController]);
+  // 처음으로 창이 잠시 끈 말로 주문의 받아들임입니다. backend는 되돌림을 그 세션에서 되돌릴 수 없는 거절로 적으므로 창을 열 때는 알리지 않고 둡니다.
+  // 새 주문 없이 닫아 말로 주문이 다시 켜지면 voiceAccepted로 되살리고, 새 주문·세션 변경으로 끝나거나 다시 켜지지 않으면 그때 되돌림을 알립니다.
+  const restartAccepted = useRef<{ sessionId: string; decisionId: string | null } | null>(null);
+  function revertRestartAccepted() {
+    const held = restartAccepted.current;
+    restartAccepted.current = null;
+    if (held) sendReaction({ decision_id: held.decisionId, support: 'voice_order', reaction: 'revert' }, held.sessionId);
+  }
   function askVoiceOrder() {
     voiceAnswerOpen.current = true; voiceRefused.current = false;
     voiceController.ask(askedSupports.voice_order.question, text => {
@@ -397,12 +408,16 @@ export function OrderPage() {
     // 창을 열 때 처리 중이던 음성 요청은 그 결과를 기다립니다(VoiceController settle: 그동안 주문 조작을 받지 않음, writeDisabled). 끝난 뒤에
     // 말로 주문을 다시 켜고, 그 결과로 장바구니가 바뀌지 않았으면 서버에서 한 번 더 읽습니다(결과 없이 요청의 시간 제한으로 끝났을 때).
     // 기다리는 동안 창을 다시 열거나 새 주문을 시작하면 이 이어 가기는 거둡니다(cancelContinue). 그 세션의 것일 때만 합니다.
+    // 창을 열 때 둔 1-1 받아들임(restartAccepted)은 말로 주문이 다시 켜지면 되살리고, 세션이 바뀌었거나 다시 켜지지 않으면 되돌림을 알립니다.
     const session = sessionId;
     const resume = () => {
       pendingContinue.current = null;
-      if (controller.getSnapshot().session?.session_id !== session) return;
+      if (controller.getSnapshot().session?.session_id !== session) { revertRestartAccepted(); return; }
       if (reread && !settledResult.current && controller.getSnapshot().cart?.version === version) rereadCartAfterVoice();
       if (voiceBack) voiceController.setEnabled(true);
+      const held = restartAccepted.current;
+      if (held && held.sessionId === session && voiceController.getSnapshot().enabled) { restartAccepted.current = null; voiceAccepted.current = held; }
+      else revertRestartAccepted();
     };
     if (!voiceController.getSnapshot().settling) { resume(); return; }
     const stop = voiceController.subscribe(() => { if (!voiceController.getSnapshot().settling) { stop(); resume(); } });
@@ -437,9 +452,12 @@ export function OrderPage() {
     const pending = cancelContinue();
     restartDecision.current = null;
     restartVoice.current = voiceController.getSnapshot().enabled || Boolean(pending?.voiceBack);
-    restartCartCheck.current = voiceController.getSnapshot().phase === 'processing' || Boolean(pending?.reread);
+    // 말로 주문을 끈 뒤 결과를 기다리던 요청(settling: 마이크 버튼·화면 읽기·페이지 숨김)도 처리 중인 요청과 같이 닫을 때 확인합니다.
+    restartCartCheck.current = voiceController.getSnapshot().phase === 'processing' || voiceController.getSnapshot().settling || Boolean(pending?.reread);
     restartCartVersion.current = pending ? pending.version : state.cart?.version;
     settledResult.current = false;
+    // 1-1로 받아들인 말로 주문은 이 창이 잠시 끄는 것이라 되돌림을 알리지 않고 둡니다(restartAccepted, 닫을 때 정함).
+    if (voiceAccepted.current && voiceController.getSnapshot().enabled) { restartAccepted.current = voiceAccepted.current; voiceAccepted.current = null; }
     voiceController.setEnabled(false, { settle: true }); setRestartOpens(count => count + 1); setRestartByDecision(false); setRestartOpen(true);
   }
   // 2-2 새 손님(continue_or_new_order): [처음으로]와 같은 처리로 같은 창을 엽니다. 옵션 창은 담지 않고 먼저 닫고, 다른 창이나 제안 카드가
@@ -463,6 +481,8 @@ export function OrderPage() {
   }
   async function startNewOrder(resetCurrent = false) {
     cancelContinue();
+    // 처음으로 창이 잠시 끈 1-1 말로 주문은 새 주문으로 끝나므로 이제 되돌림을 알립니다(받아들인 세션으로).
+    revertRestartAccepted();
     voiceController.setEnabled(false);
     closeOptions(); setCartSheetOpen(false);
     setScreen('menu'); setOrderNumber(''); setCategory('all'); setMenuPaging({ key: '', page: 0 });
@@ -483,7 +503,10 @@ export function OrderPage() {
     voiceCommand.current = text => {
       if (selected !== null || supportOpen || restartOpen || startShown) return true;
       const yesConfirms = screen === 'review' && reviewAsked.current !== null && reviewAsked.current.version === state.cart?.version;
-      const command = voiceOrderCommand(text, { screen, cartCount: count, yesConfirms });
+      // 마지막 음성 결과가 backend의 질문(담을지 묻기·되묻기)이면 거절뿐인 말("아니요")은 그 질문의 대답이라 서버에 보냅니다.
+      const last = voiceController.getSnapshot().lastResult;
+      const backendAsked = last !== null && (last.status === 'needs_confirmation' || last.status === 'needs_clarification');
+      const command = voiceOrderCommand(text, { screen, cartCount: count, yesConfirms, backendAsked });
       if (!command) return true;
       const commandId = crypto.randomUUID();
       setVoiceCommands(current => ({ sessionId, ids: current.sessionId === sessionId ? [...current.ids, commandId] : [commandId] }));
@@ -505,7 +528,8 @@ export function OrderPage() {
   // 말로 주문이 꺼지면 그 질문도 끝난 것으로 봅니다(다시 켠 뒤의 "네"는 물은 것이 없어 서버로 보냄).
   useEffect(() => { if (!voice.enabled) reviewAsked.current = null; }, [voice.enabled]);
   // 말로 주문이 켜진 채 주문 확인에 오면 담은 수와 금액을 말하고 이대로 주문할지 묻고 대답을 듣습니다(1-1 질문과 같은 VoiceController.ask).
-  // 대답은 위의 voiceCommand가 읽습니다("네" → [주문하기], "아니요"·"메뉴 더 고를게요" → [메뉴 더 고르기], 그 밖의 말은 서버로).
+  // 대답은 위의 voiceCommand가 읽습니다("네" → [주문하기], "아니요"·"메뉴 더 고를게요" → [메뉴 더 고르기], 그 밖의 말은 서버로,
+  // backend가 그 뒤에 물었으면 "아니요"도 서버로).
   useEffect(() => {
     // 주문 확인에서 장바구니가 바뀌면(수량·빼기·음성 반영) 바뀐 수와 금액으로 다시 묻습니다. 앞의 질문에 한 "네"는 그 장바구니에만 맞습니다.
     if (screen !== 'review') { reviewAsked.current = null; return; }

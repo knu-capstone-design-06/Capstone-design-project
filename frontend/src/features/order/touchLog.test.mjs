@@ -811,6 +811,15 @@ test('주문·옵션·음성 관측은 필요한 필드만 복사하고 인식�
     { enabled: false, microphoneActive: true, phase: 'listening', autoOff: 'silence' });
 });
 
+test('말로 주문을 끈 뒤 결과를 기다리는 음성 요청이 있으면(settling) 음성 관측은 처리 중으로 적고, 기록하는 필드는 그대로다', () => {
+  const order = { status: 'ready', order: null, message: '', cart: null };
+  const off = { enabled: false, microphoneActive: false, phase: 'idle', autoOff: null };
+  assert.deepEqual(captureTouchLogObservation(order, null, { ...off, settling: true }).voice,
+    { enabled: false, microphoneActive: false, phase: 'processing', autoOff: null }, '잠긴 화면은 음성 처리 중');
+  assert.deepEqual(captureTouchLogObservation(order, null, { ...off, settling: false }).voice, off);
+  assert.deepEqual(captureTouchLogObservation(order, null, off).voice, off, 'settling이 없는 관측은 그대로');
+});
+
 function pilotLog(withOrder = false) {
   const saved = { version: 1, sessionId: 'current', serverSessionId: 'server', startedAt: 0, events: [] };
   const emit = (ms, kind, data = null, visitId = 'visit-1', screen = 'menu', sessionId = 'current') => {
