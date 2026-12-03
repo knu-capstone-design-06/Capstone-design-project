@@ -69,6 +69,7 @@ UNDECIDED = "정할 수 없음(결정 3 · 19): 값 묶음 곡선으로 보고"
 ROLE_BOUNDARIES = ("companion_rel_dist_max", "companion_lateral_min", "behind_rel_dist_min")   # None = no value yet
 SCENE_BOUNDARIES = ("seated_face_cy_min", "approach_ratio_min", "seated_head_cy_min", "head_down_pitch_min",
                     "head_approach_ratio_min")   # None = no value yet (situation.py scene tags)
+SEATED_SIZE = ("seated_head_size_k", "seated_head_adj_min")   # both None = off (situation.seated_height head path)
 AID_BOUNDARIES = ("aid_use_min", "aid_person_min")   # None allowed (no value); defaults: [파일럿] values from a public set
 AID_HEAD_BOUNDARIES = ("aid_head_min",)   # None = no value yet (situation.aid_use under aid_rule head_centre: unknown)
 STITCH_BOUNDARIES = ("stitch_shift_max", "stitch_size_max")   # None = no value yet (columns.MainUserChange: no stitch)
@@ -83,6 +84,12 @@ STITCH_METHOD = ("정하는 방법 = 그 카메라 앞에서 서서 보통으로
                  "track_max_gap_s(트랙 잇기가 건너는 가장 긴 시간) 안에 움직인 위치 차 · 크기 차(상자 하나와 그 뒤 "
                  "track_max_gap_s 안의 같은 트랙 마지막 상자)의 평균 + 2 SD(Wu 외, W4A 2021의 기준선 + 2 SD; 조사 84 §4-3 "
                  "'트랙 안 상자 변화의 위쪽 꼬리'), tools/calibrate_scene.py")
+
+SEATED_SIZE_METHOD = ("정하는 방법 = 그 카메라 앞에서 서서 보통으로 쓰는 녹화의 자리 잡은 줄(main_user_settled)로 낸 창 "
+                      "중앙값(세로 가운데, ln 높이)의 SD 비, 기울기 부호는 녹화 안 최소제곱(녹화마다 평균을 뺀 줄). 높이와 "
+                      "크기를 함께 보는 생각: 휠체어 사용자를 얼굴 높이와 거리 분포로 가리는 승강기 영상 특허(US 7142694), "
+                      "더 크고 낮은 상자를 휠체어 사용자로 고르는 WeHelp(arXiv 2409.12159); 조사 84 A1(크기를 감안한 높이), "
+                      "tools/calibrate_scene.py")
 
 
 def _p(default, source: str, unit: str = ""):
@@ -148,6 +155,18 @@ class PilotParams:
               f"빠짐, 줄이 적음)만 머리 탐지기를 켜고 이 값이 있으면 머리 상자로 판정. {SCENE_METHOD}. 값이 없거나 머리 "
               f"탐지기가 없으면 얼굴 높이로만 판정",
         "head-box centre y (0 = top, 1 = bottom)")
+    seated_head_size_k: float | None = _p(
+        None, f"{UNDECIDED}. 카메라마다 다름: 앉은 높이의 머리 상자 길을 크기를 감안한 높이로 읽는 기울기. 창 안 자리 잡은 주 "
+              f"사용자(main_user_settled)의 머리 상자 세로 가운데 중앙값 - 이 값 × ln(머리 상자 높이) 중앙값을 "
+              f"seated_head_adj_min과 견줌. 값 = 서서 쓰는 녹화의 창 중앙값 SD 비(세로 가운데 SD ÷ ln 높이 SD: 두 값을 "
+              f"같은 무게의 표준점수로 더한 것)이고, 서서 쓰는 녹화 안(녹화마다 평균을 뺀 줄)에서 ln 높이에 대한 세로 "
+              f"가운데의 기울기가 0 이하이면 0(큰 머리가 더 낮게 찍히지 않는 카메라: 높이만 읽음). {SEATED_SIZE_METHOD}. "
+              f"seated_head_adj_min과 함께 있을 때만 켜지고, 켜지면 seated_head_cy_min 대신 씀. 값이 없으면 꺼짐",
+        "head-box centre y per ln(head height)")
+    seated_head_adj_min: float | None = _p(
+        None, f"{UNDECIDED}. 카메라마다 다름: 앉은 높이의 크기 감안 머리 상자 길의 경계(seated_head_size_k 참고). 자리 잡은 "
+              f"줄의 창 중앙값 점수가 이 값보다 크면 참. {SCENE_METHOD}(자리 잡은 줄의 창 점수에서). 값이 없으면 꺼짐",
+        "head-box centre y - k ln(height)")
     head_down_pitch_min: float | None = _p(
         None, f"{UNDECIDED}. 카메라마다 다름: 얼굴 접근(face_approach)에서 고개 숙임을 빼는 경계. 창 안 주 사용자 "
               f"dpitch_user_deg(같은 주 사용자의 첫 얼굴 대비 고개 숙임, + = 아래: 부호는 features.head_angles_deg의 pitch, "
@@ -280,6 +299,13 @@ class PilotParams:
             elif f.name == "aid_rule":
                 if value not in AID_RULES:
                     raise ValueError(f"PilotParams.aid_rule must be one of {AID_RULES}, got {value!r}")
+            elif f.name in SEATED_SIZE:
+                if value is not None and (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                                          or not math.isfinite(value)):
+                    raise ValueError(f"PilotParams.{f.name} must be None (off) or a finite number, got {value!r}")
+                if f.name == "seated_head_size_k" and value is not None and value < 0:
+                    raise ValueError(f"PilotParams.seated_head_size_k is 0 or a positive weight of the head size, "
+                                     f"got {value!r}")
             elif f.name in (ROLE_BOUNDARIES + SCENE_BOUNDARIES + AID_BOUNDARIES + AID_HEAD_BOUNDARIES
                             + STITCH_BOUNDARIES + HAND_BOUNDARIES):
                 if value is not None and (isinstance(value, bool) or not isinstance(value, numbers.Real)
