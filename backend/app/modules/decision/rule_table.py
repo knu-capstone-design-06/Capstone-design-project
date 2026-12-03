@@ -162,9 +162,8 @@ CHOICE_CRITERIA = {   # the 3-1 choice
             "them",
     DEFER: "Show nothing now and do not ask about bigger buttons while people wait behind the user; fits when near "
            "misses on the same button are few and the user keeps looking back at the people waiting",
-    DELAY: "Encourage the user with one line that there is no need to hurry, without a popup; fits when the user keeps "
-           "looking back at the people waiting and presses quickly or misses while hurrying, so calming the pace helps "
-           "more than counting the steps left",
+    DELAY: "Encourage the user with one line that there is no need to hurry, without a popup; fits when the user presses "
+           "quickly or misses while hurrying, so calming the pace helps more than counting the steps left",
 }
 
 # Execution fields (JP 2-5 decision_meta): notices carry the progress line and a text id; the 4-2 highlight targets
@@ -573,7 +572,7 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
     decision is being withdrawn. Each candidate row is checked with the same transition rule decide() applies
     (_transition(held, row, inp.t)); a row the table would answer with keep is left out, so a row that cannot displace
     the held decision (e.g. 4-2 against an open ask) is never offered. Nothing when no row is left. The 3-1 row's
-    options (notice, defer) are listed as separate choices.
+    options (the notice, the encouragement line under JEV_CHOICE_APPLY, the defer) are listed as separate choices.
     """
     if not inp.measurable:
         return []

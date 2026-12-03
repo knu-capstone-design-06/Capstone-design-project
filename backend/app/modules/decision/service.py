@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 
 from app.infrastructure.external.jev_client import JevClient
 from app.infrastructure.external.jev_schemas import ChoiceAnswer, JevRequest, NoulAnswer, ScoreAnswer
-from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, ScoreStage, StageInput
+from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, ScoreStage, StageInput, SupportChoiceStage
 from app.modules.decision.repository import DecisionRepository
 from app.modules.decision.rule_table import apply, choose, decide, react, tick
 from app.modules.decision.schemas import (
@@ -248,9 +248,14 @@ class DecisionService:
             logger.warning("JEV_CHOICE_APPLY needs a Jev client and the state_scores stage: the 3-1 choice stays the rule's")
         if self._choice_apply:
             self._params = dataclasses.replace(params, jev_choice_on=True)
+            # The support-choice stage reads the table's candidates with these parameters too (build_stages makes it
+            # with PILOT_PARAMS), so with state_scores,support_choice both stages see the same 3-1 options.
+            self._stages = tuple(SupportChoiceStage(self._params) if isinstance(stage, SupportChoiceStage) else stage
+                                 for stage in self._stages)
         # The 3-1 choice held for Jev is kept per session in the repository (hold_choice), so it expires with the
-        # session: {"decision_id", "options" (default first), "choice" (Jev's valid answer once it came), and from the
-        # session's next placed window on "support" and "decided_by"}. Opened by observe(), dropped by _resolve_choice.
+        # session: {"decision_id", "options" (default first), "choice" and "confidence" (Jev's valid answer once it
+        # came), and from the session's next placed window on "support" and "decided_by"}. Opened by observe(), dropped
+        # by _resolve_choice.
         self._chosen: dict[str, dict] = {}   # what the opening did, for the record of the window that did it
 
     @property
@@ -295,7 +300,9 @@ class DecisionService:
         chosen = choose(state, held["decision_id"], support, inp, by)
         if chosen is not state:                  # still held (a 3-2 wait on the phone path may have replaced it)
             self._repository.save_state(session_id, chosen)
-            self._chosen[session_id] = {"decision_id": held["decision_id"], "support": support, "decided_by": by}
+            # confidence: Jev's for its choice; None for the rule table's default (no valid answer by the deadline)
+            self._chosen[session_id] = {"decision_id": held["decision_id"], "support": support, "decided_by": by,
+                                        "confidence": held.get("confidence")}
 
     def react(self, session_id: str, reaction: str, decision_id: str | None = None, support: str | None = None) -> bool:
         """The order screen's answer to an ask (sessions/service, under DECISION_SEND_SUPPORT): rule_table.react on the
@@ -612,6 +619,7 @@ class DecisionService:
             self.stage_names, why, self._jev.model if self._jev else None, timed_out, epoch=epoch, ai=ai,
             ai_model_version=ai_model_version, received_at=received_at or self._wall(),
             vision_window=paired_record(vision), send_support=send_support, window_start=window.window_start,
+            jev_choice_apply=self._choice_apply,
         )
         self._repository.add_window(record)
         if why == "asked":
@@ -717,7 +725,7 @@ class DecisionService:
         answer = asked.get("queue_support")
         if (held is not None and "support" not in held and held["decision_id"] == decision.decision_id
                 and isinstance(answer, ChoiceAnswer) and answer.choice in held["options"]):
-            held["choice"] = answer.choice
+            held["choice"], held["confidence"] = answer.choice, answer.confidence
 
     async def drain(self) -> None:
         """Wait for background Jev calls (tests, shutdown)."""

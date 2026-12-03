@@ -97,9 +97,27 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(held.decision["awaiting_jev"], True)
                 self.assertEqual((following.transition, following.support, following.decided_by), ("keep", choice, "jev"))
                 self.assertEqual(following.decision_id, "d0001")
-                self.assertEqual(opened.decision["jev_choice"], {"decision_id": "d0001", "support": choice, "decided_by": "jev"})
+                self.assertEqual(opened.decision["jev_choice"],
+                                 {"decision_id": "d0001", "support": choice, "decided_by": "jev", "confidence": 0.9})
                 self.assertEqual(self.repository.state("s1").held.support, choice, "the tag is gone: the choice still opens")
                 self.assertIn(DELAY, self.bodies[0]["questions"]["queue_support"]["criteria"])
+                self.assertEqual((held.jev_choice_apply, opened.jev_choice_apply), (True, True))
+
+    async def test_the_support_choice_stage_offers_the_same_3_1_options_as_the_first_stage(self):
+        # Backend review of #112 (suggestion): with state_scores,support_choice the second stage builds its candidates
+        # with the service's parameters, so the encouragement line is a candidate there too while the switch acts.
+        for choice_apply in (True, False):
+            with self.subTest(choice_apply=choice_apply):
+                service = self.service(lambda request: httpx.Response(200, json=jev_answer(DELAY)),
+                                       choice_apply=choice_apply, stages=(ScoreStage(), SupportChoiceStage()))
+                self.observe(service, 2)
+                await service.drain()
+                first, second = self.bodies
+                offered = list(second["questions"]["support_choice"]["criteria"])
+                self.assertEqual(offered, [NOTICE, DELAY, "none"] if choice_apply else [NOTICE, "none"])
+                if choice_apply:
+                    self.assertEqual(list(first["questions"]["queue_support"]["criteria"]), offered[:-1],
+                                     "both stages offer the same 3-1 options")
 
     async def test_a_choice_withdrawn_for_a_grown_cart_does_not_come_back_under_the_other_name(self):
         # The notice and the encouragement line are one sentence on the order screen: once the cart grew, neither
@@ -229,7 +247,8 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(service.awaiting("s1"))
         _, skipped, opened = self.repository.windows("s1")
         self.assertNotIn("jev_choice", skipped.decision)
-        self.assertEqual(opened.decision["jev_choice"], {"decision_id": "d0001", "support": DELAY, "decided_by": "jev"})
+        self.assertEqual(opened.decision["jev_choice"], {"decision_id": "d0001", "support": DELAY, "decided_by": "jev",
+                                                        "confidence": 0.9})
         self.assertEqual(self.repository.state("s1").held.shown_t, opened.t, "shown from the window that showed it")
 
     async def test_the_answer_deadline_stays_the_next_window_when_that_window_is_not_measurable(self):
@@ -343,6 +362,7 @@ class ChoiceServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((following.transition, following.support, following.decided_by),
                                  ("replace", BIG, "rule_placeholder"))
                 self.assertTrue(all(set(r.decision) == RECORD_KEYS for r in records), "the records keep today's keys")
+                self.assertTrue(all(r.jev_choice_apply is False for r in records), "and say the choice is not applied")
         service = DecisionService(DecisionRepository(), PILOT_PARAMS, None, choice_apply=True)
         self.assertFalse(service._params.jev_choice_on, "no client: the switch does not act")
 
@@ -372,6 +392,12 @@ class ChoiceFeaturesTests(FeaturesAppCase):
         response, record = self.features(start_s, end_s, **touch)
         self.client.portal.call(self.client.app.state.decision_service.drain)
         return response.json()["support"], record
+
+    def test_the_record_keeps_whether_the_choice_is_applied(self):
+        # Review of #112 (versions): the switch acts only with DECISION_SEND_SUPPORT; every record says whether it did.
+        _, record = self.drained(0, 2)
+        self.assertEqual((record.jev_choice_apply, record.send_support),
+                         (self.choice_apply and self.send_support, self.send_support))
 
     def test_the_encouragement_jev_chose_answers_its_name_message_and_decided_by_jev(self):
         self.drained(0, 2)
@@ -431,7 +457,8 @@ class ChoiceFeaturesTests(FeaturesAppCase):
                                           "name": shown, "decision_id": "d0001", "steps_left": 2,
                                           "target_id": "cart_progress", "message_id": message})
                 self.assertEqual((second.decision["transition"], second.decision["jev_choice"]),
-                                 ("keep", {"decision_id": "d0001", "support": shown, "decided_by": by}))
+                                 ("keep", {"decision_id": "d0001", "support": shown, "decided_by": by,
+                                            "confidence": 0.9 if choice is not None else None}))
                 self.assertEqual((second.inputs["fixes_recent"], second.inputs["gaze"]), (2, True), "the 4-1 cues hold")
                 self.assertEqual((asked["name"], asked["preset"], asked["requires_confirmation"], asked["decision_id"]),
                                  (BIG, "large_button", True, "d0002"))

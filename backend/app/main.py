@@ -86,7 +86,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.ordering_repository = OrderingRepository()
                 session_repository = SessionRepository()
             # Jev answers decisions in shadow mode; nothing reaches the screen until thresholds
-            # are agreed (docs/Jev-Integration.md). No key: the rule table still runs, Jev is not asked.
+            # are agreed (docs/Jev-Integration.md), except the 3-1 choice under JEV_CHOICE_APPLY.
+            # No key: the rule table still runs, Jev is not asked.
             app.state.jev_client = None
             if settings.jev_api_key is not None:
                 jev_http = await stack.enter_async_context(create_jev_http(
