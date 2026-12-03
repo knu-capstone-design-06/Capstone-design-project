@@ -9,7 +9,6 @@ import type { HintKind } from './copy.ts';
 import { createSampleOrderApi } from './sampleOrderApi.ts';
 import { useTouchLog } from './useTouchLog.ts';
 import { captureTouchLogObservation } from './touchLogObservation.ts';
-import { TouchLogPanel } from './TouchLogPanel.tsx';
 import { VoiceButton, VoicePanel, voiceAutoOffNotice, voiceCheckedCopy } from './VoiceModeToggle.tsx';
 import { ReadAloudControls } from './ReadAloudControls.tsx';
 import { createReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
@@ -162,7 +161,7 @@ export function OrderPage() {
   useEffect(() => {
     const root = touchLog.root.current;
     if (pageArmed || !root) return;
-    // 창(window)의 잡는 단계에서 막아, 주문 화면 안의 누름이 어떤 처리기에도 닿지 않게 합니다(개발용 터치 로그 창은 주문 화면 밖이라 그대로).
+    // 창(window)의 잡는 단계에서 막아, 주문 화면 안의 누름이 어떤 처리기에도 닿지 않게 합니다(주문 화면 밖의 누름은 그대로).
     const block = (event: MouseEvent) => {
       if (!(event.target instanceof Node) || !root.contains(event.target)) return;
       event.preventDefault(); event.stopPropagation(); setStartLifts(count => count + 1);
@@ -745,5 +744,5 @@ export function OrderPage() {
         <button data-log-target="order-restart-confirm" data-armed={restartArmed} disabled={busy || state.status === 'uncertain'} onClick={() => { if (restartArmed) { answerRestart(); restartVoice.current = false; restartCartCheck.current = false; setRestartOpen(false); setStartShown(startScreenEnabled); void startNewOrder(true); } else setRestartOpens(count => count + 1); }}>{words.confirm}</button></div>
     </dialog>
     <StartScreen ref={startDialog} onStart={liftStart} />
-  </div><TouchLogPanel /><SupportStatusLine status={supportDecision.status} /></>;
+  </div><SupportStatusLine status={supportDecision.status} /></>;
 }
