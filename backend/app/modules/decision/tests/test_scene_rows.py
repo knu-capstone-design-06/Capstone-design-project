@@ -574,6 +574,32 @@ class RecentSignalsTests(unittest.TestCase):
                          {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None},
                          "no block in this window (the switch off)")
 
+    def sums(self, t, missing=(), first=1):
+        """The sums of the 1 s window (t - 1, t] after the session's 1 s windows ending first .. t - 1, each with a fix,
+        a zoom attempt, a miss and a back, all with their starts; the windows ending in `missing` did not come."""
+        earlier = [(float(end), self.counts(1, 1, 1, 1), float(end - 1)) for end in range(first, t) if end not in missing]
+        return recent_signals(self.counts(1, 1, 1, 1), earlier, float(t), P.touch_span_s, float(t - 1))
+
+    def test_a_missing_window_makes_every_sum_unknown_while_it_lies_in_the_span(self):
+        # The AI owner's review of #107 (minor 5): a window that did not come is not counted as zero.
+        unknown = {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None}
+        self.assertEqual(self.sums(8, missing={6}), unknown, "(5, 6] is missing inside (3, 8)")
+        self.assertEqual([self.sums(t, missing={6})["backs_recent"] for t in (5, 7, 8, 9, 10, 11)],
+                         [5, None, None, None, None, 5], "whole again once the window ending 6 s is out of (t - 5, t)")
+        self.assertEqual(self.sums(10, missing={4}), {"fixes_recent": 5, "zoom_attempt": True, "misses_recent": 5,
+                                                      "backs_recent": 5}, "a gap that ends before the span: whole")
+
+    def test_the_sessions_first_windows_have_nothing_missing_before_them(self):
+        self.assertEqual(self.sums(3)["backs_recent"], 3, "the windows ending 1 s and 2 s, and this one")
+        self.assertEqual(self.sums(14, first=11)["backs_recent"], 4, "a session whose first window ends at 11 s")
+
+    def test_a_window_without_its_start_is_not_checked(self):
+        earlier = [(float(end), self.counts(1, backs=1)) for end in (7, 9)]            # records made without window_start
+        self.assertEqual(recent_signals(self.counts(1, backs=1), earlier, 10.0, P.touch_span_s, 9.0)["backs_recent"], 3,
+                         "(7, 8] did not come, but the window ending 9 s has no start to tell it: summed as before")
+        self.assertEqual(recent_signals(self.counts(1, backs=1), [(7.0, self.counts(1, backs=1), 6.0)], 10.0,
+                                        P.touch_span_s)["backs_recent"], 2, "this window's start not given")
+
 
 def changed_state(*ids):
     """A session that has had its first press and holds unused new-customer events (engine event ids; A by default)."""

@@ -921,6 +921,19 @@ class BackSpanOnTests(SwitchOn, SceneCase):
         self.assertEqual((record.inputs["backs_recent"], response.json()["support"]), (0, PLACEHOLDER_SUPPORT),
                          "the back's window ended 6 s before: out of the span")
 
+    def test_a_missing_or_late_window_makes_the_sums_unknown_while_it_lies_in_the_span(self):
+        # The AI owner's review of #107 (minor 5): the window (1, 2] does not come in time; when it comes late it is
+        # recorded only and its counts are not used, so its stretch stays missing until it leaves the span.
+        _, first = self.window(0, 1, backs=1)
+        _, gapped = self.window(2, 3)
+        _, late = self.window(1, 2)
+        later = [self.window(start, start + 1)[1] for start in range(3, 7)]
+        self.assertEqual((first.inputs["backs_recent"], first.inputs["misses_recent"]), (1, 0), "the session's first")
+        self.assertEqual((gapped.inputs["backs_recent"], gapped.inputs["misses_recent"]), (None, None))
+        self.assertEqual(late.jev, STALE)
+        self.assertEqual([record.inputs["backs_recent"] for record in later], [None, None, None, 0],
+                         "whole again at 7 s: the missing (1, 2] ends before (2, 7)")
+
     def test_the_press_evidence_and_the_history_read_each_windows_own_back(self):
         _, first = self.window(0, 1, taps=0, backs=1)
         _, second = self.window(1, 2, taps=0)

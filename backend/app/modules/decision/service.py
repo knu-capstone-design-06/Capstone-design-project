@@ -87,19 +87,34 @@ def change_events(scene_tags: Sequence[SceneTag]) -> list[str]:
     return ids
 
 
-def recent_signals(own: dict, earlier: Sequence[tuple[float, dict]], t: float, span_s: float) -> dict:
+def recent_signals(own: dict, earlier: Sequence[tuple], t: float, span_s: float, start: float | None = None) -> dict:
     """fixes_recent (4-1), zoom_attempt (2-1), misses_recent and backs_recent (4-2) of the window ending at t: its own
     counts (own: fixes_segment, zoom_attempts_segment from the scene signals; misses_segment, backs_segment from the
-    contract's touch counts) summed with those of the earlier windows' input lines ((end, inputs) in `earlier`) that
-    ended in (t - span_s, t), span_s = touch_span_s (window-granular: a /features window counts whole when its end lies
-    in the span; with the order screen's 1 s windows that is this window and the four before it, about (t - 5, t]). A
-    sum is None when this window or any of those lacks the count (no block, a malformed one, or null). zoom_attempt is
-    true for a sum of one or more."""
-    span = [inputs for end, inputs in earlier if t - span_s < end < t]
+    contract's touch counts) summed with those of the earlier windows' input lines (`earlier`: (end, inputs) or (end,
+    inputs, start), times in epoch seconds) that ended in (t - span_s, t), span_s = touch_span_s (window-granular: a
+    /features window counts whole when its end lies in the span; with the order screen's 1 s windows that is this
+    window and the four before it, about (t - 5, t]). A sum is None when this window or any of those lacks the count
+    (no block, a malformed one, or null), and all four are None when a window that would count is missing: a missing
+    window is not counted as zero (docs/Touch-Interaction-Contract-Proposal.md 6, no zero filling). Missing means that
+    a counted window (this one included, its start given as `start`) does not start where the counted window before it
+    ended, or that the oldest counted window does not start where the session's last earlier window ended while that
+    gap reaches into the span. A window the caller leaves out (one recorded only, late) is missing in the same way. The
+    session's first windows have no earlier window, so nothing is missing before them. A window whose start is not
+    known (None, or a 2-tuple: a record made without window_start) cannot be checked against the one before it, and
+    that pair counts as joined. Times compare as the same instants (exact equality). zoom_attempt is true for a sum of
+    one or more."""
+    windows = sorted(((item[0], item[1], item[2] if len(item) > 2 else None) for item in earlier), key=lambda w: w[0])
+    span = [w for w in windows if t - span_s < w[0] < t]
+    counted = span + [(t, own, start)]
+    joined = all(later[2] is None or later[2] == before[0] for before, later in zip(counted, counted[1:]))
+    previous = [w for w in windows if w[0] <= t - span_s]
+    oldest_start = counted[0][2]
+    if previous and oldest_start is not None and oldest_start != previous[-1][0] and oldest_start > t - span_s:
+        joined = False                       # a window ending inside the span is missing before the oldest counted one
 
     def total(key: str) -> int | None:
-        counts = [own.get(key), *(inputs.get(key) for inputs in span)]
-        return None if any(count is None for count in counts) else sum(counts)
+        counts = [own.get(key), *(inputs.get(key) for _, inputs, _ in span)]
+        return None if not joined or any(count is None for count in counts) else sum(counts)
 
     zooms = total("zoom_attempts_segment")
     return {"fixes_recent": total("fixes_segment"), "zoom_attempt": None if zooms is None else zooms >= 1,
@@ -381,12 +396,16 @@ class DecisionService:
         crossed = {id(w) for w, after in zip(recorded, [w.epoch for w in recorded[1:]] + [epoch]) if after > w.epoch}
         windows = [w for w in recorded if w.jev != STALE or id(w) in crossed]
         judged = [w for w in windows if w.epoch < epoch] + [w for w in windows if w.epoch == epoch and w.t <= t]
-        # The span sums read the judged windows of this epoch only: their times are on this one timeline. The contract's
-        # misses and backs of this window go with its scene-signal counts.
+        # The span sums read the judged windows of this epoch only: their times are on this one timeline (an epoch's
+        # first windows, like a session's, have nothing earlier to join). A window recorded only (STALE) is left out,
+        # so its stretch counts as missing. The contract's misses and backs of this window go with its scene-signal
+        # counts; each window's start is checked against the end of the one before it (recent_signals).
         touch = window.touch
         own = {**extra, "misses_segment": touch.miss_tap_count, "backs_segment": touch.back_count}
         extra = {**extra, **recent_signals(
-            own, [(w.t, w.inputs) for w in judged if w.epoch == epoch and w.jev != STALE], t, self._params.touch_span_s)}
+            own, [(w.t, w.inputs, w.window_start.timestamp() if w.window_start is not None else None)
+                  for w in judged if w.epoch == epoch and w.jev != STALE], t, self._params.touch_span_s,
+            window.window_start.timestamp())}
         seen = [i for i, w in enumerate(judged) if w.jev != STALE and w.inputs.get("measurable")
                 and w.inputs.get("screen") in SCREEN_FLOW]
         if not seen:
@@ -420,7 +439,9 @@ class DecisionService:
         off) is recorded only as well: judged, it would lapse an open ask at once or send the session back.
         Only when the next window follows that one, two in a row on another timeline, has the frontend clock
         really moved: a new epoch starts, the times the session holds move with the clock, and that window is
-        judged. One wrong time beyond CLOCK_JUMP_S in the middle of a session costs that window and no other.
+        judged. One wrong time beyond CLOCK_JUMP_S in the middle of a session costs that window's judgment and no
+        other's; the span sums of the windows after it are unknown while its stretch lies in the span
+        (recent_signals).
         When the session's very first window is the wrong one it is judged (there is nothing to compare it
         with), the next window is the one recorded only, and the one after it starts a new epoch.
 

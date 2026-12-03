@@ -129,7 +129,8 @@ class WindowInput:
     steps_left: int | None = None          # screens left before the order ends; None = unknown
     gaze: bool | None = None               # facing the screen at the window end; None = the camera cannot tell
     # misses_recent, backs_recent: this window's own counts (misses_segment, backs_segment) summed with those of the
-    # session's windows that ended in the recent span, as fixes_recent (service.recent_signals)
+    # session's windows that ended in the recent span, as fixes_recent (service.recent_signals); like the other two
+    # span sums, None while a window missing from the session's windows lies in the span
     misses_recent: int | None = None       # presses outside every button in the recent span
     fixes_recent: int | None = None        # near misses fixed at once in the recent span
     backs_recent: int | None = None        # backs (review -> menu) in the recent span
@@ -350,6 +351,9 @@ class SessionState:
 #   the row can open again with a new id under the new target's own condition; in v2 it was kept and answered the new
 #   target under its old id. Once a 4-2 a back opened was withdrawn so, the back does not open 4-2 again in that
 #   screen visit (SessionState.back_highlight_scope); the pause path stays.
+# - the input line's four span sums (fixes_recent, zoom_attempt, misses_recent, backs_recent) are None, in both modes,
+#   while a window missing from the session's windows lies in the span (a start that is not the previous window's
+#   end, or a window recorded only), instead of counting it as zero (service.recent_signals).
 RULES_VERSION = "rule_table_v3"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
