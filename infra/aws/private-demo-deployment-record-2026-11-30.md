@@ -17,7 +17,13 @@
 | 음성 주문 | `OPENAI_API_KEY` 설정, 모델 `gpt-4o-mini`, `VOICE_EXECUTE_TOOLS=true` |
 | Jev | `JEV_STAGES=off`. 관련 PR 병합 후 시연 설정과 함께 검증 예정 |
 
-백엔드 직접 확인 포트 `8000`은 EC2 루프백에만 바인딩했고, AI 엔진의 `8001`은 Compose 내부 네트워크에서 사용한다. 서버의 환경변수는 Git 저장소 밖의 `/opt/capstone-demo/demo.env`에서 관리한다. 시연 PC 접속 절차는 [비공개 배포 절차](private-demo-deployment.md#3-배포-및-ssm-접속)를 따른다.
+백엔드 직접 확인 포트 `8000`은 EC2 루프백에만 바인딩했고, AI 엔진의 `8001`은 Compose 내부 네트워크에서 사용한다. 시연 PC 접속 절차는 [비공개 배포 절차](private-demo-deployment.md#3-배포-및-ssm-접속)를 따른다.
+
+### 환경 설정과 복귀
+
+[기준 배포 절차 2장](private-demo-deployment.md#2-실행할-버전과-환경-준비)은 환경 파일을 `$HOME/capstone-demo/env/<릴리스 SHA>/<설정 이름>.env`에 보관한다. 이번 호스트는 Git 저장소 밖의 `/opt/capstone-demo/demo.env` 한 개를 모든 릴리스에서 참조했다. 마지막 검증 설정은 이 기록에서 **`db-voice`**로 부른다. Supabase 저장과 OpenAI 음성 도구 실행을 켰고 Jev 단계는 `off`였다. `db-voice`는 설정 조합 이름이며 당시 파일명은 `demo.env`였다.
+
+음성을 켤 때 부팅 서비스가 참조하는 같은 `demo.env`를 갱신했다. 이에 따라 터치 주문 검증 때의 활성 설정은 음성 설정이 켜진 상태로 바뀌었다. 터치 전용 환경 파일을 별도 사본으로 보관했는지는 배포 기록에서 확인되지 않았다. 이 호스트에서 릴리스 SHA만 되돌려도 환경 파일은 그대로이므로, 이전 설정까지 복귀하려면 해당 설정을 별도 사본 또는 팀 비밀 저장소에서 준비한다. [기준 배포 절차 5장](private-demo-deployment.md#5-이전-버전으로-복귀)으로 복귀할 때는 이 설정을 해당 릴리스의 `db-voice.env`로 준비하고 설정 이름에 `db-voice`를 입력한다.
 
 ## 검증 결과
 
