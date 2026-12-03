@@ -29,9 +29,11 @@ From ai-engine/:
   every segment_s on the runner's own cadence, as before. Once a session is known, a segment waits until the touch
   windows of that session cover it without a gap, from its start (the session's start, when later) to its end
   (TouchState.touch_until: the windows follow one another on the order screen's clock, as sent), so its 'no touch'
-  cues read complete touch; a touch window of the order screen's own length (1 s since 2026-11-26) thus releases the
-  one segment that ends inside it, at the first frame after the touch window came, and after a late touch window one
-  window releases several at once. A later window that arrives before an earlier one does not release the segment of
+  cues read complete touch. Each touch window is read by its own start and end times (the order
+  screen's window length, interactionFeatures.ts FEATURE_WINDOW_MS: 2 s on main, 1 s with #107); a 1-s
+  touch window thus releases the one segment that ends inside it, at the first frame after the touch
+  window came, a 2-s one the two segments it covers, and after a late touch window one window releases
+  several at once. A later window that arrives before an earlier one does not release the segment of
   the earlier stretch: that segment waits for the earlier window, and so does every later segment, ready or not
   (segments are evaluated in time order), so an earlier window that arrives late is read. Inside a session the wait
   has the existing bound only: a segment still waiting when its own start is about to leave the kept history (the

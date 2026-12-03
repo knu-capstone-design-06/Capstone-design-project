@@ -364,8 +364,8 @@ class PlaceTouchTests(unittest.TestCase):
         self.assertEqual((got[4.0], got[3.0]), ((2, 0), (None, 0)))   # no miss anywhere: misses are 0
 
     def test_one_second_reports_put_each_count_on_their_last_row(self):
-        """Reports of 1 s (the order screen's window since 2026-11-26): each count sits on the last row of its own
-        report, the other rows of a report with a press stay blank."""
+        """Reports of 1 s (the order screen's window: 2 s on main, 1 s with #107): each count sits on the last row of
+        its own report, the other rows of a report with a press stay blank."""
         got = self.place([self.R(0.0, 1.0, 0, 0, 0, None), self.R(1.0, 2.0, 1, 0, 0, None),
                           self.R(2.0, 3.0, 2, 1, 0, None), self.R(3.0, 4.0, 0, 0, 0, None)])
         self.assertEqual((got[2.0], got[3.0]), ((1, 0), (2, 1)))
@@ -1505,8 +1505,8 @@ class TouchPacedEvaluationTests(unittest.TestCase):
         self.assertEqual(e[5.0], ("touch", 5.0, "b"))
 
     def test_one_second_touch_windows_release_one_segment_each(self):
-        """The order screen's window of 1 s (since 2026-11-26), one per second, each sent when it ends: each releases
-        the one segment that ends inside it, at the frame after it came, and is settled at that frame."""
+        """The order screen's window of 1 s (with #107; 2 s on main), one per second, each sent when it ends:
+        each releases the one segment that ends inside it, at the frame after it came, and is settled at that frame."""
         at = {1: [window_body(-1.0, 0.0, session_id="s1")]}
         at.update({10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 6)})
         seen = []

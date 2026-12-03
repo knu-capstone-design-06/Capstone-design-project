@@ -70,9 +70,9 @@ their shared boundary in neither window or in both (blank touch counts). A wall-
 by hand, or stepped by time sync) is not followed: every later window is placed off by the step (a known limit,
 vision README).
 
-Touch. The reported counts (the order screen's window, frontend interactionFeatures.ts FEATURE_WINDOW_MS, 1 s since
-2026-11-26; the entry reads each window's own times) are the only touch input; every reported window is kept as long
-as the rows. They reach the chain in two ways:
+Touch. The reported counts (the order screen's window, frontend interactionFeatures.ts FEATURE_WINDOW_MS:
+2 s on main, 1 s with #107; the entry reads each window by its own start and end times) are the only
+touch input; every reported window is kept as long as the rows. They reach the chain in two ways:
 - the press anchor of the face-size reference (columns.FaceSizeRef, '첫 누름'): a window with tap_count > 0 says its
   session had a press by its end, so from the next frame on that session's reference collects with the press anchor;
   before the session's first reported press nothing is collected, as in a replay with a touch log. A press stays with
@@ -217,9 +217,8 @@ class TouchState:
         run of its reported windows that holds the times just after `after`; None when none does (a window not
         received yet, or none of the session). A run is a chain of windows each starting at or before the latest end
         before it on the order screen's clock, as sent (Report.w0, w1): there one window's end and the next one's
-        start are the same instant, while the camera-axis mapping of two requests, each with the offset of its own
-        latest frame, can set them slightly apart. Only the session's own windows count: another session's windows
-        say nothing about this one's touch."""
+        start are the same instant; comparing the sent times keeps the check independent of the camera-axis mapping.
+        Only the session's own windows count: another session's windows say nothing about this one's touch."""
         run = None                                   # [t0, t1, sent end] of the run being followed
         for r in sorted((r for r in self.reports if r.session == session), key=_sent):
             w0, w1 = _sent(r)
