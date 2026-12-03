@@ -2,7 +2,7 @@
 
 - 작성일: 2026-11-02
 - 범위는 프론트의 로컬 기록, 파일럿 집계, 선택적 전송과 백엔드의 수신 경계다.
-- [프론트엔드 ↔ 백엔드 OpenAPI 0.5.0](../contract/frontend-backend.openapi.yaml)은 `touch.interaction`의 수신 형식을 정의한다. 판단에 사용할 필드·계산 기준·운영 정책은 후속 합의 항목이다.
+- [프론트엔드 ↔ 백엔드 OpenAPI 0.6.0](../contract/frontend-backend.openapi.yaml)은 `touch.interaction`의 수신 형식을 정의한다. 판단에 사용할 필드·계산 기준·운영 정책은 후속 합의 항목이다.
 - 수신 형식은 `touch-interaction-pilot-v1`이다. 기존 5개 필드와 선택형 `touch.interaction`을 같은 요청에 넣는다. 확장 전송의 기본 설정은 꺼짐이다.
 - 기존 논의: [터치 로그 검토](Touch-Log-Review.md), [세션·이벤트 정책 제안](Session-Event-Voice-Policy-Proposal.md).
 
@@ -16,7 +16,7 @@
     └─ 기존 터치 지표 5개 → ai-engine /v1/analyze → 기존 분석 응답
 ```
 
-프론트는 백엔드의 `/features`로 창을 보내고, 외부 Jev 호출은 백엔드가 맡는다. OpenAPI 0.5.0에서 백엔드는 `touch.interaction`의 생략과 `null`을 허용한다. 확장 객체를 받으면 버전과 필드를 검증한 뒤 원래 창을 판단 계층의 `observe()`로 전달한다. 규칙표 평가와 창 기록, Jev 질문 구성은 기존 입력을 사용한다. 내부 `/v1/analyze`의 터치 입력도 기존 지표 5개로 구성한다.
+프론트는 백엔드의 `/features`로 창을 보내고, 외부 Jev 호출은 백엔드가 맡는다. OpenAPI 0.5.0부터 백엔드는 `touch.interaction`의 생략과 `null`을 허용한다. 확장 객체를 받으면 버전과 필드를 검증한 뒤 원래 창을 판단 계층의 `observe()`로 전달한다. 시연 스위치(`DECISION_SEND_SUPPORT`)를 끈 서버에서는 규칙표 평가와 창 기록, Jev 질문 구성이 기존 입력을 사용한다. 스위치를 켜면 규칙표가 확장 값도 읽는다(backend README '시연 스위치'). 내부 `/v1/analyze`의 터치 입력도 기존 지표 5개로 구성한다.
 
 이전 백엔드는 `200`을 반환하면서 확장값을 버릴 수 있다. 확장 전송을 켜기 전 [수신 모델과 응답 검증 절차](Touch-Interaction-Contract-Proposal.md)를 따른다.
 
