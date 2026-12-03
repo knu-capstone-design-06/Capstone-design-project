@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.common.config.settings import Settings
 from app.infrastructure.external.openai_client import OpenAiClient
 from app.main import create_app
-from app.modules.voice.speech import RATE_LIMIT, RATE_WINDOW_S, VoiceSpeechService
+from app.modules.voice.speech import GLOBAL_LIMIT, RATE_LIMIT, RATE_WINDOW_S, VoiceSpeechService
 
 AUDIO = b"ID3fake-mp3"
 
@@ -40,7 +40,7 @@ class SpeechApiTests(unittest.TestCase):
     def test_off_by_default_answers_speech_unavailable(self):
         response = self.speak({"text": "주문하시겠어요?"})
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json(), {"code": "speech_unavailable", "detail": "서버 음성 안내를 사용할 수 없습니다."})
+        self.assertEqual(response.json(), {"code": "speech_disabled", "detail": "서버 음성 안내가 꺼져 있습니다."})
 
     def test_returns_mp3_audio_of_the_trimmed_text(self):
         fake = FakeSpeechClient()
@@ -73,7 +73,8 @@ class SpeechApiTests(unittest.TestCase):
     def test_failed_synthesis_is_unavailable_and_not_cached(self):
         fake = FakeSpeechClient(audio=None)
         self.use(fake)
-        self.assertEqual(self.speak({"text": "다시 말씀해 주세요."}).status_code, 503)
+        failed = self.speak({"text": "다시 말씀해 주세요."})
+        self.assertEqual((failed.status_code, failed.json()["code"]), (503, "speech_unavailable"))
         fake.audio = AUDIO
         self.assertEqual(self.speak({"text": "다시 말씀해 주세요."}).status_code, 200)
         self.assertEqual(len(fake.calls), 2)
@@ -103,9 +104,36 @@ class SpeechServiceTests(unittest.TestCase):
         self.now += RATE_WINDOW_S
         self.assertEqual(self.run_sync("s1", "하나 더"), AUDIO)
 
-    def test_unavailable_without_a_client(self):
+    def test_disabled_without_a_client(self):
         service = VoiceSpeechService(lambda _: True, None, "m", "v", 8.0)
         self.assertFalse(service.available)
+        with self.assertRaises(Exception) as caught:
+            asyncio.run(service.synthesize("s1", "안녕하세요"))
+        self.assertEqual(caught.exception.code, "speech_disabled")
+
+    def test_all_sessions_share_one_overall_limit(self):
+        for i in range(GLOBAL_LIMIT):
+            self.run_sync(f"s{i}", f"문장 {i}")
+        with self.assertRaises(Exception) as caught:
+            self.run_sync("new-session", "새 세션도 막힘")
+        self.assertEqual(caught.exception.code, "rate_limited")
+
+    def test_session_check_runs_off_the_event_loop_and_outages_are_unavailable(self):
+        import threading
+        seen = []
+
+        def exists(_):
+            seen.append(threading.current_thread() is threading.main_thread())
+            return True
+
+        service = VoiceSpeechService(exists, self.fake, "m", "v", 8.0)
+        asyncio.run(service.synthesize("s1", "안녕하세요"))
+        self.assertEqual(seen, [False])
+
+        def broken(_):
+            raise OSError("database down")
+
+        service = VoiceSpeechService(broken, self.fake, "m", "v", 8.0)
         with self.assertRaises(Exception) as caught:
             asyncio.run(service.synthesize("s1", "안녕하세요"))
         self.assertEqual(caught.exception.code, "speech_unavailable")

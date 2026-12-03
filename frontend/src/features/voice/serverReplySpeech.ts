@@ -18,7 +18,7 @@ export type ServerReplySpeakerOptions = {
   fetchTimeoutMs?: number;
   /** 서버 음성 재생 전체의 상한입니다. */
   playTimeoutMs?: number;
-  /** 서버 음성이 꺼져 있다고(503) 답하면 이 시간 동안 바로 브라우저 음성을 씁니다. */
+  /** 서버 음성이 꺼져 있다고(503 speech_disabled) 답하면 이 시간 동안 바로 브라우저 음성을 씁니다. 일시 실패(speech_unavailable)는 다음 문장에서 다시 묻습니다. */
   offRetryMs?: number;
   now?: () => number;
 };
@@ -44,8 +44,8 @@ export function createServerReplySpeaker(options: ServerReplySpeakerOptions): Re
       const blob = await synthesize(text, AbortSignal.any([signal, timeout.signal]));
       return blob.size > 0 ? blob : null;
     } catch (error) {
-      const status = (error as { status?: unknown } | null)?.status;
-      if (status === 503) offUntil = now() + offRetryMs;
+      const code = ((error as { body?: unknown } | null)?.body as { code?: unknown } | null)?.code;
+      if (code === 'speech_disabled') offUntil = now() + offRetryMs;
       return null;
     } finally {
       clearTimeout(timer);
@@ -54,8 +54,14 @@ export function createServerReplySpeaker(options: ServerReplySpeakerOptions): Re
 
   function play(blob: Blob, signal: AbortSignal): Promise<boolean | null> {
     return new Promise(resolve => {
-      const url = objectUrls.create(blob);
-      const audio = createAudio(url);
+      let url: string;
+      let audio: ReturnType<typeof createAudio>;
+      try {
+        url = objectUrls.create(blob);
+      } catch { resolve(null); return; }
+      try {
+        audio = createAudio(url);
+      } catch { objectUrls.revoke(url); resolve(null); return; }
       let done = false;
       const finish = (result: boolean | null) => {
         if (done) return;

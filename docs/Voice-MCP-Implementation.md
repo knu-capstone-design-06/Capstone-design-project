@@ -286,12 +286,13 @@ frontend 음성 입력 (`frontend/src/features/voice/`, 화면 요소 없음)
 
 ## 서버 음성 안내 (2026-12-03)
 
-키오스크가 읽는 문장(서버 질문·실패 안내, 화면이 만든 묻기·주문번호 안내)은 backend가 OpenAI 음성 합성으로 만든 MP3로 읽습니다.
+음성 모드에서 키오스크가 읽는 서버 안내(질문·실패 안내의 `reply_text`)와 [마지막 안내 다시 듣기]는 backend가 OpenAI 음성 합성으로 만든 MP3로 읽습니다. `VoiceController`의 `replySpeaker`를 거치는 다른 문장도 같은 경로를 탑니다.
 
 - 경로: `POST /api/v1/sessions/{session_id}/voice/speech` `{ text }` → `audio/mpeg`(`contract/voice.openapi.yaml` 0.5.0). 프론트는 backend만 부르고, OpenAI 키는 backend에만 있습니다.
 - 켜기: backend `VOICE_SPEECH_ENABLED=true`와 `OPENAI_API_KEY`. 기본은 꺼짐이라 키만으로는 합성 비용이 들지 않습니다. 모델·목소리는 `OPENAI_TTS_MODEL`(기본 `gpt-4o-mini-tts`), `OPENAI_TTS_VOICE`(기본 `marin`).
-- 되돌아가기: 서버가 꺼져 있거나(503) 5초 안에 음성이 오지 않거나 재생하지 못하면 같은 문장을 브라우저 음성으로 읽습니다. 503을 받으면 60초 동안은 서버에 묻지 않고 바로 브라우저 음성을 씁니다. 손님이 [안내 중단]을 누르면 브라우저 음성으로 넘기지 않고 멈춥니다(`frontend/src/features/voice/serverReplySpeech.ts`).
-- 비용과 남용: 같은 문장은 서버 메모리에 최근 64개를 두어 다시 합성하지 않습니다. 한 세션은 60초에 30번까지, 문장은 200자까지입니다. 문장은 저장하거나 로그에 남기지 않습니다.
+- 되돌아가기: 서버가 꺼져 있거나(503 `speech_disabled`) 합성에 실패하거나(503 `speech_unavailable`) 5초 안에 음성이 오지 않거나 재생하지 못하면 같은 문장을 브라우저 음성으로 읽습니다. `speech_disabled`를 받으면 60초 동안은 서버에 묻지 않고, 일시 실패는 다음 문장에서 다시 묻습니다. 손님이 [안내 중단]을 누르면 브라우저 음성으로 넘기지 않고 멈춥니다(`frontend/src/features/voice/serverReplySpeech.ts`).
+- 비용과 남용: 같은 문장은 서버 메모리에 최근 64개를 두어 다시 합성하지 않습니다. 한 세션은 60초에 30번, 서버 전체는 60초에 120번까지, 문장은 200자까지입니다. 문장은 저장하거나 로그에 남기지 않습니다. 세션은 인증 없이 만들 수 있으므로 backend를 공개 주소로 열 때는 이 상한과 비용을 다시 봅니다.
+- 시연에서 켜기: 환경 파일에 `VOICE_SPEECH_ENABLED=true`와 `OPENAI_API_KEY`를 넣고 backend를 다시 띄운 뒤, 세션을 만들어 `POST /api/v1/sessions/{session_id}/voice/speech`가 200 `audio/mpeg`인지 확인합니다. 503 `speech_disabled`면 설정이 컨테이너에 닿지 않은 것입니다(`docker-compose.yml`의 backend 환경 목록).
 - 알림: OpenAI 이용 정책에 따라 말로 주문 영역에 "안내 음성은 AI로 만든 목소리예요."를 보입니다.
 - 범위: [화면 도움 → 음성 안내]의 화면 읽기(`ReadAloudControls.tsx`)는 그대로 브라우저 음성입니다.
 - 남은 것: OpenAI 안내에 따르면 `gpt-4o-mini-tts`는 2027-01-06에 종료되고 Realtime API 모델로 옮겨야 합니다(2026-11-30 비전 담당 확인). 인터넷 없이 돌려야 하면 오픈소스 모델(#104 리뷰의 후보)을 다시 봅니다.

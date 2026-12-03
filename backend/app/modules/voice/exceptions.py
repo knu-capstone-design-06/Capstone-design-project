@@ -43,6 +43,14 @@ class SpeechRateLimited(VoiceError):
 
 
 class SpeechUnavailable(VoiceError):
+    """A failure that may pass (OpenAI error or timeout, database outage): try again next sentence."""
     status_code = 503
     code = "speech_unavailable"
     detail = "서버 음성 안내를 사용할 수 없습니다."
+
+
+class SpeechDisabled(VoiceError):
+    """Server speech is switched off (VOICE_SPEECH_ENABLED or OPENAI_API_KEY unset)."""
+    status_code = 503
+    code = "speech_disabled"
+    detail = "서버 음성 안내가 꺼져 있습니다."

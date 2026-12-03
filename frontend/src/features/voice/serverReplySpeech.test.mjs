@@ -70,11 +70,11 @@ test('읽는 중에 취소하면 멈추고 브라우저 음성으로 넘기지 �
   assert.deepEqual(urls, { created: 1, revoked: 1 });
 });
 
-test('서버가 음성을 끄고 있으면(503) 한동안 바로 브라우저 음성을 씁니다', async () => {
+test('서버가 음성을 끄고 있으면(speech_disabled) 한동안 바로 브라우저 음성을 씁니다', async () => {
   let now = 0;
   let calls = 0;
   const { speaker, log } = fixture({ clock: () => now,
-    synthesize: async () => { calls++; throw Object.assign(new Error('off'), { status: 503 }); } });
+    synthesize: async () => { calls++; throw Object.assign(new Error('off'), { status: 503, body: { code: 'speech_disabled' } }); } });
   await speaker('하나', new AbortController().signal);
   await speaker('둘', new AbortController().signal);
   assert.equal(calls, 1);
@@ -90,4 +90,30 @@ test('빈 문장이나 이미 취소된 요청은 읽지 않습니다', async ()
   const control = new AbortController(); control.abort();
   assert.equal(await speaker('안녕하세요', control.signal), false);
   assert.deepEqual(log, []);
+});
+
+test('일시 실패(speech_unavailable)는 끄지 않고 다음 문장에서 서버에 다시 묻습니다', async () => {
+  let calls = 0;
+  const { speaker } = fixture({ synthesize: async () => {
+    calls++;
+    if (calls === 1) throw Object.assign(new Error('x'), { status: 503, body: { code: 'speech_unavailable' } });
+    return mp3;
+  } });
+  await speaker('하나', new AbortController().signal);
+  await speaker('둘', new AbortController().signal);
+  assert.equal(calls, 2);
+});
+
+test('오디오를 만들지 못하면 주소를 해제하고 브라우저 음성으로 읽습니다', async () => {
+  const log = [];
+  const urls = { created: 0, revoked: 0 };
+  const speaker = createServerReplySpeaker({
+    synthesize: async () => mp3,
+    fallback: async text => { log.push(text); return true; },
+    objectUrls: { create: () => { urls.created++; return 'blob:x'; }, revoke: () => { urls.revoked++; } },
+    createAudio: () => { throw new Error('no Audio'); },
+  });
+  assert.equal(await speaker('안녕하세요', new AbortController().signal), true);
+  assert.deepEqual(log, ['안녕하세요']);
+  assert.deepEqual(urls, { created: 1, revoked: 1 });
 });

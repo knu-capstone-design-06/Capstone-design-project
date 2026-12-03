@@ -1,8 +1,10 @@
 """Reads the kiosk's spoken replies with OpenAI speech synthesis.
 
-The screen falls back to the browser voice on any error, so every failure here is a plain
-503 (speech_unavailable). Sentences repeat across customers ("주문하시겠어요?"), so recent
-audio is kept in a small in-memory cache: a repeat is free and plays at once.
+The screen falls back to the browser voice on any error. A switched-off server answers 503
+speech_disabled (the screen stops asking for a while); a failure that may pass answers 503
+speech_unavailable (the next sentence asks again). Sentences repeat across customers
+("주문하시겠어요?"), so recent audio is kept in a small in-memory cache: a repeat is free and
+plays at once.
 """
 
 import time
@@ -10,7 +12,11 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Protocol
 
-from app.modules.voice.exceptions import SpeechRateLimited, SpeechUnavailable, VoiceSessionNotFound
+from starlette.concurrency import run_in_threadpool
+
+from app.modules.voice.exceptions import (
+    SpeechDisabled, SpeechRateLimited, SpeechUnavailable, VoiceSessionNotFound,
+)
 
 # Tone only. OpenAI's usage policy asks that listeners are told the voice is AI-generated;
 # the order screen says so beside the voice-mode control.
@@ -22,6 +28,9 @@ CACHE_SIZE = 64
 # Per session. A spoken reply is at most a few per minute; this only stops runaway loops.
 RATE_LIMIT = 30
 RATE_WINDOW_S = 60.0
+# All sessions together, so new sessions cannot add paid calls without bound (cache hits are free).
+GLOBAL_LIMIT = 120
+GLOBAL_KEY = ""
 
 
 class SpeechClient(Protocol):
@@ -57,19 +66,27 @@ class VoiceSpeechService:
         now = self._clock()
         for key in [key for key, calls in self._calls.items() if not calls or now - calls[-1] >= RATE_WINDOW_S]:
             del self._calls[key]
-        calls = self._calls.setdefault(session_id, deque())
-        while calls and now - calls[0] >= RATE_WINDOW_S:
-            calls.popleft()
-        if len(calls) >= RATE_LIMIT:
+        session_calls = self._calls.setdefault(session_id, deque())
+        all_calls = self._calls.setdefault(GLOBAL_KEY, deque())
+        for calls in (session_calls, all_calls):
+            while calls and now - calls[0] >= RATE_WINDOW_S:
+                calls.popleft()
+        if len(session_calls) >= RATE_LIMIT or len(all_calls) >= GLOBAL_LIMIT:
             raise SpeechRateLimited()
-        calls.append(now)
+        session_calls.append(now)
+        all_calls.append(now)
 
     async def synthesize(self, session_id: str, text: str) -> bytes:
-        """MP3 audio for text. Completed sessions still read (the order number after ordering)."""
-        if not self._session_exists(session_id):
-            raise VoiceSessionNotFound()
+        """MP3 audio for text. A completed session still reads (a sentence spoken after ordering)."""
         if self._client is None:
-            raise SpeechUnavailable()
+            raise SpeechDisabled()
+        try:
+            # The database session check is blocking I/O: keep it off the event loop.
+            exists = await run_in_threadpool(self._session_exists, session_id)
+        except Exception:
+            raise SpeechUnavailable() from None
+        if not exists:
+            raise VoiceSessionNotFound()
         self._admit(session_id)
         cached = self._cache.get(text)
         if cached is not None:
