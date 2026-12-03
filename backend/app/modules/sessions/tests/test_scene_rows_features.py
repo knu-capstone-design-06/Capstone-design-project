@@ -13,9 +13,20 @@ from app.modules.sessions.tests.test_vision_windows import (
     CONTRACT_TOUCH, PLACEHOLDER_BYTES, PLACEHOLDER_SUPPORT, FeaturesAppCase, at, engine_body, interaction_block,
     touch_body,
 )
+from app.modules.voice.schemas import VoiceInterpretation
 
 # The pilot block with no pause (no 4-2 by pause) and voice ordering off (interaction_block has it on).
 PLAIN = {"since_last_input_excluding_system_busy_ms": None, "voice_enabled": False}
+
+
+def server_clock_moves():
+    """Wait until the server's UTC clock reads later than now, so every server time taken before this call (a voice
+    request's accepted_at, the received_at of an engine window) is strictly earlier than every one taken after it. The
+    backend compares such times (DecisionService.retire_previous_voice), and this PC's clock may tick only every 1 to
+    16 ms, so two steps of a test can otherwise share one server time."""
+    moment = datetime.now(timezone.utc)
+    while datetime.now(timezone.utc) <= moment:
+        pass
 
 
 def signals(fixes=0, zooms=0, can_offer=True, **changes):
@@ -343,7 +354,10 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
         self.assertEqual(response.json()["support"], asked("continue_or_new_order"))
 
     def voice(self, text="아메리카노 한 잔 주세요"):
-        """One voice request of the session through the voice API, waited for until its reading has ended."""
+        """One voice request of the session through the voice API, waited for until its reading has ended. The server
+        clock moves before and after it (server_clock_moves), so its accepted_at is strictly after every server time of
+        the steps before it (a change event's arrival) and strictly before every one of the steps after it."""
+        server_clock_moves()
         base = f"/api/v1/sessions/{self.session_id}/voice/requests"
         response = self.client.post(base, json={"text": text, "alternatives": [], "screen_id": "menu"},
                                     headers={"Idempotency-Key": str(uuid4())})
@@ -354,6 +368,7 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
             if status not in ("accepted", "processing"):
                 break
         self.assertNotIn(status, ("accepted", "processing"))
+        server_clock_moves()
 
     def test_a_new_customers_first_voice_input_opens_the_question_without_a_press(self):
         # Voice ordering on (the pilot block's voice_enabled): the new customer only speaks. The voice request the server
@@ -428,16 +443,17 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
         self.assertEqual(response.status_code, 422, "a malformed list is refused: touch.interaction is validated (#106)")
 
     def test_a_window_that_arrived_before_a_voice_request_does_not_use_it(self):
-        # Window A arrives and waits in analysis; meanwhile the next customer speaks; A ends with no change event pending
-        # yet. The change event comes, and window B, which arrived after the request, opens 2-2 from it.
+        # Window A arrives and waits in analysis; meanwhile someone speaks; A ends with no change event pending yet and
+        # does not use the request. The change event comes after the request: accepted before the change reached the
+        # backend, the request is the previous customer's, so window B does not count it either and the event waits;
+        # the customer's next action, a press, opens 2-2 in window C.
         voice_repository = self.client.app.state.voice_service._repository
         analyze = AiEngineClient.analyze
 
         async def analyze_while_the_customer_speaks(client, request):
-            entry = datetime.now(timezone.utc)
-            while datetime.now(timezone.utc) <= entry:      # the server clock moves past this request's arrival
-                pass
+            server_clock_moves()                            # the server clock moves past this request's arrival
             voice_repository.accept(self.session_id, uuid4(), "the next customer's utterance")
+            server_clock_moves()                            # and past the acceptance, before the change event comes
             return await analyze(client, request)
 
         self.window(0, 2)                                                 # the first customer's press
@@ -450,7 +466,11 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
         self.engine_tags(5, change=40, user_changed=True)                 # the change event reaches the backend
         self.engine_tags(6)
         response, b = self.window(4, 6, taps=0)
-        self.assertEqual(b.inputs["voice_inputs"], 1)
+        self.assertEqual((b.inputs["measurable"], b.inputs["voice_inputs"], b.decision["transition"],
+                          response.json()["support"]), (True, 0, "none", PLACEHOLDER_SUPPORT))
+        self.assertEqual(self.repository.state(self.session_id).user_changed_pending, ["main_user_changed@40"])
+        response, c = self.window(6, 8)                                   # the customer's next action, a press
+        self.assertEqual((c.inputs["voice_inputs"], c.inputs["cart_items"]), (0, 1))
         self.assertEqual(response.json()["support"], asked("continue_or_new_order"))
 
     def held_low_screen_ask(self):
@@ -586,6 +606,134 @@ class NewCustomerOnTests(SwitchOn, SceneCase):
         self.engine_tags(3, user_changed=True)
         _, record = self.window(2, 4)
         self.assertEqual((record.inputs["cart_items"], record.decision["transition"]), (1, "none"))
+
+
+class SpokenOrder:
+    """The voice reading of a completed add of one iced americano, standing in for OpenAI: with VOICE_EXECUTE_TOOLS on
+    the voice API runs it into the session's cart through the ordering service."""
+
+    async def interpret(self, request, menu, history, cart=()):
+        return VoiceInterpretation.model_validate({"status": "completed", "reply_text": None, "tool_calls": [
+            {"tool": "add_cart_item", "arguments": {"product_id": "americano", "temperature": "iced", "quantity": 1}}]})
+
+
+class SpokenOrderOnTests(SceneCase):
+    """Review of #107 on 3e2a1bd (major 3): the previous customer left an empty cart and a new customer orders by voice
+    only. The voice API runs the order into the cart; 2-2 reads the cart the request was accepted on, so the customer's
+    own spoken order is not read as a cart left behind, and the event is used up."""
+
+    def settings(self):
+        return Settings(_env_file=None, openai_api_key=None, decision_send_support=True, voice_execute_tools=True)
+
+    def setUp(self):
+        patcher = patch("app.main.build_voice_interpreter", return_value=SpokenOrder())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    voice = NewCustomerOnTests.voice
+
+    def empty_cart_left_then_a_new_customer_speaks(self, voice_on):
+        self.window(0, 2)                                                 # the previous customer's press; no item
+        self.engine_tags(2)                                               # the engine segment before, delivered
+        self.engine_tags(3, change=40, user_changed=True)                 # the next customer: the event is pending
+        self.engine_tags(4)
+        _, record = self.window(2, 4, taps=0, interaction=voice_on)
+        self.assertEqual((record.inputs["voice_inputs"], record.inputs["cart_items"], record.decision["transition"]),
+                         (0, 0, "none"))
+        self.voice("아이스 아메리카노 한 잔 담아줘")                        # accepted on the empty cart, then run into it
+        cart = self.client.get(f"/api/v1/sessions/{self.session_id}/cart").json()
+        self.assertEqual(cart["total_quantity"], 1, "the spoken order is in the cart")
+
+    def assert_no_question_and_the_event_used(self, start_s, end_s, voice_on):
+        """The measurable window (start_s, end_s] that uses the voice input, then a press in the next window."""
+        response, record = self.window(start_s, end_s, taps=0, interaction=voice_on)
+        self.assertEqual((record.inputs["measurable"], record.inputs["voice_inputs"], record.inputs["cart_items"],
+                          record.inputs["voice_cart_items"]), (True, 1, 1, 0))
+        self.assertEqual((record.decision["transition"], response.json()["support"]), ("none", PLACEHOLDER_SUPPORT))
+        self.assertEqual(self.repository.state(self.session_id).user_changed_pending, [], "the voice input used it")
+        response, _ = self.window(end_s, end_s + 2)
+        self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT, "no 2-2 at the next press either")
+
+    def test_the_result_in_the_cart_before_the_window_arrives_opens_no_question(self):
+        voice_on = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=None)
+        self.empty_cart_left_then_a_new_customer_speaks(voice_on)
+        self.engine_tags(6)
+        self.assert_no_question_and_the_event_used(4, 6, voice_on)
+
+    def test_the_input_carried_through_a_window_that_is_not_measurable_opens_no_question(self):
+        voice_on = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=None)
+        self.empty_cart_left_then_a_new_customer_speaks(voice_on)
+        self.engine_tags(6, face_seen=False)                              # no face, no press in the span
+        _, quiet = self.window(4, 6, taps=0, interaction=voice_on)
+        self.assertEqual((quiet.inputs["measurable"], quiet.inputs["voice_inputs"]), (False, 1))
+        self.engine_tags(8)                                               # the face is back
+        self.assert_no_question_and_the_event_used(6, 8, voice_on)
+
+    def assert_a_press_with_the_voice_input_asks_nothing(self, response, record):
+        self.assertEqual((record.inputs["measurable"], record.inputs["taps_segment"], record.inputs["voice_inputs"],
+                          record.inputs["voice_cart_items"], record.inputs["cart_items"]), (True, 1, 1, 0, 1))
+        self.assertEqual((record.decision["transition"], response.json()["support"]), ("none", PLACEHOLDER_SUPPORT),
+                         "the cart this customer found was empty, also with a press in the window")
+        self.assertEqual(self.repository.state(self.session_id).user_changed_pending, [], "the event is used")
+
+    def test_the_input_carried_to_a_press_window_opens_no_question(self):
+        # The spoken order passes a window without a face and is first used in the window of the customer's press.
+        voice_on = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=None)
+        self.empty_cart_left_then_a_new_customer_speaks(voice_on)
+        self.engine_tags(6, face_seen=False)                              # no face, no press in the span
+        _, quiet = self.window(4, 6, taps=0, interaction=voice_on)
+        self.assertEqual((quiet.inputs["measurable"], quiet.inputs["voice_inputs"]), (False, 1))
+        self.assert_a_press_with_the_voice_input_asks_nothing(*self.window(6, 8, interaction=voice_on))
+
+    def test_speech_and_a_press_in_one_window_open_no_question(self):
+        # The customer speaks and presses inside one window.
+        voice_on = interaction_block(options_open=False, since_last_input_excluding_system_busy_ms=None)
+        self.empty_cart_left_then_a_new_customer_speaks(voice_on)
+        self.engine_tags(6)
+        self.assert_a_press_with_the_voice_input_asks_nothing(*self.window(4, 6, interaction=voice_on))
+
+    add_to_cart = NewCustomerOnTests.add_to_cart
+
+    def previous_customer_speaks_last_then_the_change(self):
+        """The previous customer's press (touch window (-2, 0]; the window after it was skipped), then their last
+        utterance, run into the cart; the windows after it are not measurable (no face, no press in the span); then the
+        change reaches the backend and a measurable window without input comes: the old utterance is no input there and
+        the event waits. (response, record) of that window."""
+        self.window(-2, 0)
+        self.voice("아이스 아메리카노 한 잔 담아줘")
+        self.engine_tags(2, face_seen=False)                              # the engine segment before, delivered
+        _, quiet = self.window(2, 4, taps=0)
+        self.assertEqual((quiet.inputs["measurable"], quiet.inputs["voice_inputs"]), (False, 1), "not used there")
+        self.engine_tags(3, face_seen=False, change=40, user_changed=True)   # the change reaches the backend
+        self.engine_tags(6)                                               # the new customer's face
+        response, record = self.window(4, 6, taps=0)
+        self.assertEqual((record.inputs["measurable"], record.inputs["voice_inputs"], record.decision["transition"]),
+                         (True, 0, "none"), "accepted before the change reached the backend: the previous customer's")
+        self.assertEqual(response.json()["support"], PLACEHOLDER_SUPPORT)
+        self.assertEqual(self.repository.state(self.session_id).user_changed_pending, ["main_user_changed@40"],
+                         "the event waits for the new customer")
+        return response, record
+
+    def test_a_previous_customers_last_utterance_on_an_empty_cart_does_not_use_up_the_event(self):
+        # Accepted on an empty cart, it would use the event with the cart it was accepted on (0), and the new customer
+        # would get the order left behind without the question.
+        self.previous_customer_speaks_last_then_the_change()
+        response, record = self.window(6, 8)                              # the new customer's first press
+        self.assertEqual(record.inputs["cart_items"], 1)
+        self.assertEqual(response.json()["support"], asked("continue_or_new_order"))
+
+    def test_a_previous_customers_last_utterance_on_a_cart_opens_no_early_question(self):
+        # Accepted on a cart of one, it would open 2-2 before the new customer did anything.
+        self.add_to_cart()
+        self.previous_customer_speaks_last_then_the_change()
+        self.voice("아이스 아메리카노 한 잔 담아줘")                        # the new customer's first action: speaking
+        self.engine_tags(8)
+        response, record = self.window(6, 8, taps=0)
+        inputs = record.inputs
+        self.assertEqual((inputs["voice_inputs"], inputs["voice_cart_items"], inputs["cart_items"]), (1, 2, 3),
+                         "the cart this customer found: the two items left behind")
+        self.assertEqual(response.json()["support"], asked("continue_or_new_order"))
 
 
 class NewCustomerOffTests(SceneCase):

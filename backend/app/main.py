@@ -104,12 +104,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stages=build_stages(settings.jev_stages),
             )
             # The voice requests are kept for the voice service, and the session service counts a session's requests
-            # as voice inputs for 2-2 (VoiceRepository.request_ids, read under the switch only).
+            # as voice inputs for 2-2 with when each was accepted and the cart it was accepted on
+            # (VoiceRepository.request_acceptances, read under the switch only).
             voice_repository = VoiceRepository()
             # DECISION_SEND_SUPPORT (demonstration, off by default): the rule table's decision goes into the answer.
             app.state.session_service = SessionService(
                 session_repository, app.state.ordering_repository, decision=app.state.decision_service,
-                send_support=settings.decision_send_support, voice_requests=voice_repository.request_ids,
+                send_support=settings.decision_send_support, voice_acceptances=voice_repository.request_acceptances,
             )
             openai = None
             if settings.openai_api_key is not None:

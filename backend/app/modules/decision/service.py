@@ -17,7 +17,7 @@ import logging
 import os
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 
 from app.infrastructure.external.jev_client import JevClient
@@ -159,6 +159,7 @@ def moved(state: SessionState, by: float) -> SessionState:
         state.first_press_t += by
     for item in state.withdrawn:
         item["scope"] = scope(item.get("scope"))
+    state.back_highlight_scope = scope(state.back_highlight_scope)
     if state.held is not None:
         held = state.held
         state.held = dataclasses.replace(
@@ -263,6 +264,34 @@ class DecisionService:
             self._repository.save_state(session_id, state)
         return len(waiting)
 
+    def voice_cart(self, session_id: str, accepted: Mapping[str, tuple[datetime, int | None]]) -> int | None:
+        """The cart quantity kept with the earliest of the session's voice requests (`accepted`: the voice API's ids,
+        each with when it was accepted and the cart quantity then, earliest first; VoiceRepository.request_acceptances)
+        that no window has used yet (SessionState.voice_used): the cart that customer found before their own spoken
+        order (WindowInput.voice_cart_items, 2-2). None when no such request waits or it was accepted without the
+        value."""
+        used = set(self._repository.state(session_id).voice_used)
+        return next((cart for rid, (_, cart) in accepted.items() if rid not in used), None)
+
+    def retire_previous_voice(self, session_id: str, accepted: Mapping[str, tuple[datetime, int | None]]
+                              ) -> tuple[str, ...]:
+        """While a new-customer event is pending, the session's voice requests (`accepted`, as voice_cart reads them)
+        accepted before that event reached the backend (SessionState.user_changed_at; both times the server's UTC) are
+        the previous customer's: they are marked as no longer counted (SessionState.voice_used), so they neither open
+        2-2 nor use the event, in this window or any later one, and their kept cart is never the one 2-2 reads. A press
+        made before the event does not use it either. Requests accepted at or after that moment are untouched, and so
+        is everything when no event is pending. Returns the ids marked here."""
+        state = self._repository.state(session_id)
+        since = state.user_changed_at
+        if not state.user_changed_pending or since is None:
+            return ()
+        # A tie (one clock tick) is not "before": order unknown, and the change arrives with the new customer there.
+        old = tuple(rid for rid, (at, _) in accepted.items() if at < since and rid not in state.voice_used)
+        if old:
+            state.voice_used.extend(old)
+            self._repository.save_state(session_id, state)
+        return old
+
     def add_vision(self, session_id: str, window: VisionWindowRequest, received_at: datetime | None = None
                    ) -> ChangeNote | None:
         """Keep a window the AI engine posted for the session, for the /features windows that read it.
@@ -276,16 +305,18 @@ class DecisionService:
         was new; the session service logs it.
         """
         obs = window.observations
+        received_at = received_at or self._wall()
         previous_end = self._repository.add_vision(VisionWindow(
             session_id, window.window_start, window.window_end, window.situation.model_dump(mode="json"),
             obs.gaze, obs.face_seen, [tag.model_dump(mode="json") for tag in obs.scene_tags], window.model_version,
-            received_at or self._wall(),
+            received_at,
         ))
         changes = change_events(obs.scene_tags)
         if not changes:
             return None
         return self._repository.note_user_changed(
-            session_id, changes, window.window_end.timestamp(), None if previous_end is None else previous_end.timestamp())
+            session_id, changes, window.window_end.timestamp(),
+            None if previous_end is None else previous_end.timestamp(), received_at)
 
     def paired_vision(self, session_id: str, window: FeatureWindowRequest) -> PairedVision | None:
         """The AI engine windows a /features window reads: those of the session that ended inside this touch window
@@ -457,7 +488,8 @@ class DecisionService:
                 situation: dict | None = None, gaze: bool | None = None, ai: str | None = None,
                 ai_model_version: str | None = None, received_at: datetime | None = None,
                 vision: PairedVision | None = None, options_open: bool | None = None,
-                pause_s: float | None = None, placed: bool | None = None, **extra) -> Decision:
+                pause_s: float | None = None, placed: bool | None = None, send_support: bool | None = None,
+                **extra) -> Decision:
         """judge(), record the window, then ask Jev in the background when the arm is on and the window allows.
 
         One call chain per session at a time: while an answer is still on its way, the next window is recorded
@@ -466,7 +498,8 @@ class DecisionService:
         vision is the AI engine windows the situation and gaze came from (paired_vision), kept on the record.
         options_open and pause_s come from the order screen's pilot block under the demonstration switch only, and
         so do the further input fields in extra (window_input). placed: place()'s result when the caller placed the
-        window first (the session service); None places it here.
+        window first (the session service); None places it here. send_support: the caller's DECISION_SEND_SUPPORT,
+        kept on the record (None for a caller that gives none).
         """
         placed = self._place(session_id, window.window_end.timestamp()) if placed is None else placed
         inp = self._input(session_id, window, measurable, situation, gaze, options_open, pause_s, **extra)
@@ -491,7 +524,7 @@ class DecisionService:
              "tag": decision.meta.get("tag"), "policy": decision.policy},
             self.stage_names, why, self._jev.model if self._jev else None, timed_out, epoch=epoch, ai=ai,
             ai_model_version=ai_model_version, received_at=received_at or self._wall(),
-            vision_window=paired_record(vision),
+            vision_window=paired_record(vision), send_support=send_support, window_start=window.window_start,
         )
         self._repository.add_window(record)
         if why == "asked":

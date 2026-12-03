@@ -695,6 +695,14 @@ class ToolExecutionApiTests(VoiceApiCase):
                          [("americano", "iced", 2)])
         self.assertEqual(cart["version"], 1)
 
+    def test_the_request_keeps_the_cart_it_was_accepted_on_not_the_one_it_made(self):
+        self.add_by_touch("americano", "iced", 1)
+        request_id = self.post().json()["request_id"]
+        self.assertEqual(self.cart()["total_quantity"], 3, "the request added two")
+        repository = self.client.app.state.voice_service._repository
+        self.assertEqual([cart for _, cart in repository.request_acceptances(self.session_id).values()], [1])
+        self.assertEqual(list(repository.request_acceptances(self.session_id)), [request_id])
+
     def test_proposal_waits_and_the_customers_yes_runs_it_once(self):
         self.interpreter.result = interpretation(ADD_AMERICANO, reply_text=CONFIRM)
         proposed = self.status(self.say("아이스 아메리카노 두 개")).json()
@@ -2499,6 +2507,39 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaises(VoiceSessionCompleted):
             self.repository.accept("s1", key, "fingerprint", is_completed=lambda: True)
         self.assertIsNone(self.repository.get("s1", record.request_id))
+
+
+class AcceptedCartTests(unittest.TestCase):
+    """When a request was accepted and the cart quantity it was accepted on, kept for the judgment layer's 2-2 row
+    (request_acceptances)."""
+
+    def test_the_cart_is_read_once_for_a_new_request_and_listed_earliest_first(self):
+        now = {"t": datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)}
+        repository = VoiceRepository(clock=lambda: now["t"])
+        reads = []
+
+        def cart(quantity):
+            def read():
+                reads.append(quantity)
+                return quantity
+            return read
+
+        key = uuid4()
+        first, _ = repository.accept("s1", key, "fingerprint", cart_items=cart(0))
+        repository.update(first.request_id, "completed")
+        self.assertFalse(repository.accept("s1", key, "fingerprint", cart_items=cart(5))[1], "a replay")
+        now["t"] += timedelta(seconds=1)
+        second, _ = repository.accept("s1", uuid4(), "fingerprint", cart_items=cart(1))
+        repository.update(second.request_id, "completed")
+        now["t"] += timedelta(seconds=1)
+        third, _ = repository.accept("s1", uuid4(), "fingerprint")
+        self.assertEqual(reads, [0, 1], "a replay reads nothing")
+        self.assertEqual(list(repository.request_acceptances("s1").items()),
+                         [(first.request_id, (first.accepted_at, 0)), (second.request_id, (second.accepted_at, 1)),
+                          (third.request_id, (third.accepted_at, None))])
+        self.assertEqual(repository.request_acceptances("s1", accepted_by=first.accepted_at),
+                         {first.request_id: (first.accepted_at, 0)})
+        self.assertEqual(repository.request_acceptances("s2"), {})
 
 
 class ConfirmationTextTests(unittest.TestCase):

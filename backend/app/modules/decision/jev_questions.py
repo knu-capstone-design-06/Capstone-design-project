@@ -135,7 +135,7 @@ class SupportChoiceStage:
 
     The candidates are what the rule table would open after its filter (active, refused, withdrawn, the held
     one), so Jev never picks a support the rules forbid. Stage 1's scores, when present, are in state.jev.
-    Skipped when no row could open this window.
+    Skipped when no row could open this window, or when none of its candidates is a support the question offers.
     """
 
     name = "support_choice"
@@ -149,8 +149,10 @@ class SupportChoiceStage:
             return None
         # The supports the question offers: those with a WHAT line. The asks by name of the scene rows (lower_screen,
         # voice_order, continue_or_new_order) have none (nor in the vision table's draft), so the state lists the same
-        # candidates as the criteria.
+        # candidates as the criteria. With none of them left there is nothing to choose but `none`: no question.
         offered = [support for support in candidates if support in WHAT]
+        if not offered:
+            return None
         criteria = {support: WHAT[support] for support in offered}
         criteria[NO_SUPPORT] = "Show nothing new in this window; the user is doing fine or already has the help they need"
         state = with_previous(with_decision_cues(shadow_state(ctx.inp, ctx.state, ctx.touch), ctx.decision), ctx.previous)

@@ -133,19 +133,28 @@ class WindowInput:
     misses_recent: int | None = None       # presses outside every button in the recent span
     fixes_recent: int | None = None        # near misses fixed at once in the recent span
     backs_recent: int | None = None        # backs (review -> menu) in the recent span
-    pause_s: float | None = None           # seconds since the last press of this screen visit; None before a press
+    pause_s: float | None = None           # seconds since the last press of this screen visit, or in a visit without
+                                           # input the time spent in it (sessions/service.visit_pause_s); read under
+                                           # DECISION_SEND_SUPPORT only; None = not known
     taps_segment: int | None = None        # presses in this window
     progress_segment: bool | None = None   # a screen forward in this window; None = not known
     options_open: bool | None = None       # the options dialog is open at t
-    cart_items: int | None = None          # items in the session's cart at t (its total quantity, the backend's own
-                                           # cart; read under DECISION_SEND_SUPPORT in every window: 2-2 on a press
-                                           # or a voice input, 4-2 on the plain menu, 3-1's withdrawal once it grew);
-                                           # None = not read
+    cart_items: int | None = None          # items in the session's cart when the backend handles the window, after
+                                           # the /v1/analyze round trip (its total quantity, the backend's own cart;
+                                           # read under DECISION_SEND_SUPPORT in every window: 2-2 on a press or a
+                                           # voice input without voice_cart_items, 4-2 on the plain menu, 3-1's
+                                           # withdrawal once it grew); None = not read
     voice_inputs: int | None = None        # voice requests of the session the voice API accepted, and utterances the
                                            # order screen handled itself (touch.interaction voice_command_ids), that
                                            # no window has used yet (DECISION_SEND_SUPPORT; only a placed, measurable
                                            # window uses them, and not while it leaves a pending 2-2 event for
-                                           # later); None = not read
+                                           # later; a request accepted before a pending event reached the backend is
+                                           # the previous customer's and never counted); None = not read
+    voice_cart_items: int | None = None    # the session's cart quantity when the earliest of those voice requests was
+                                           # accepted (VoiceRepository.request_acceptances), the cart that customer
+                                           # found before their own spoken order (2-2 reads it, also with a press in
+                                           # the window; DECISION_SEND_SUPPORT); None = not read, no request waits, or
+                                           # the request was accepted without it
     # The order screen's block touch.scene_signals, read under DECISION_SEND_SUPPORT: this window's own counts, and
     # zoom_attempt from the counts summed over the recent span like fixes_recent (service.recent_signals).
     fixes_segment: int | None = None       # presses in this window that fix the near miss before them
@@ -259,13 +268,23 @@ class SessionState:
     # the order they came; the first press after them uses them (rule_table.decide).
     user_changed_seen: list = field(default_factory=list)
     user_changed_pending: list = field(default_factory=list)
+    # 2-2: server UTC when the backend received the engine window that made the latest pending id pending (add_vision's
+    # received_at, DecisionRepository.note_user_changed): the moment the change reached the backend. A voice request
+    # accepted before it is the previous customer's (DecisionService.retire_previous_voice). None: none made pending.
+    user_changed_at: datetime | None = None
     # 1-1: a placed window of the session (measurable or not) read aid_use true with the class wheelchair in any engine
     # window of its bound; from then on the session gets 1-2 only, whatever class a later window names
     # (rule_table.candidate_rows).
     wheelchair_seen: bool = False
-    # 2-2: the session's voice request ids (the voice API's) that a placed, measurable window has used as voice inputs
-    # (DecisionService.voice_inputs); kept here so they expire with the session's other records.
+    # 2-2: the session's voice request ids (the voice API's) that no window counts any more: those a placed, measurable
+    # window has used as voice inputs (DecisionService.voice_inputs), and those accepted before a pending new-customer
+    # event reached the backend, the previous customer's (DecisionService.retire_previous_voice); kept here so they
+    # expire with the session's other records.
     voice_used: list = field(default_factory=list)
+    # 4-2: the screen scope (screen visit) of the last 4-2 a back had opened and that was withdrawn for a changed target
+    # (rule_table.apply): in that visit the back does not open 4-2 again, the pause still can; a new visit is another
+    # scope. Moved with the other scopes when the frontend clock moves (service.moved).
+    back_highlight_scope: tuple | None = None
 
     def snapshot(self) -> dict:
         held = None if self.held is None else {
@@ -317,7 +336,21 @@ class SessionState:
 # - the input line's pause_s in a screen visit without input (the order screen sends since_last_input_ms null): the time
 #   spent in that visit (touch.dwell_ms), with the voice and the order not busy and the options dialog's state known, so
 #   the review screen reached by a press of the menu visit can pause (in v1 the pause stayed unknown there).
-RULES_VERSION = "rule_table_v2"
+# v3 (2026-12-03), against v2:
+# - 2-2 on a voice input: a window that uses a voice input, also with a press in it, reads the cart quantity kept when
+#   the earliest voice request it uses was accepted (WindowInput.voice_cart_items), so a new customer's own spoken
+#   order is not read as the cart the previous customer left; without that value (an utterance the order screen
+#   handled itself, a request accepted without it) the window's cart, as in v2. A voice request accepted before a
+#   pending new-customer event reached the backend (server times: the request's accepted_at against
+#   SessionState.user_changed_at) is the previous customer's: it is no longer counted from the first window that reads
+#   it while the event is pending, so it neither opens 2-2 nor uses the event (in v2 any unused request counted, so a
+#   previous customer's last utterance could use the event, or open 2-2 before the new customer acted).
+# - a held 4-2 highlight whose target (execution() on this window) is not the one it opened with is withdrawn where a
+#   measurable window would keep it, and its screen scope stays open (reason "withdraw condition target_changed"), so
+#   the row can open again with a new id under the new target's own condition; in v2 it was kept and answered the new
+#   target under its old id. Once a 4-2 a back opened was withdrawn so, the back does not open 4-2 again in that
+#   screen visit (SessionState.back_highlight_scope); the pause path stays.
+RULES_VERSION = "rule_table_v3"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
 # v3 (2026-12-01): large_text's fit criteria name both of its cues, the zoom attempt and the face close to the screen
@@ -325,6 +358,8 @@ RULES_VERSION = "rule_table_v2"
 # (jev_questions.with_decision_cues: the 2-1 keys reach Jev with the 2-1 question, which names them).
 # v4 (2026-12-01): the touch counts misses_recent and backs_recent given to Jev are sums over touch_span_s (before: the
 # window's own counts).
+# v4 unchanged (2026-12-03): support_choice is not built when none of its candidates has a WHAT line; before, a question
+# whose only choice was `none`.
 QUESTIONS_VERSION = "jev_questions_v4"
 
 
@@ -482,8 +517,11 @@ class WindowRecord:
     epoch: int = 0                         # SessionState.epoch when the window came: its times compare within one epoch only
     # What ai-engine gave for the window (docs/Convention.md 7: not measurable apart from a system fault):
     # "ok", "unmeasurable" (its own measurable=false), "unavailable" (no answer) or "invalid_scores" (scores the
-    # response rejected). The last three all reach the table as a window that was not measurable. None: the
-    # window did not come through /features (a direct caller of observe()).
+    # response rejected). With DECISION_SEND_SUPPORT off, "unavailable" and "invalid_scores" reach the table as a
+    # window that was not measurable, and so does "unmeasurable" unless the paired engine window saw a face in a window
+    # without taps or backs (sessions/service.seen_without_touch). With the switch on the backend decides measurable
+    # without this value (sessions/service.measurable_here), so a window of any of the three may be measurable. None:
+    # the window did not come through /features (a direct caller of observe()).
     ai: str | None = None
     ai_model_version: str | None = None    # ai-engine's model_version for the window, when it answered
     received_at: datetime | None = None    # server UTC when /features received the window (window_end is the frontend's)
@@ -493,3 +531,9 @@ class WindowRecord:
     # situation_window_end, the end of the window the situation came from (= window_end when the latest gave it); the
     # situation and gaze themselves are in inputs. None: no engine window read.
     vision_window: dict | None = None
+    # DECISION_SEND_SUPPORT of the session service that received the window (sessions/service; a window recorded only
+    # carries it too), so the two modes' records can be told apart. None: a direct caller of observe().
+    send_support: bool | None = None
+    # The /features body's window_start (the order screen's clock, like window_end): the window's length is
+    # window_end - window_start, and a window whose start lies after the previous record's window_end shows a gap.
+    window_start: datetime | None = None

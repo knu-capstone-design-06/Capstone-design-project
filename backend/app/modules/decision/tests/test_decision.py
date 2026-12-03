@@ -498,6 +498,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((window.received_at, window.ai_model_version, window.rules_version),
                          (wall, "dummy-0.1", RULES_VERSION))
         self.assertEqual((record.answered_at, record.questions_version, record.reason), (wall, QUESTIONS_VERSION, None))
+        self.assertEqual((window.send_support, window.window_start), (None, T0),
+                         "a direct caller gives no switch; the window's start is the body's")
 
     async def test_stages_without_a_client_warn_and_are_marked_apart_from_off(self):
         from app.modules.decision.jev_questions import ScoreStage
