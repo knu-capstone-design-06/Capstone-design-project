@@ -1808,3 +1808,46 @@ test('음성 요청이 처리 중일 때 터치 요청이 확인 대기(503)로 
     fixture.verify(); assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+test('마이크를 끈 뒤 상태 조회 응답이 요청의 시간 제한(VOICE_REQUEST_TIMEOUT_MS)을 넘겨 결과 없이 끝나도, 장바구니를 다시 읽는 동안 잠금을 이어 가고 다시 읽은 장바구니 버전으로 주문한다', async () => {
+  const session = 'voice-off-no-result';
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  // backend는 말한 주문을 이미 장바구니에 반영했고(2개, 버전 2), 상태 조회의 응답만 오지 않습니다.
+  const after = cartResponse(session, 2, [iced(2)]);
+  const { browser, page, errors, fixture } = await open([...steps, voicePost(session),
+    { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: after }, mutation(session, '/orders', orderResponse(after), { status: 201 })]);
+  try {
+    // 상태 조회에는 답하지 않습니다. 화면의 요청 시간 제한이 지나면 그 조회는 실패로 끝납니다.
+    await page.route('**/voice/requests/voice-1', () => {});
+    // 결과 없이 끝난 뒤의 장바구니 다시 읽기를 붙잡아 두고, 그동안에도 잠금이 이어지는지 봅니다.
+    let cartAsked, releaseCart;
+    const cartRequested = new Promise(resolve => { cartAsked = resolve; });
+    const cartReleased = new Promise(resolve => { releaseCart = resolve; });
+    await page.route(`**/api/v1/sessions/${session}/cart`, async route => { cartAsked(); await cartReleased; await route.fallback(); });
+    const toggle = page.locator('[data-log-target="voice-mode-toggle"]');
+    await toggle.click();
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+    await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 하나 더 주세요'));
+    await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+    // 프론트 리뷰의 순서: 마이크를 끄고 [주문 확인] → [주문하기].
+    await toggle.click();
+    assert.equal(await voiceOn(page), 'false');
+    const review = page.locator('[data-log-target="review-open"]');
+    assert.equal(await review.isDisabled(), true, '결과를 기다리는 동안 [주문 확인]을 누를 수 없음');
+    await page.evaluate(() => document.querySelector('[data-log-target="review-open"]').click());
+    assert.equal(await page.locator('[data-log-target="simulate-payment"]').count(), 0);
+    // 시간 제한이 지나 결과 없이 끝나면 잠금이 풀리기 전에 장바구니를 다시 읽기 시작합니다. 잠금이 먼저 풀리면 기다림이 그쪽으로 끝납니다.
+    const unlocked = page.locator('[data-log-target="review-open"]:not([disabled])').waitFor().then(() => 'unlocked', () => 'unlocked-wait-failed');
+    assert.equal(await Promise.race([cartRequested.then(() => 'cart'), unlocked]), 'cart', '결과 없이 끝나면 잠금을 풀기 전에 장바구니를 다시 읽음');
+    await page.waitForTimeout(600);
+    assert.equal(await review.isDisabled(), true, '다시 읽는 동안에도 [주문 확인]을 누를 수 없음');
+    assert.equal(fixture.requests.filter(request => request.path.endsWith('/orders')).length, 0, '다시 읽기 전 주문 요청 0건');
+    releaseCart();
+    await page.locator('[data-log-target="review-open"][data-armed="true"]:not([disabled])').click();
+    await page.locator('[data-log-target="simulate-payment"][data-armed="true"]:not([disabled])').click();
+    await page.locator('.order-number').getByText('DEMO-042').waitFor();
+    const orders = fixture.requests.filter(request => request.path.endsWith('/orders'));
+    assert.deepEqual(orders.map(request => request.body.expected_version), [2], '다시 읽은 장바구니 버전으로 한 번 주문');
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

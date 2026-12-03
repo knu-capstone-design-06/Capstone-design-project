@@ -72,7 +72,8 @@ export function OrderPage() {
   // 키오스크가 주문 확인에서 마지막으로 물은 "이대로 주문할까요?"와 그때의 장바구니 버전입니다. 대답 하나("네")는 이 질문에 바로 한 대답이고
   // 장바구니가 그대로일 때만 주문입니다(voiceOrderCommand의 yesConfirms). backend가 질문하면(담을지 묻기 등) 지웁니다.
   const reviewAsked = useRef<{ version: number | undefined } | null>(null);
-  // 처음으로 창이 열린 동안 결과를 기다린 음성 요청이 결과를 냈는지입니다(냈으면 장바구니 반영은 그 결과가 맡음, closeRestart).
+  // 처음으로 창이 열린 동안 결과를 기다린 음성 요청이 결과를 냈는지, 또는 결과 없이 끝나 장바구니를 이미 다시 읽었는지입니다(그렇다면
+  // closeRestart는 다시 읽지 않음).
   const settledResult = useRef(false);
   const [voiceController] = useState(() => new VoiceController({
     api: createVoiceApi(), recognitionOnly: sampleMode, replySpeaker: createReplySpeaker(),
@@ -82,6 +83,9 @@ export function OrderPage() {
       if (result.status === 'needs_confirmation' || result.status === 'needs_clarification') reviewAsked.current = null;
       if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice();
     },
+    // 말로 주문을 끈 뒤 결과를 기다린 요청이 결과 없이 끝나면(요청 실패, 상태 조회의 시간 제한) 그사이 서버가 장바구니를 바꿨을 수 있으므로,
+    // 주문 조작을 다시 받기 전에 장바구니를 한 번 다시 읽습니다. settling이 풀리기 전에 불리고 읽는 동안은 처리 중(saving)이라 잠금이 이어집니다.
+    onSettledWithoutResult: () => { settledResult.current = true; rereadCartAfterVoice(); },
     beforeSubmit: text => voiceCommand.current(text),
     // 서버 안내 없이 끝난 주문(completed)에 읽고 다시 들을 확인 문장: 화면이 그때 보이는 문장입니다(장바구니를 바꿨으면 안내 자리의
     // '음성 주문을 장바구니에 반영했어요.', 바꾸지 않았으면 말로 주문 영역의 '말씀을 확인했어요.').
@@ -406,7 +410,7 @@ export function OrderPage() {
     const reread = restartCartCheck.current, voiceBack = restartVoice.current, version = restartCartVersion.current;
     restartCartCheck.current = false; restartVoice.current = false;
     // 창을 열 때 처리 중이던 음성 요청은 그 결과를 기다립니다(VoiceController settle: 그동안 주문 조작을 받지 않음, writeDisabled). 끝난 뒤에
-    // 말로 주문을 다시 켜고, 그 결과로 장바구니가 바뀌지 않았으면 서버에서 한 번 더 읽습니다(결과 없이 요청의 시간 제한으로 끝났을 때).
+    // 말로 주문을 다시 켭니다. 결과도 없고 결과 없이 끝날 때의 다시 읽기(onSettledWithoutResult)도 없었는데 장바구니가 그대로이면 서버에서 한 번 더 읽습니다.
     // 기다리는 동안 창을 다시 열거나 새 주문을 시작하면 이 이어 가기는 거둡니다(cancelContinue). 그 세션의 것일 때만 합니다.
     // 창을 열 때 둔 1-1 받아들임(restartAccepted)은 말로 주문이 다시 켜지면 되살리고, 세션이 바뀌었거나 다시 켜지지 않으면 되돌림을 알립니다.
     const session = sessionId;
@@ -432,9 +436,10 @@ export function OrderPage() {
     return pending;
   }
   // 음성 요청의 장바구니 반영과 같은 길(OrderController.refreshCartAfterVoice: 읽는 동안 처리 중이라 주문 조작을 받지 않음)로 장바구니를 다시
-  // 읽습니다. 바뀐 것이 없으면 그 길이 띄우는 '음성 주문을 장바구니에 반영했어요.' 알림은 지웁니다.
+  // 읽습니다. 바뀐 것이 없으면 그 길이 띄우는 '음성 주문을 장바구니에 반영했어요.' 알림은 지웁니다. 음성 결과의 콜백에서도 부르므로 지금 장바구니는
+  // 주문 상태에서 읽습니다.
   function rereadCartAfterVoice() {
-    const version = state.cart?.version;
+    const version = controller.getSnapshot().cart?.version;
     void controller.refreshCartAfterVoice().then(done => { if (done && controller.getSnapshot().cart?.version === version) controller.clearNotice(); });
   }
   // 2-2 결정이 연(또는 이미 열려 있던 창을 연 것으로 친) 처음으로 창의 결정 ID입니다. 두 대답 중 하나를 누르면 answered로 알립니다
