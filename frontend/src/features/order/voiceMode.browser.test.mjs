@@ -759,7 +759,7 @@ test('음성 설정 적용부: 서버 지원 수락은 같은 설정의 음성 �
   } finally { await browser.close(); }
 });
 
-test('원래대로는 음성 변경을 먼저 해제하고 다음 누름에서 수락한 서버 지원을 해제한다', async () => {
+test('음성 설정 적용부: 원래대로는 음성 변경을 먼저 해제하고 다음 누름에서 수락한 서버 지원을 해제한다', async () => {
   const session = 'voice-undo-over-server';
   const { browser, page, fixture, errors } = await open(bootstrap(session));
   try {
