@@ -58,3 +58,4 @@ EC2 중지 전에 만든 주문을 기동 후 다시 대조하려면 [비공개 
 - Jev는 관련 기능이 병합된 버전을 배포한 뒤 검증한다. 현재 범위는 개발 PC에서의 터치·음성 주문이다. [PR #107](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/107) · [PR #112](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/112)
 - 음성 키 활성화 후에는 컨테이너 재생성과 실제 마이크 주문을 확인했다. 음성 활성 상태에서 EC2 전체를 다시 중지·시작하는 검증은 후속 항목이다.
 - [기준 배포 절차](private-demo-deployment.md#1-호스트-준비)는 암호화된 루트 디스크를 사용한다. 현재 시연 호스트의 30 GiB 볼륨은 암호화가 꺼져 있다. 암호화 전환은 새 암호화 볼륨을 준비해 교체하는 별도 작업으로 기록한다. [AWS EBS 암호화 안내](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-encryption.html)
+- 자동 시작을 새 호스트에서도 재현할 수 있도록 비밀값을 제외한 `capstone-demo.service` 유닛과 `start-demo.sh`의 내용을 배포 절차에 추가한다. 배포·복귀 때 `current-release`를 갱신하는 시점과 자동 시작 확인 방법도 함께 기록한다.
