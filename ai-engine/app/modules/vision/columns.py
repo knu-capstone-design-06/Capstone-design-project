@@ -59,10 +59,16 @@ Columns (names = the ones events.py reads, then observation-only columns no rule
                         box of the latest head row with the head tracker's association rule (params.track_iou_min,
                         track_max_gap_s; 'Tracks' below): the kept box of any aid class with the highest IoU against
                         it, when that IoU is at least track_iou_min, gives its score, class and box and becomes the box
-                        followed; no box matched for longer than track_max_gap_s ends the carry. A head row whose value
-                        is 0.0 clears the box, a head row with a value replaces it, and nothing is carried before a
-                        head row. The carry does not end with the head track (the user's head can be lost for long
-                        stretches while the aid box stays).
+                        followed; no box matched for longer than track_max_gap_s ends the carry, and so does a stretch
+                        longer than track_max_gap_s with neither the main user's head box nor any body (body_state:
+                        the one person the pose follows, whoever it is): the rule main_user_reacquired reads as 'the
+                        place did not stand empty' (MainUserChange). A matched row refreshes the box followed and its
+                        matching time, never the time a head box or a body was last seen. A head row whose value is
+                        0.0 clears the box, a head row with a value replaces it, and nothing is carried before a head
+                        row. The carry outlives the head track while any body is seen (a user whose head box is
+                        detected rarely is still read), so a box left after one head row is followed for as long as a
+                        body is on the rows; the pose is not matched to the main user, so that body may be someone
+                        else's (a known limit, vision README).
   aid_head_from         under the head_centre_carry reading only: 'head' (the value of a row with the main user's head
                         box, as head_centre), 'carried' (a value followed from the latest head row), None (no value).
   iod_ratio_user        the main user's inter-ocular distance (iod_px) over a reference of the same user's face rows
@@ -948,8 +954,11 @@ class AidCarry:
     """AID_HEAD_COLUMNS + AID_CARRY_COLUMNS per frame under the head_centre_carry reading (module docstring,
     aid_head_score ...). iou_min, max_gap_s = params.track_iou_min, track_max_gap_s: the values and the rule of
     HeadTracker (the highest IoU first, at least iou_min; ended when nothing matched for more than max_gap_s), applied
-    to the main user's aid-class box. One instance per input (chain.FrameChain); reset() with the other per-user state
-    when the touch-log session changes."""
+    to the main user's aid-class box. The carry also ends when neither the main user's head box nor any body (the
+    pose's one person, whoever it is) has been seen for longer than max_gap_s: MainUserChange's rule for 'the place
+    did not stand empty' (main_user_reacquired), with the same value. A matched row refreshes the box and its matching
+    time only, never the time a head box or a body was last seen. One instance per input (chain.FrameChain); reset()
+    with the other per-user state when the touch-log session changes."""
 
     def __init__(self, iou_min: float, max_gap_s: float):
         self.iou_min, self.max_gap_s = float(iou_min), float(max_gap_s)
@@ -957,13 +966,16 @@ class AidCarry:
 
     def reset(self):
         self.box = None            # the aid-class box followed: from the latest head row, or the latest match
-        self.last_t = None         # the time of that row
+        self.last_t = None         # the time of that row (the box matching)
+        self.seen_t = None         # the latest row with the main user's head box or any body (the place not empty)
 
-    def update(self, t: float, aids, primary_box) -> dict:
+    def update(self, t: float, aids, primary_box, body: bool = False) -> dict:
         """The columns of one frame. aids = app.inference.aid.Aids with class_boxes; primary_box = the main user's head
-        box or None. A row with the head box gives aid_head_columns' value; one without it the box followed, matched
-        among the kept boxes of every aid class (a tie on IoU: the class first in the model's order, then the higher
-        score, as aid_head_columns orders them)."""
+        box or None; body = a body is seen on this row (features body_state SEEN). A row without body information
+        counts as no body, as MainUserChange reads body_state (only SEEN counts). A row with the head box gives
+        aid_head_columns' value; one without it the box followed, matched among the kept boxes of every aid class (a
+        tie on IoU: the class first in the model's order, then the higher score, as aid_head_columns orders them)."""
+        t = float(t)
         out = aid_head_columns(aids, primary_box)
         out["aid_head_from"] = None
         if primary_box is not None:
@@ -971,11 +983,16 @@ class AidCarry:
             if out["aid_head_box"] is None:        # 0.0: no aid box holds the head centre
                 self.reset()
             else:
-                self.box, self.last_t = out["aid_head_box"], float(t)
+                self.box, self.last_t, self.seen_t = out["aid_head_box"], t, t
             return out
         if self.box is None:                       # no head row with an aid box yet: nothing to follow
             return out
-        if float(t) - self.last_t > self.max_gap_s:
+        if body:
+            self.seen_t = t
+        if t - self.seen_t > self.max_gap_s:       # neither the user's head box nor any body for longer: the place
+            self.reset()                           # stood empty (MainUserChange's rule): ended
+            return out
+        if t - self.last_t > self.max_gap_s:
             self.reset()                           # nothing matched for longer than a head track lives: ended
             return out
         best = None
@@ -990,7 +1007,7 @@ class AidCarry:
         if best is not None:
             _, name, box, score = best
             out.update(aid_head_score=score, aid_head_class=name, aid_head_box=box, aid_head_from=AID_FROM_CARRIED)
-            self.box, self.last_t = box, float(t)
+            self.box, self.last_t = box, t             # the matching only: seen_t stays the user's
         return out
 
 

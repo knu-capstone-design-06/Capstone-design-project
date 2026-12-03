@@ -209,11 +209,14 @@ class ParamsTests(unittest.TestCase):   # plain Python: runs with the server pac
                          ("head_centre", "bundle", "file text"))
         o = with_options(b, {"aid_head_min": 0.6})
         rec = o.to_dict()["chain"]
-        self.assertEqual(rec["aid_head_min"], {"value": 0.6, "unit": "score 0~1", "source": "실행 옵션 --aid-head-min",
-                                               "origin": "option"})
+        self.assertEqual(rec["aid_head_min"], {"value": 0.6, "unit": "score 0~1",
+                                               "source": "실행 옵션 --aid-head-min [파일럿]", "origin": "option"})
+        self.assertIn("aid_head_min", o.pilot_fields())          # a boundary given as an option is a [파일럿] value
         self.assertEqual((o.chain.aid_rule, rec["aid_rule"]["origin"]), ("head_centre", "bundle"))
         o2 = with_options(load_bundle(None), {"aid_rule": "head_centre"})
         self.assertEqual((o2.to_dict()["chain"]["aid_rule"]["origin"], o2.chain.aid_head_min), ("option", None))
+        self.assertEqual(o2.to_dict()["chain"]["aid_rule"]["source"], "실행 옵션 --aid-rule")   # a switch: plain
+        self.assertNotIn("aid_rule", o2.pilot_fields())
         self.assertIs(with_options(b, {}), b)
         for bad in ({"aid_head_min": 2.0}, {"aid_rule": "largest"}, {"no_such_value": 1}):
             with self.assertRaises(ValueError, msg=repr(bad)):
@@ -1364,10 +1367,11 @@ class ColumnsTests(unittest.TestCase):
         out = carry.update(0.4, frame({"crutch": ([user], [0.3])}), None)     # any aid class
         self.assertEqual(value(out), (0.3, "crutch", "carried"))
         self.assertEqual(carry.update(0.5, frame({"wheelchair": ([other], [0.9])}), None), none)  # IoU 0: no value
-        self.assertEqual(value(carry.update(1.4, frame({"wheelchair": ([user], [0.6])}), None)),
+        # the box-matching gap, with a body seen on the row (the place not empty: only the matching can end it)
+        self.assertEqual(value(carry.update(1.4, frame({"wheelchair": ([user], [0.6])}), None, body=True)),
                          (0.6, "wheelchair", "carried"))                     # 1.0 s since the last match: alive
-        self.assertEqual(carry.update(2.5, frame({"wheelchair": ([user], [0.6])}), None), none)   # 1.1 s: ended
-        self.assertEqual(carry.update(2.6, frame({"wheelchair": ([user], [0.6])}), None), none)   # and stays ended
+        self.assertEqual(carry.update(2.5, frame({"wheelchair": ([user], [0.6])}), None, body=True), none)  # 1.1 s
+        self.assertEqual(carry.update(2.6, frame({"wheelchair": ([user], [0.6])}), None, body=True), none)  # ended
         carry.update(3.0, seed, head)
         out = carry.update(3.1, frame({"wheelchair": ([low], [0.8])}), head)
         self.assertEqual(value(out), (0.0, None, "head"))                    # a 0.0 head row clears the box
@@ -1379,6 +1383,34 @@ class ColumnsTests(unittest.TestCase):
         self.assertEqual((value(out), out["aid_head_box"]), ((0.5, "wheelchair", "carried"), tuple(other)))
         carry.reset()                                                        # a new touch-log session
         self.assertEqual(carry.update(4.3, seed, None), none)
+
+    def test_aid_carry_ends_when_neither_the_users_head_box_nor_a_body_is_seen(self):
+        """The second end of the head_centre_carry reading (review of 2026-12-02 on #109): the time a head box or a
+        body was last seen (a row with the main user's head box or any body) is kept apart from the box matching. A
+        matched row without either does not refresh it, so the carry ends once that time is more than
+        track_max_gap_s back, even while the box keeps matching; a row with a body, whoever's, refreshes it
+        (MainUserChange's 'the place did not stand empty')."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.columns import AID_CARRY_COLUMNS, AID_HEAD_COLUMNS, AidCarry
+        from app.modules.vision.params import PilotParams
+        classes = ("pedestrian", "crutch", "cane", "walker", "wheelchair")
+        p = PilotParams()
+        head, user = (0.40, 0.10, 0.50, 0.30), [0.30, 0.05, 0.70, 0.95]      # the user box holds the head centre
+        seed = Aids(np.zeros((0, 4)), np.zeros(0), np.zeros((0, 5)), classes, (640, 480), {},
+                    {**{c: (np.zeros((0, 4)), np.zeros(0)) for c in classes[1:4]},
+                     "wheelchair": (np.array([user], float), np.array([0.6]))})
+        none = dict.fromkeys(AID_HEAD_COLUMNS + AID_CARRY_COLUMNS)
+        carry = AidCarry(p.track_iou_min, p.track_max_gap_s)
+        gap = round(p.track_max_gap_s / DT)                                  # rows of DT within the bound
+        carry.update(0.0, seed, head)                                        # the head row: the user seen at 0.0
+        got = [carry.update(round(k * DT, 6), seed, None)["aid_head_from"] for k in range(1, gap + 3)]
+        self.assertEqual(got, ["carried"] * gap + [None, None])              # ended after track_max_gap_s, stays
+        carry.update(2.0, seed, head)
+        got = [carry.update(round(2.0 + k * DT, 6), seed, None, body=(k == 5))["aid_head_from"]
+               for k in range(1, 5 + gap + 2)]                               # a body at 2.5 s: seen again then
+        self.assertEqual(got, ["carried"] * (5 + gap) + [None])
+        self.assertEqual(carry.update(9.0, seed, None, body=True), none)      # ended: a body alone starts nothing
 
     def test_main_user_change_records_the_size_of_the_head_that_took_over(self):
         """The owner's suggestion (2026-11-22): a person behind is smaller and becomes the next user by stepping
@@ -2939,6 +2971,63 @@ class FrameChainTests(unittest.TestCase):
         got = [fc.process(f)["aid_head_from"] for f in frames(20)]
         self.assertEqual(got, ["head"] * 3 + ["carried"] * 7 + [None] * 10)
 
+    def test_a_box_left_alone_after_the_user_is_not_read_as_the_users_aid(self):
+        """Review of 2026-12-02 on #109 (a wrong offer from a box alone): one row with the main user's head box, then
+        the user's wheelchair-class box alone for 60 s, with no head box and no body. The carry ends
+        track_max_gap_s after the head row; the window ending there reads the stretch it bridged, and from the next
+        segment on no window's contract scene tag says aid_use true. Once the window holds no carried row it answers
+        aid_use unknown (no_main_user_box), as head_centre does, up to 60 s. The second half stands for the reading's
+        purpose, not for an unbounded carry: a seated user whose head box is missed while the body is seen (any
+        body: the rule does not tell whose), so the carry goes on to 60 s and aid_use stays true with the class."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        classes = ("pedestrian", "crutch", "cane", "walker", "wheelchair")
+        head, wheel = [0.38, 0.22, 0.62, 0.58], [0.28, 0.12, 0.72, 0.97]   # the wheel box holds the head centre
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        n = 601                                                            # 0.0 .. 60.0 s
+
+        def aids(img):
+            return Aids(np.zeros((0, 4)), np.zeros(0), np.zeros((0, 5)), classes, (img.shape[1], img.shape[0]),
+                        {"infer": 0.0}, {"crutch": empty, "cane": empty, "walker": empty,
+                                         "wheelchair": (np.array([wheel]), np.array([0.8]))})
+
+        def run(rule, body):
+            chain = dict(aid_rule=rule, aid_head_min=0.5)
+            schedule = [fake_inference()] + [fake_inference(face=False, body=body) for _ in range(n - 1)]
+            fc = FrameChain(FakeModels(schedule), PilotParams(**chain), ScheduledHeads([[head]] + [[]] * (n - 1)),
+                            aids=aids)
+            rows = [fc.process(f) for f in frames(n)]
+            judge = WindowJudge(bundle(**chain))
+            tags = {}
+            for k in range(1, 61):                                         # one window per segment_s (1.0 s)
+                rec = judge.evaluate(rows[:10 * k + 1], float(k))
+                (tag,) = [t for t in rec["contract"]["extension"]["observations"]["scene_tags"]
+                          if t["name"] == "aid_use"]
+                tags[float(k)] = tag
+            return rows, tags
+        p, sp = PilotParams(), bundle().situation
+        gap = round(p.track_max_gap_s / DT)
+        rows, tags = run("head_centre_carry", body=False)
+        _, centre = run("head_centre", body=False)
+        self.assertEqual([r["aid_head_from"] for r in rows[:gap + 2]], ["head"] + ["carried"] * gap + [None])
+        self.assertEqual({r["aid_head_from"] for r in rows[gap + 1:]}, {None})
+        last = rows[gap]["t_s"]                                            # the carry's last row
+        self.assertAlmostEqual(last, p.track_max_gap_s)
+        self.assertEqual([t for t, tag in tags.items() if tag["status"] is True], [1.0])   # the bridged stretch only
+        for t, tag in tags.items():
+            if t - sp.window_s > last:                                     # no carried row left in the window
+                self.assertEqual((tag["status"], tag["unknown_reason"]), ("unknown", "no_main_user_box"), t)
+                self.assertEqual((tag["status"], tag["unknown_reason"]),
+                                 (centre[t]["status"], centre[t]["unknown_reason"]), t)
+        self.assertEqual((tags[60.0]["status"], tags[60.0]["unknown_reason"]), ("unknown", "no_main_user_box"))
+        # the reading's purpose: a seated user whose head box is missed while the body is seen is still read
+        rows, tags = run("head_centre_carry", body=True)
+        self.assertEqual([r["aid_head_from"] for r in rows], ["head"] + ["carried"] * (n - 1))
+        self.assertIs(tags[60.0]["status"], True)
+        self.assertEqual({e["obs"]: e["value"] for e in tags[60.0]["evidence"]}["aid_class"], "wheelchair")
+
     def test_the_phone_input_opens_the_3_2_wait_through_the_phone_path(self):
         """The phone input is off by default (columns absent, phone_use unknown); with it, a phone in the main user's
         hand in every segment while the user looks away from the screen, no touch and the body still make phone_use
@@ -3840,7 +3929,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual({k: (chain[k]["value"], chain[k]["origin"], chain[k]["source"])
                           for k in ("aid_rule", "aid_head_min")},
                          {"aid_rule": ("head_centre", "option", "실행 옵션 --aid-rule"),
-                          "aid_head_min": (0.4, "option", "실행 옵션 --aid-head-min")})
+                          "aid_head_min": (0.4, "option", "실행 옵션 --aid-head-min [파일럿]")})
         for extra in (["--aid-rule", "head_centre"], ["--aid-head-min", "0.4"],
                       ["--aid-model", "aid.onnx", "--aid-rule", "largest"],
                       ["--aid-model", "aid.onnx", "--aid-head-min", "1.5"],
