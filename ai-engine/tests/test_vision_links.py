@@ -33,26 +33,37 @@ BACKEND_DIR = os.path.join(os.path.dirname(AI_ENGINE_DIR), "backend")
 BACKEND_RULE_TABLE = os.path.join(BACKEND_DIR, "app", "modules", "decision", "rule_table.py")
 
 # Runs one window through backend/app/modules/decision (rule_table.decide on a fresh session state) and prints what
-# the decision layer read: whether the situation is known, the evidence counts, the decision and the Jev state.
+# the decision layer read: whether the situation is known, the evidence counts and the decision's transition.
 BACKEND_SCRIPT = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
-from app.modules.decision.rule_table import decide, evidence_counts, jev_state, situation_known
+from app.modules.decision.rule_table import decide, evidence_counts, situation_known
 from app.modules.decision.schemas import PILOT_PARAMS, SessionState, WindowInput
 inp = WindowInput(**json.load(sys.stdin))
 d = decide(inp, SessionState(), PILOT_PARAMS)
 print(json.dumps({"known": situation_known(inp.situation), "evidence": evidence_counts(inp.situation),
-                  "transition": d.transition, "support": d.support,
-                  "jev_situation": (d.jev_request or {}).get("state", {}).get("situation")}))
+                  "transition": d.transition}))
+"""
+# Prints the backend's own 4-2 pause values (its PILOT_PARAMS), so the test builds its pause from them.
+BACKEND_PAUSES = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from app.modules.decision.schemas import PILOT_PARAMS
+print(json.dumps({"lost_pause_s": PILOT_PARAMS.lost_pause_s,
+                  "lost_pause_s_vision": PILOT_PARAMS.lost_pause_s_vision}))
 """
 
 
-def backend_window(**fields) -> dict:
-    run = subprocess.run([sys.executable, "-I", "-c", BACKEND_SCRIPT, BACKEND_DIR], input=json.dumps(fields),
+def backend_run(script: str, fields: dict) -> dict:
+    run = subprocess.run([sys.executable, "-I", "-c", script, BACKEND_DIR], input=json.dumps(fields),
                          capture_output=True, text=True, encoding="utf-8", timeout=60)
     if run.returncode != 0:
         raise AssertionError(f"backend script failed: {run.stderr}")
     return json.loads(run.stdout)
+
+
+def backend_window(**fields) -> dict:
+    return backend_run(BACKEND_SCRIPT, fields)
 
 
 def looking_around_rows():
@@ -97,29 +108,36 @@ class DecisionViewTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_NUMPY and os.path.isfile(BACKEND_RULE_TABLE), "numpy or the backend's rule table missing")
 class BackendReadsTheViewTests(unittest.TestCase):
-    """The backend's rule table on origin/main reads the new view; the old keys (tag, evidence_ids) it reads as no
-    situation. Scene 4-2: a pause of 4.5 s after choosing opens the highlight only with the lowered pause, which the
-    looking_around tag gives (gaze left unknown so that only the tag can lower it)."""
+    """The backend's rule table in this tree reads the new view as a known situation with its evidence counts; the
+    old keys (tag, evidence_ids) it reads as no situation. The pause after choosing lies between the backend's two
+    4-2 pause values (read from its PILOT_PARAMS, so the test follows them): with the new view a decision opens (the
+    looking_around tag lowers the pause; gaze left unknown so that only the tag can), with the old keys none does.
+    Which support opens is the backend's own tests' matter (backend/app/modules/decision/tests)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pauses = backend_run(BACKEND_PAUSES, {})
 
     def setUp(self):
         from app.modules.vision.chain import WindowJudge
         rows = looking_around_rows()
         self.ext = WindowJudge(bundle()).evaluate(rows, rows[-1]["t_s"])["contract"]["extension"]
+        low, high = self.pauses["lost_pause_s_vision"], self.pauses["lost_pause_s"]
+        self.assertLess(low, high)                          # the lowered pause is below the plain one
         self.window = {"t": 10.0, "measurable": True, "screen": "menu", "steps_left": 2, "gaze": None,
-                       "pause_s": 4.5, "backs_recent": 0}
+                       "pause_s": (low + high) / 2.0, "backs_recent": 0}   # between the two: no value of its own
 
-    def test_the_new_view_is_a_known_situation_and_lowers_the_pause(self):
+    def test_the_new_view_is_a_known_situation_and_opens_a_decision(self):
         out = backend_window(**self.window, situation=self.ext["decision_situation"])
         self.assertTrue(out["known"])
         self.assertEqual(out["evidence"], {"dwell_no_touch": 1, "yaw_sweep_offscreen": 2})
-        self.assertEqual((out["transition"], out["support"]), ("open", "highlight_next_action"))
-        self.assertEqual(out["jev_situation"]["tag"], "looking_around")
+        self.assertNotEqual(out["transition"], "none")
 
     def test_the_old_keys_read_as_no_situation(self):
         out = backend_window(**self.window, situation=self.ext["situation"])
         self.assertFalse(out["known"])
         self.assertEqual(out["evidence"], {})
-        self.assertEqual(out["transition"], "none")                       # 4.5 s is below the unlowered 8.0 s
+        self.assertEqual(out["transition"], "none")                       # below the unlowered pause
 
 
 # --- the touch entry ----------------------------------------------------------------------------------------------
