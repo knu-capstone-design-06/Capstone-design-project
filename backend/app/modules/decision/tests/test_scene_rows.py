@@ -190,6 +190,19 @@ class NewCustomerEventTests(unittest.TestCase):
         self.press(4, 6)
         self.assertEqual(self.state().user_changed_pending, [], "the first press after it uses it, row or not")
 
+    def test_the_server_time_the_event_reached_the_backend_is_kept_when_it_becomes_pending(self):
+        self.service.add_vision("s1", engine_post(1, change=90, user_changed=True), received_at=at(100))
+        self.assertIsNone(self.state().user_changed_at, "only remembered (no first press): no moment kept")
+        self.press(0, 2)
+        self.service.add_vision("s1", engine_post(2), received_at=at(101))
+        self.service.add_vision("s1", engine_post(3, change=40, user_changed=True), received_at=at(102))
+        self.service.add_vision("s1", engine_post(4, change=40, user_changed=True), received_at=at(103))
+        self.assertEqual((self.state().user_changed_pending, self.state().user_changed_at), ([A], at(102)),
+                         "the window that made it pending, not the later one with the same id")
+        self.service.add_vision("s1", engine_post(5, change=120, user_changed=True), received_at=at(105))
+        self.assertEqual((self.state().user_changed_pending, self.state().user_changed_at),
+                         ([A, "main_user_changed@120"], at(105)), "two events pending: the later one's arrival")
+
     def test_one_change_true_in_three_windows_around_the_first_press_is_no_event(self):
         # The situation window (3 s) moves by 1 s: one change is true in about three windows, with the same event id.
         self.service.add_vision("s1", engine_post(1, change=40, user_changed=True))   # before any /features window
@@ -561,6 +574,32 @@ class RecentSignalsTests(unittest.TestCase):
                          {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None},
                          "no block in this window (the switch off)")
 
+    def sums(self, t, missing=(), first=1):
+        """The sums of the 1 s window (t - 1, t] after the session's 1 s windows ending first .. t - 1, each with a fix,
+        a zoom attempt, a miss and a back, all with their starts; the windows ending in `missing` did not come."""
+        earlier = [(float(end), self.counts(1, 1, 1, 1), float(end - 1)) for end in range(first, t) if end not in missing]
+        return recent_signals(self.counts(1, 1, 1, 1), earlier, float(t), P.touch_span_s, float(t - 1))
+
+    def test_a_missing_window_makes_every_sum_unknown_while_it_lies_in_the_span(self):
+        # The AI owner's review of #107 (minor 5): a window that did not come is not counted as zero.
+        unknown = {"fixes_recent": None, "zoom_attempt": None, "misses_recent": None, "backs_recent": None}
+        self.assertEqual(self.sums(8, missing={6}), unknown, "(5, 6] is missing inside (3, 8)")
+        self.assertEqual([self.sums(t, missing={6})["backs_recent"] for t in (5, 7, 8, 9, 10, 11)],
+                         [5, None, None, None, None, 5], "whole again once the window ending 6 s is out of (t - 5, t)")
+        self.assertEqual(self.sums(10, missing={4}), {"fixes_recent": 5, "zoom_attempt": True, "misses_recent": 5,
+                                                      "backs_recent": 5}, "a gap that ends before the span: whole")
+
+    def test_the_sessions_first_windows_have_nothing_missing_before_them(self):
+        self.assertEqual(self.sums(3)["backs_recent"], 3, "the windows ending 1 s and 2 s, and this one")
+        self.assertEqual(self.sums(14, first=11)["backs_recent"], 4, "a session whose first window ends at 11 s")
+
+    def test_a_window_without_its_start_is_not_checked(self):
+        earlier = [(float(end), self.counts(1, backs=1)) for end in (7, 9)]            # records made without window_start
+        self.assertEqual(recent_signals(self.counts(1, backs=1), earlier, 10.0, P.touch_span_s, 9.0)["backs_recent"], 3,
+                         "(7, 8] did not come, but the window ending 9 s has no start to tell it: summed as before")
+        self.assertEqual(recent_signals(self.counts(1, backs=1), [(7.0, self.counts(1, backs=1), 6.0)], 10.0,
+                                        P.touch_span_s)["backs_recent"], 2, "this window's start not given")
+
 
 def changed_state(*ids):
     """A session that has had its first press and holds unused new-customer events (engine event ids; A by default)."""
@@ -614,6 +653,32 @@ class NewCustomerRowTests(unittest.TestCase):
                          "a window that is not measurable cannot open 2-2, so the event waits")
         state, (asked,) = play(SessionState(), line(10, taps=0, voice_inputs=1))
         self.assertFalse(state.first_press, "a voice input is not the session's first press")
+
+    def test_a_press_that_withdraws_a_highlight_for_a_changed_target_uses_the_event(self):
+        # Unlike a press that only withdraws, its window read the rows: with a cart 2-2 replaces the highlight, with an
+        # empty cart the event is used and nothing opens.
+        dialog = line(10, taps=0, options_open=True, cart_items=0, pause_s=P.lost_pause_s)
+        for cart, after in ((0, ("withdraw", HIGHLIGHT)), (1, ("replace", SWAP))):
+            with self.subTest(cart=cart):
+                state, (shown,) = play(SessionState(first_press=True), dialog)
+                state.user_changed_seen, state.user_changed_pending = [A], [A]
+                state, (closed,) = play(state, line(11, options_open=False, cart_items=cart))
+                self.assertEqual(((closed.transition, closed.support), state.user_changed_pending), (after, []))
+
+    def test_a_voice_input_reads_the_cart_its_request_was_accepted_on(self):
+        # Review of #107 on 3e2a1bd (major 3): the cart the new customer found, not the one their own spoken order filled.
+        state, (none,) = play(changed_state(), line(10, taps=0, voice_inputs=1, cart_items=1, voice_cart_items=0))
+        self.assertEqual((opened(none), state.user_changed_pending), (None, []),
+                         "left empty: no question, and the event is used")
+        _, (asked,) = play(changed_state(), line(10, taps=0, voice_inputs=1, cart_items=2, voice_cart_items=1))
+        self.assertEqual((opened(asked), asked.cues["cart_items"]), (SWAP, 1), "left with an item: the question")
+        _, (asked,) = play(changed_state(), line(10, taps=0, voice_inputs=1, cart_items=1, voice_cart_items=None))
+        self.assertEqual(opened(asked), SWAP, "not known: this window's cart, as before")
+        state, (none,) = play(changed_state(), line(10, taps=1, voice_inputs=1, cart_items=1, voice_cart_items=0))
+        self.assertEqual((opened(none), state.user_changed_pending), (None, []),
+                         "left empty: no question, also with a press in the window")
+        _, (asked,) = play(changed_state(), line(10, taps=1, voice_inputs=0, cart_items=1, voice_cart_items=None))
+        self.assertEqual(opened(asked), SWAP, "a press without a voice input: its window's cart")
 
     def test_not_without_the_event_the_press_or_the_cart(self):
         _, (none,) = play(SessionState(first_press=True), line(10, cart_items=1))
@@ -675,6 +740,15 @@ class SupportChoiceCandidateTests(unittest.TestCase):
         state, questions = SupportChoiceStage(P).build(StageInput(inp, SessionState(), decide(inp, SessionState(), P), None))
         self.assertEqual(state["candidates"], [HIGHLIGHT])
         self.assertEqual(list(questions["support_choice"]["criteria"]), [HIGHLIGHT, NO_SUPPORT])
+
+    def test_with_1_2_the_only_candidate_no_question_is_built(self):
+        # Review of #107 on 3e2a1bd (minor 4): the low screen alone would leave `none` as the question's one choice.
+        from app.modules.decision.jev_questions import StageInput, SupportChoiceStage
+        from app.modules.decision.rule_table import allowed_supports
+        inp = line(10, tags={SEATED: True})                                     # 1-2 by name; no back, no pause
+        self.assertEqual(allowed_supports(inp, SessionState(), P), [LOWER])
+        self.assertIsNone(SupportChoiceStage(P).build(StageInput(inp, SessionState(), decide(inp, SessionState(), P),
+                                                                 None)))
 
 
 FACING_TREMOR = {"fixes_recent": P.tremor_miss_min, "gaze": True}   # what opens 4-1 while facing the screen
@@ -1062,6 +1136,57 @@ class VoiceInputBookkeepingTests(unittest.TestCase):
         now["t"] = T0 + RETENTION + timedelta(seconds=1)
         self.assertEqual(repository.state("s1").voice_used, [], "dropped with the idle session's state")
 
+    def test_the_cart_of_the_earliest_unused_request_is_the_one_read(self):
+        service = DecisionService(DecisionRepository(), P, None, stages=())
+        carts = {"r1": (at(1), 2), "r2": (at(2), 0), "r3": (at(3), None)}       # earliest accepted first
+        self.assertEqual(service.voice_cart("s1", carts), 2)
+        service.voice_inputs("s1", frozenset({"r1"}), use=True)
+        self.assertEqual(service.voice_cart("s1", carts), 0, "r1 used: the next one's")
+        service.voice_inputs("s1", frozenset({"r2"}), use=True)
+        self.assertIsNone(service.voice_cart("s1", carts), "accepted without the value")
+        service.voice_inputs("s1", frozenset({"r3"}), use=True)
+        self.assertIsNone(service.voice_cart("s1", carts), "none waits")
+
+    def test_requests_accepted_before_a_pending_change_reached_the_backend_are_no_longer_counted(self):
+        repository = DecisionRepository()
+        service = DecisionService(repository, P, None, stages=())
+        accepted = {"r1": (at(1), 1), "r2": (at(5), 0), "r3": (at(6), 2)}
+        self.assertEqual(service.retire_previous_voice("s1", accepted), (), "no event pending: nothing changes")
+        state = repository.state("s1")
+        state.user_changed_pending, state.user_changed_at = [A], at(5)           # the change reached the backend at 5
+        repository.save_state("s1", state)
+        self.assertEqual(service.retire_previous_voice("s1", accepted), ("r1",), "before it only; at it is not before")
+        self.assertEqual(service.voice_inputs("s1", frozenset(accepted), use=False), 2)
+        self.assertEqual(service.voice_cart("s1", accepted), 0, "the earliest request after it")
+        self.assertEqual(service.retire_previous_voice("s1", accepted), (), "once")
+        state = repository.state("s1")
+        state.user_changed_pending = []                                         # the event used
+        repository.save_state("s1", state)
+        self.assertEqual(service.voice_inputs("s1", frozenset(accepted), use=False), 2, "r1 does not come back")
+
+    def test_once_the_event_is_used_no_request_is_retired(self):
+        repository = DecisionRepository()
+        service = DecisionService(repository, P, None, stages=())
+        state = repository.state("s1")
+        state.user_changed_pending, state.user_changed_at = [], at(5)           # an event came at 5 and was used
+        repository.save_state("s1", state)
+        accepted = {"r1": (at(1), 1)}
+        self.assertEqual(service.retire_previous_voice("s1", accepted), (), "no event pending: nothing is retired")
+        self.assertEqual(service.voice_inputs("s1", frozenset(accepted), use=False), 1)
+
+    def test_a_request_accepted_at_the_same_server_time_as_the_change_counts_as_the_new_customers(self):
+        # Both moments given, no clock: a tie is not "before"; one microsecond earlier is.
+        repository = DecisionRepository()
+        service = DecisionService(repository, P, None, stages=())
+        state = repository.state("s1")
+        state.user_changed_pending, state.user_changed_at = [A], at(5)
+        repository.save_state("s1", state)
+        accepted = {"earlier": (at(5) - timedelta(microseconds=1), 0), "tie": (at(5), 1)}
+        self.assertEqual(service.retire_previous_voice("s1", accepted), ("earlier",))
+        counted = service.voice_inputs("s1", frozenset(accepted), use=False)
+        self.assertEqual((counted, service.voice_cart("s1", accepted)), (1, 1),
+                         "the tie is counted, with the cart it was accepted on")
+
 
 class HeldModeAskTests(unittest.TestCase):
     """A held ask of one screen mode (or the 2-1 help ring) goes at the first window that shows another mode on, in its
@@ -1232,6 +1357,8 @@ class NextActionRowTests(unittest.TestCase):
         _, (review,) = play(SessionState(), line(10, screen="review", options_open=False, cart_items=2, **back))
         self.assertEqual((opened(menu), opened(review)), (None, None),
                          "just back from the review screen: not pointed at [주문 확인] at once, nor at [주문하기]")
+        _, (review,) = play(SessionState(), line(10, screen="review", **back))
+        self.assertIsNone(opened(review), "the review screen's exclusion reads no pilot input: with the switch off too")
 
     def test_with_the_options_dialog_open_on_the_menu_4_2_opens_on_the_add_button(self):
         for opening in LOST:
@@ -1255,8 +1382,11 @@ class NextActionRowTests(unittest.TestCase):
                                                             cart_items=cart, pause_s=P.lost_pause_s))
                     self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "order-submit"))
 
-    def test_a_kept_highlight_follows_the_screen_it_is_answered_on(self):
+    def test_a_kept_highlight_keeps_its_target_and_a_changed_target_withdraws_it(self):
+        # The target of a window (execution()), then a 4-2 held on [담기] (cart-add): the same target keeps it with its
+        # answer; another target, or none, withdraws it without shutting its screen scope.
         from app.modules.decision.rule_table import execution
+        from app.modules.sessions.service import support_answer
         menu = line(10, taps=0, options_open=False, cart_items=1, pause_s=P.lost_pause_s)
         self.assertEqual(execution(HIGHLIGHT, menu)["target_id"], "review-open")
         self.assertEqual(execution(HIGHLIGHT, replace(menu, options_open=True))["target_id"], "cart-add")
@@ -1264,6 +1394,98 @@ class NextActionRowTests(unittest.TestCase):
         self.assertIsNone(execution(HIGHLIGHT, replace(menu, cart_items=None))["target_id"], "a cart not known: none")
         self.assertIsNone(execution(HIGHLIGHT, replace(menu, options_open=None))["target_id"], "as before")
         self.assertEqual(execution(HIGHLIGHT, replace(menu, screen="review"))["target_id"], "order-submit")
+        dialog = line(10, taps=0, options_open=True, cart_items=0, pause_s=P.lost_pause_s)
+        later = replace(dialog, t=11, pause_s=P.lost_pause_s + 1)
+        held, (shown, kept) = play(SessionState(first_press=True), dialog, later)
+        self.assertEqual((shown.transition, kept.transition, kept.decision_id), ("open", "keep", shown.decision_id))
+        self.assertEqual(support_answer(kept, later).target_id, "cart-add")
+        for changed in (replace(menu, t=12, taps_segment=1, pause_s=0.0), replace(menu, t=12, cart_items=0),
+                        replace(menu, t=12, cart_items=None), replace(menu, t=12, options_open=None)):
+            with self.subTest(target=execution(HIGHLIGHT, changed)["target_id"], cart=changed.cart_items,
+                              options_open=changed.options_open):
+                after, (gone,) = play(held, changed)
+                self.assertEqual((gone.transition, gone.reason, gone.decision_id),
+                                 ("withdraw", "withdraw condition target_changed", shown.decision_id))
+                self.assertEqual((after.held, [w for w in after.withdrawn if w["support"] == HIGHLIGHT]), (None, []),
+                                 "its screen scope stays open")
+
+    def test_after_add_the_highlight_goes_and_a_pause_on_the_menu_opens_a_new_one_on_the_review_button(self):
+        # Review of #107 on 3e2a1bd (minor 8): a pause in the options dialog opens 4-2 on [담기]; the [담기] press (the
+        # dialog closed, one item) withdraws it; a later pause on the plain menu with that item opens 4-2 on
+        # [주문 확인] under a new id.
+        from app.modules.sessions.service import support_answer
+        steps = (line(10, taps=0, options_open=True, cart_items=0, pause_s=P.lost_pause_s),
+                 line(11, options_open=False, cart_items=1, pause_s=0.0),
+                 line(19, taps=0, options_open=False, cart_items=1, pause_s=P.lost_pause_s))
+        _, decisions = play(SessionState(first_press=True), *steps)
+        self.assertEqual([(d.transition, d.decision_id) for d in decisions],
+                         [("open", "d0001"), ("withdraw", "d0001"), ("open", "d0002")])
+        self.assertEqual([(a.name, a.target_id) for a in map(support_answer, decisions, steps)],
+                         [(HIGHLIGHT, "cart-add"), (None, None), (HIGHLIGHT, "review-open")])
+
+    def test_a_back_opens_the_add_highlight_once_in_a_screen_visit(self):
+        # Items added one after another within touch_span_s of the back. The highlight the back opened goes with the
+        # first [담기]; the back does not open it again in that visit, a pause still does, and the next visit's back
+        # does too.
+        back = {"backs_recent": P.lost_back_min}
+        state, decisions = play(SessionState(first_press=True),
+                                line(10, options_open=False, cart_items=1, **back),
+                                line(11, options_open=True, cart_items=1, **back),
+                                line(12, options_open=False, cart_items=2, **back),
+                                line(13, options_open=True, cart_items=2, **back),
+                                line(14, options_open=False, cart_items=3, **back))
+        self.assertEqual([(d.transition, d.decision_id) for d in decisions],
+                         [("none", None), ("open", "d0001"), ("withdraw", "d0001"), ("none", None), ("none", None)])
+        self.assertEqual(decisions[1].cues["held_by"], ["back"])
+        state, (paused,) = play(state, line(22, taps=0, options_open=True, cart_items=3, pause_s=P.lost_pause_s))
+        self.assertEqual((paused.transition, paused.decision_id, paused.cues["held_by"]), ("open", "d0002", ["pause"]))
+        _, (review, menu) = play(state, line(23, screen="review", cart_items=3, progress_segment=True),
+                                 line(24, options_open=True, cart_items=3, **back))
+        self.assertEqual((review.transition, menu.transition, menu.cues["held_by"]), ("withdraw", "open", ["back"]),
+                         "a new screen visit: the back opens it again")
+
+    def test_a_highlight_kept_in_a_window_that_is_not_measurable_answers_its_own_target(self):
+        # One id, one target, also without a face or a press.
+        from app.modules.sessions.service import support_answer
+        dialog = line(10, taps=0, options_open=True, cart_items=0, pause_s=P.lost_pause_s)
+        held, (shown,) = play(SessionState(first_press=True), dialog)
+        for quiet in (replace(dialog, t=11, measurable=False, options_open=False, cart_items=1),
+                      replace(dialog, t=11, measurable=False, screen="review", steps_left=1)):
+            with self.subTest(screen=quiet.screen, options_open=quiet.options_open):
+                _, (kept,) = play(held, quiet)
+                answer = support_answer(kept, quiet)
+                self.assertEqual((kept.transition, answer.decision_id, answer.target_id, answer.steps_left),
+                                 ("keep", shown.decision_id, "cart-add", quiet.steps_left))
+
+    def test_a_highlight_on_the_order_button_goes_on_a_back_and_a_pause_on_the_menu_opens_a_new_one(self):
+        # A highlight on [주문하기] goes when the customer goes back, and a pause on the menu opens a new one on
+        # [주문 확인].
+        review = line(10, screen="review", taps=0, options_open=False, cart_items=1, pause_s=P.lost_pause_s)
+        state, (shown,) = play(SessionState(first_press=True), review)
+        self.assertEqual((opened(shown), shown.execution["target_id"]), (HIGHLIGHT, "order-submit"))
+        state, (gone,) = play(state, line(11, options_open=False, cart_items=1, backs_recent=1, pause_s=0.0))
+        self.assertEqual((gone.transition, gone.reason), ("withdraw", "withdraw condition target_changed"))
+        _, (again,) = play(state, line(19, taps=0, options_open=False, cart_items=1, backs_recent=0,
+                                       pause_s=P.lost_pause_s))
+        self.assertEqual((again.transition, again.decision_id, again.execution["target_id"]),
+                         ("open", "d0002", "review-open"))
+
+    def test_a_highlight_left_without_a_target_goes_and_the_help_ring_can_open(self):
+        # The options dialog closed without adding (empty cart): the 4-2 held on [담기] has no target left and goes, so
+        # the rank-8 2-1 help ring, which a held 4-2 keeps out (_transition), opens with the face still close (the
+        # 크게 보기 ask lapsed earlier in this screen visit).
+        near = {APPROACH: True}
+        lapse = 10 + P.no_response_s
+        state, (ask,) = play(SessionState(), line(10, tags=near))
+        self.assertEqual(opened(ask), LARGE_TEXT)
+        state, (highlight,) = play(state, line(lapse, taps=0, tags=near, options_open=True, cart_items=0,
+                                               pause_s=P.lost_pause_s))
+        self.assertEqual((opened(highlight), highlight.execution["target_id"]), (HIGHLIGHT, "cart-add"),
+                         "the ask lapsed; no ring inside the dialog")
+        state, (closed,) = play(state, line(lapse + 1, tags=near, options_open=False, cart_items=0))
+        self.assertEqual((closed.transition, closed.reason), ("withdraw", "withdraw condition target_changed"))
+        _, (ring,) = play(state, line(lapse + 2, taps=0, tags=near, options_open=False, cart_items=0))
+        self.assertEqual((opened(ring), ring.execution["target_id"]), (LARGE_VIEW, "support-toggle"))
 
 
 def phone_line(t, measurable=True, name="none", status=True, tag=PHONE, taps=0, **fields):

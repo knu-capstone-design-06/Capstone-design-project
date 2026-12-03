@@ -9,9 +9,12 @@ carry its own scope (Row.scope: the session for 1-1 and 1-2, the event for 2-2);
 from the tag or the screen visit. (3) 4-2 points at the next button and opens where there is one: on the menu with
 the options dialog known closed only with a cart known not empty and a pause, pointing at [주문 확인] (with an empty
 or unknown cart nothing is chosen yet, nothing to point at: no row); on the review screen at [주문하기] on a pause
-only; a back opens it only with the dialog open ([담기]) or its state not known. The vision table opens it on a back
-or a pause on every screen with steps left. The dialog's state and the cart are read only under the demonstration
-switch, so this is a difference of the switch, awaiting the owners' word. The other rows are kept row for row.
+only; a back opens it neither on the menu with the dialog known closed nor on the review screen (on the menu it
+points at [담기] with the dialog open, at nothing with the dialog's state not known). The vision table opens it on a
+back or a pause on every screen with steps left. The dialog's state and the cart are read only under the
+demonstration switch, so the menu's conditions are a difference of the switch; the review screen's exclusion of a
+back reads neither and acts in both modes (with the switch off a back on the review screen opens no 4-2, where the
+vision table and rule_table_v0 open it). Both await the owners' word. The other rows are kept row for row.
 decide() is a pure function of (window input, session state, params) and returns one decision per window; apply() /
 tick() / react() change the session state the way JP 0-1 describes; react() takes the order screen's answer to an ask
 (accept, refuse, revert, answered), which it sends under DECISION_SEND_SUPPORT (POST /sessions/{id}/support-reactions).
@@ -27,7 +30,15 @@ Thresholds come from DecisionParams only; this file holds none.
                                                 after the event uses it, row or not, unless a held ask
                                                 keeps the row shut; asked once per event. A voice input
                                                 (WindowInput.voice_inputs: voice ordering has no press)
-                                                counts as that press in a measurable window
+                                                counts as that press in a measurable window; a window
+                                                that uses one reads the cart of when the earliest voice
+                                                request it uses was accepted (voice_cart_items), also
+                                                with a press in it; this window's cart when that is
+                                                not known. A request
+                                                accepted before the event reached the backend is the
+                                                previous customer's and never counts (the session
+                                                service leaves it out of voice_inputs), as a press made
+                                                before the event does not use it
   1-2    lower_screen            propose  1     scene tag seated_height, or aid_use with the class       none
                                                 wheelchair; the session has had a press, the options
                                                 dialog not open, the screen's ask gate not false
@@ -63,7 +74,9 @@ Thresholds come from DecisionParams only; this file holds none.
                                                 review-open (menu, dialog known closed, cart known not
                                                 empty: pause only), order-submit (review: pause only);
                                                 not on the menu with the dialog known closed and the
-                                                cart empty or unknown
+                                                cart empty or unknown; once a 4-2 a back opened was
+                                                withdrawn for a changed target, the back does not open
+                                                it again in that screen visit (back_highlight_scope)
   2-1    highlight_large_view_   apply    8     scene tag face_approach, the session has had a press,   fit
          help                    (quiet)        steps left, the options dialog not open, 크게 보기 not
                                                 on, active or refused; ranked after the ask and kept
@@ -82,8 +95,10 @@ of it.
 visit. A setting the customer already has on (WindowInput.supports_on: large text, large buttons, the low screen,
 voice ordering) counts as active, so no row asks for it. Withdraw: 3-2 touch_resumed; 3-1, 4-2 cart_progress (a screen
 forward; for 3-1 also the session's cart quantity grown since it opened, WindowInput.cart_items; a withdrawn 3-1
-shuts both its variants, the notice and the encouragement line, in its tag scope); 4-1, 2-1, 1-1, 1-2
-and the 2-1 ring: another screen mode on (above); 2-2: none. An ask lapses after no_response_s and is not asked again
+shuts both its variants, the notice and the encouragement line, in its tag scope); 4-2 also a target changed since it
+opened, in a measurable window that would keep it (its screen scope stays open, but a back that opened it does not
+open it again in that visit: _keep_unless_target_changed); 4-1, 2-1, 1-1, 1-2 and the 2-1 ring: another screen mode
+on (above); 2-2: none. An ask lapses after no_response_s and is not asked again
 in its scope: the session for 1-1 and 1-2, the event for 2-2, the screen visit otherwise; the customer's answer ends
 it at once through react(): accept active, refuse refused, both for the session (a refuse or revert is final: a later
 accept does not make it active), answered withdrawn in its scope as a lapse. An unknown tag opens no tag row; the touch rows still run. A scene tag that is unknown, absent or not
@@ -266,12 +281,20 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     rows: list[Row] = []
     changes = state.user_changed_pending                         # 2-2: a press with a cart after a new customer came
     # A voice input (a request the session's voice API accepted since the previous window) is the new customer's first
-    # action as a press is: voice ordering has no press. Only measurable windows reach this row.
-    if (inp.taps_segment or inp.voice_inputs) and inp.cart_items and changes:
+    # action as a press is: voice ordering has no press. A request accepted before the pending event reached the
+    # backend is not among them (DecisionService.retire_previous_voice). Only measurable windows reach this row. A
+    # window that uses a voice input reads the cart that customer found, kept when the earliest voice request it uses
+    # was accepted (voice_cart_items), also with a press in the window, so the customer's own spoken order is not read
+    # as a cart left behind; not known (no such value, or an utterance the order screen handled itself): this window's
+    # cart.
+    cart = inp.cart_items
+    if inp.voice_inputs and inp.voice_cart_items is not None:
+        cart = inp.voice_cart_items
+    if (inp.taps_segment or inp.voice_inputs) and cart and changes:
         swap_scope = ("swap", changes[-1])                       # one ask per event: the id received last
         if free(SWAP, swap_scope):
             rows.append(Row(SWAP, "2-2", "propose", 0, False, None, False,
-                            cues={CHANGED: list(changes), "cart_items": inp.cart_items}, scope=swap_scope))
+                            cues={CHANGED: list(changes), "cart_items": cart}, scope=swap_scope))
     pressed = state.first_press or bool(inp.taps_segment)        # the session has had a press, this window's included
     dialog_closed = inp.options_open is not True                 # an ask does not lapse unseen behind the options dialog
     # nor behind what else keeps the screen from showing an ask (its own gate; not known: as without the block)
@@ -338,16 +361,21 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
         # lowered it nearly always and the highlight came too soon (the owner, 2026-11-30); facing_screen stays in the cues.
         raised = tag == AROUND
         pause_min = p.lost_pause_s_vision if raised else p.lost_pause_s
-        # A back opens the [담기] case only (and, with the dialog's state not known, as before): a customer who has
-        # just come back from the review screen is not pointed at [주문 확인] at once, nor at [주문하기] on going to
-        # the review screen again; those two open on the pause only.
-        back_points = not plain_menu and inp.screen != "review"
+        # A back opens the [담기] case only (and, with the dialog's state not known, off the review screen as before):
+        # a customer who has just come back from the review screen is not pointed at [주문 확인] at once, nor at
+        # [주문하기] on going to the review screen again; those two open on the pause only. The review screen's
+        # exclusion reads no pilot input, so it acts with the switch off too. Once a 4-2 the back opened was withdrawn
+        # for a changed target (SessionState.back_highlight_scope), the back in the span does not open it again in that
+        # screen visit; the pause path stays.
+        back_points = not plain_menu and inp.screen != "review" and state.back_highlight_scope != screen_scope
         back = back_points and inp.backs_recent is not None and inp.backs_recent >= p.lost_back_min
         pause = inp.pause_s is not None and inp.pause_s >= pause_min
         if back or pause:
+            # held_by: the paths that held, so a withdrawal for a changed target knows whether the back opened it
             rows.append(Row(HIGHLIGHT, "4-2", "apply", 7, False, "cart_progress", True, "fit", "wait",
                             cues={"backs_recent": inp.backs_recent, "pause_s": inp.pause_s, "pause_min_s": pause_min,
-                                  "looking_around": tag == AROUND, "facing_screen": inp.gaze}))
+                                  "looking_around": tag == AROUND, "facing_screen": inp.gaze,
+                                  "held_by": [path for path, holds in (("back", back), ("pause", pause)) if holds]}))
 
     approach = scene_tag(inp, APPROACH)                                              # 2-1 (steps left)
     # The ask: a zoom attempt, or the face close to the screen in a session that has had a press. No options-dialog
@@ -475,7 +503,8 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
     keep the 3-2 wait there; withdraw; no row -> keep / none;
     nothing held -> open; a decision shown from this window (the 3-1 choice opened here) stays unless the row ranks
     ahead; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks ahead or a shown
-    quiet notice meets an ask; else keep)."""
+    quiet notice meets an ask; else keep). Where a measurable window would keep a 4-2 highlight whose target changed,
+    it withdraws it instead (_keep_unless_target_changed)."""
     known, name, tag_scope, screen_scope, meta = _window_scopes(inp, state)
     if inp.taps_segment:                                    # a press, measurable or not
         meta["pressed"] = True
@@ -522,12 +551,12 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
                             decision_id=held.decision_id, reason=f"withdraw condition {held.withdraw_on}")
         rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
         if not rows:
-            return _keep(held, meta, "no candidate row", measurable=True) if held is not None else Decision(
+            return _keep_unless_target_changed(held, inp, meta, "no candidate row") if held is not None else Decision(
                 "none", meta, reason="no candidate row")
     row = min(rows, key=lambda r: r.rank)
     transition = _transition(held, row, inp.t)
     if transition == "keep":
-        return _keep(held, meta, f"held {held.support} stays; row {row.support} waits", measurable=True)
+        return _keep_unless_target_changed(held, inp, meta, f"held {held.support} stays; row {row.support} waits")
     scope = row.scope if row.scope is not None else (tag_scope if row.from_tag else screen_scope)
     asked = row.ask_jev and known                           # fit / choice need a known situation
     return Decision(transition, meta, row.support, row.scene, row.action, row.rank, scope, row.withdraw_on,
@@ -570,6 +599,28 @@ def _keep(held: Held, meta: dict, reason: str, measurable: bool) -> Decision:
     return replace(held.decision, transition="keep", meta=meta, reason=reason, jev_request=None, session_signal=signal)
 
 
+def _target_changed(held: Held, inp: WindowInput) -> bool:
+    """The held decision is a 4-2 highlight whose target in this window (execution()) is not the target it opened with
+    (the held decision keeps its opening execution fields): e.g. [담기] pressed after a pause in the options dialog
+    (cart-add, then review-open), or the dialog closed with an empty cart (then no target: None is a change too)."""
+    return held.support == HIGHLIGHT and \
+        execution(HIGHLIGHT, inp)["target_id"] != held.decision.execution.get("target_id")
+
+
+def _keep_unless_target_changed(held: Held, inp: WindowInput, meta: dict, reason: str) -> Decision:
+    """The held decision in a measurable window where no row displaces it: kept (_keep), unless it is a 4-2 highlight
+    whose target changed (_target_changed). Kept, that highlight would point at another button under the same id,
+    which the order screen does not draw again; it is withdrawn instead, without shutting its screen scope (meta
+    target_changed, apply), so the row can open again with a new id under the new target's own condition; when a back
+    had opened it, apply remembers the screen visit and the back does not open it again there (the pause still can).
+    The window uses a pending new-customer event as a keep would (its rows were read)."""
+    if inp.measurable and _target_changed(held, inp):
+        meta["target_changed"] = True
+        return Decision("withdraw", meta, held.support, None, held.action, held.rank, held.scope, held.withdraw_on,
+                        decision_id=held.decision_id, reason="withdraw condition target_changed")
+    return _keep(held, meta, reason, measurable=True)
+
+
 def _end(state: SessionState, decision_id: str) -> None:
     """The end of a decision: withdrawn items it displaced become candidates again."""
     state.withdrawn = [w for w in state.withdrawn if w.get("replaced_by") != decision_id]
@@ -578,7 +629,8 @@ def _end(state: SessionState, decision_id: str) -> None:
 def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decision]:
     """(new state, decision with its id): store the transition (JP 0-1 transition table), the session's first press
     (meta pressed), a wheelchair read in a placed window, measurable or not (meta wheelchair_seen) and the use of a
-    pending new-customer event (meta user_changed_used)."""
+    pending new-customer event (meta user_changed_used); a withdrawal records its scope unless it is a 4-2 withdrawn
+    for a changed target (meta target_changed)."""
     s = copy.deepcopy(state)
     m = decision.meta
     s.tag_last, s.tag_since, s.screen_last, s.screen_since = m["tag"], m["tag_since"], m["screen"], m["screen_since"]
@@ -604,9 +656,15 @@ def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decisi
                       "shown", m["t"], decision)
     elif decision.transition == "withdraw" and s.held is not None:
         # 3-1's two variants, the notice and the encouragement line (one sentence on the order screen), go together, so
-        # the Jev choice cannot reopen the other one in the same tag scope.
+        # the Jev choice cannot reopen the other one in the same tag scope. A 4-2 withdrawn for a changed target
+        # (meta target_changed) leaves its scope open; when a back had opened it, its screen visit is kept, where the
+        # back path stays shut (candidate_rows).
         for support in ((NOTICE, DELAY) if s.held.support in (NOTICE, DELAY) else (s.held.support,)):
-            s.withdrawn.append({"support": support, "scope": s.held.scope, "reason": "withdraw", "replaced_by": None})
+            if not m.get("target_changed"):
+                s.withdrawn.append({"support": support, "scope": s.held.scope, "reason": "withdraw",
+                                    "replaced_by": None})
+        if m.get("target_changed") and "back" in s.held.decision.cues.get("held_by", ()):
+            s.back_highlight_scope = s.held.scope
         _end(s, s.held.decision_id)
         s.held = None
     return s, decision

@@ -144,7 +144,7 @@
         "required": ["face_seen"],
         "properties": {
           "gaze": { "type": ["boolean", "null"], "description": "구간 끝에 화면을 향함. null은 카메라가 가릴 수 없음" },
-          "face_seen": { "type": "boolean", "description": "구간에 얼굴이 보인 줄이 있음(ai-engine contract_view.observations). 누름 · 뒤로가기가 없는 창의 측정 가능 근거(ai-engine 자리표시자의 규칙)" },
+          "face_seen": { "type": "boolean", "description": "구간에 얼굴이 보인 줄이 있음(ai-engine contract_view.observations). 누름 · 뒤로가기가 없는 창의 측정 가능 근거(ai-engine 자리표시자의 규칙). 줄이 없는 구간(프레임 없음)도 false입니다" },
           "scene_tags": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/SceneTag" },

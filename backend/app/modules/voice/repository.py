@@ -50,6 +50,9 @@ class VoiceRecord:
     tool_calls: list[ToolCall] = field(default_factory=list)
     actions: list[VoiceAction] = field(default_factory=list)
     error: VoiceErrorResponse | None = None
+    # The total quantity in the session's cart when the request was accepted, before its own result could change it
+    # (read for the judgment layer's 2-2 row); None when the request was accepted without it.
+    cart_items: int | None = None
 
     def to_status(self) -> VoiceRequestStatus:
         return VoiceRequestStatus(
@@ -103,8 +106,11 @@ class VoiceRepository:
     def accept(
         self, session_id: str, key: UUID, fingerprint: str,
         is_completed: Callable[[], bool] | None = None,
+        cart_items: Callable[[], int] | None = None,
     ) -> tuple[VoiceRecord, bool]:
-        """Return (record, created). Replays with the same key do not create a request."""
+        """Return (record, created). Replays with the same key do not create a request.
+
+        cart_items, when given, is read once for a request that is created and kept on its record."""
         with self._lock:
             now = self._clock()
             self._prune(now)
@@ -124,18 +130,22 @@ class VoiceRepository:
             record = VoiceRecord(
                 request_id=f"vr_{uuid4().hex}", session_id=session_id,
                 fingerprint=fingerprint, accepted_at=now,
+                cart_items=cart_items() if cart_items is not None else None,
             )
             self._records[record.request_id] = record
             self._keys[(session_id, key)] = record.request_id
             return record, True
 
-    def request_ids(self, session_id: str, accepted_by: datetime | None = None) -> frozenset[str]:
+    def request_acceptances(self, session_id: str, accepted_by: datetime | None = None
+                            ) -> dict[str, tuple[datetime, int | None]]:
         """The ids of the session's kept voice requests (each accepted request once; a replay of the same key is no
-        new request). With accepted_by, only those accepted at or before it (accepted_at, this repository's clock: the
-        server's UTC wall clock by default)."""
+        new request), each with when it was accepted and the cart quantity kept then (VoiceRecord.cart_items), the
+        earliest accepted first. With accepted_by, only those accepted at or before it (accepted_at, this repository's
+        clock: the server's UTC wall clock by default)."""
         with self._lock:
-            return frozenset(rid for rid, r in self._records.items() if r.session_id == session_id
-                             and (accepted_by is None or r.accepted_at <= accepted_by))
+            kept = sorted((r.accepted_at, rid, r.cart_items) for rid, r in self._records.items()
+                          if r.session_id == session_id and (accepted_by is None or r.accepted_at <= accepted_by))
+            return {rid: (at, cart) for at, rid, cart in kept}
 
     def get(self, session_id: str, request_id: str) -> VoiceRequestStatus | None:
         with self._lock:

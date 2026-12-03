@@ -43,6 +43,11 @@ export type VoiceControllerOptions = {
   recognition?: RecognitionFactory | null;
   /** 결과가 정해질 때마다 불립니다. 장바구니 반영·MCP 실행은 부르는 쪽이 합니다. */
   onResult?: (result: VoiceRequestStatus) => void;
+  /**
+   * 모드를 끈 뒤 결과를 기다린 요청(settle)이 결과 없이 끝날 때(요청 실패, 상태 조회의 시간 제한, 끝난 세션) settling이 거짓이 되기 전에
+   * 한 번 불립니다(결과가 있으면 onResult가 같은 때에 불림). 부르는 쪽은 그동안 서버가 바꿨을 수 있는 장바구니를 이때 다시 읽습니다.
+   */
+  onSettledWithoutResult?: () => void;
   /** 주입한 경우 reply_text를 읽고, 성공적으로 끝난 질문 뒤에만 다시 듣습니다. */
   replySpeaker?: ReplySpeaker;
   /**
@@ -106,6 +111,7 @@ export class VoiceController {
   private readonly recognitionOnly: boolean;
   private readonly recognition: RecognitionFactory | null;
   private readonly onResult: (result: VoiceRequestStatus) => void;
+  private readonly onSettledWithoutResult: () => void;
   private readonly replySpeaker: ReplySpeaker | undefined;
   private readonly beforeSubmit: (text: string) => boolean | 'listen';
   private readonly completedReply: (result: VoiceRequestStatus) => string | null;
@@ -150,6 +156,7 @@ export class VoiceController {
     this.recognitionOnly = options.recognitionOnly ?? false;
     this.recognition = options.recognition === undefined ? findRecognition() : options.recognition;
     this.onResult = options.onResult ?? (() => {});
+    this.onSettledWithoutResult = options.onSettledWithoutResult ?? (() => {});
     this.replySpeaker = options.replySpeaker;
     this.beforeSubmit = options.beforeSubmit ?? (() => true);
     this.completedReply = options.completedReply ?? (() => null);
@@ -478,8 +485,9 @@ export class VoiceController {
     if (this.state.settling) {
       // 모드를 끈 뒤 결과를 기다린 요청: 장바구니 반영 같은 결과만 넘기고 읽거나 다시 듣지 않습니다.
       if (outcome === 'session_expired') this.sessionExpired = true;
-      // 결과를 먼저 넘긴 뒤 끝났다고 알립니다(끝을 기다리는 쪽이 그 결과를 본 뒤에 이어 가도록).
+      // 결과를 먼저 넘긴 뒤 끝났다고 알립니다(끝을 기다리는 쪽이 그 결과를 본 뒤에 이어 가도록). 결과 없이 끝났으면 그 사실을 같은 때에 알립니다.
       if (typeof outcome !== 'string') this.onResult(outcome);
+      else this.onSettledWithoutResult();
       this.set({ settling: false, phase: 'idle', partialText: '' });
       return;
     }

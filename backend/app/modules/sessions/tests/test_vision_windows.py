@@ -576,7 +576,7 @@ class PairedFeaturesTests(FeaturesAppCase):
             "misses_recent": 0, "fixes_recent": None, "backs_recent": 1, "pause_s": None, "taps_segment": 1,
             "progress_segment": None, "options_open": None, "cart_items": None, "fixes_segment": None,
             "zoom_attempts_segment": None, "zoom_attempt": None, "can_offer": None, "supports_on": None,
-            "voice_inputs": None, "misses_segment": 0, "backs_segment": 1})
+            "voice_inputs": None, "voice_cart_items": None, "misses_segment": 0, "backs_segment": 1})
         self.assertEqual(record.decision, {
             "transition": "open", "support": "highlight_next_action", "scene": "4-2", "action": "apply",
             "decision_id": "d0001", "reason": "row 4-2 rank 7", "tag": None,
@@ -584,7 +584,9 @@ class PairedFeaturesTests(FeaturesAppCase):
                        "T_LOWER": None, "T_AID": None, "T_CHOICE": None, "default_choice": None,
                        "choice_actions": None, "jev_deadline": "next_segment", "no_response_s": 10.0}})
         self.assertEqual((record.ai, record.ai_model_version, record.jev), ("ok", "dummy-0.1", "off"))
-        self.assertIsNone(record.vision_window, "the one key the integration adds to the record")
+        self.assertIsNone(record.vision_window, "the engine windows' key the integration adds to the record")
+        self.assertEqual((record.send_support, record.window_start), (False, at(0)),
+                         "and the two keys that tell the modes and the window length apart")
 
     def test_an_engine_window_of_another_session_is_not_read(self):
         other = self.new_session()
@@ -620,6 +622,11 @@ class SwitchOffTests(FeaturesAppCase):
             os.environ["DECISION_SEND_SUPPORT"] = "true"
             self.assertTrue(Settings(_env_file=None).decision_send_support)
 
+    def test_the_record_keeps_the_switch_and_the_windows_start(self):
+        # Review of #107 on 3e2a1bd (major 2): the two modes' records and the window length can be told apart.
+        _, record = self.features(2, 3)
+        self.assertEqual((record.send_support, record.window_start, record.window_end), (False, at(2), at(3)))
+
     def test_with_ai_engine_down_the_answer_and_the_record_are_todays(self):
         self.ai_mode = "down"
         self.engine(2, QUEUE)
@@ -649,6 +656,10 @@ class SwitchOnTests(FeaturesAppCase):
     def support(self, *args, **kwargs):
         response, _ = self.features(*args, **kwargs)
         return response.json()["support"]
+
+    def test_the_record_keeps_the_switch_and_the_windows_start(self):
+        _, record = self.features(2, 3)
+        self.assertEqual((record.send_support, record.window_start, record.window_end), (True, at(2), at(3)))
 
     def test_a_4_1_decision_answers_the_large_button_that_asks_first(self):
         with patch.object(DecisionService, "observe", return_value=tremor_decision()):
@@ -1007,29 +1018,35 @@ class KeptExecutionTests(FeaturesAppCase):
     def settings(self):
         return Settings(_env_file=None, openai_api_key=None, decision_send_support=True)
 
-    def test_a_kept_4_2_drops_its_target_while_the_options_sheet_is_closed_and_points_at_it_again(self):
-        # Opened by a pause or a back on the options sheet; a pause or a back on the plain menu opens no 4-2.
+    def test_a_kept_4_2_whose_target_changed_is_withdrawn_and_a_pause_opens_it_again_a_back_does_not(self):
+        # Opened by a pause or by a back alone on the options sheet; a pause or a back on the plain menu opens no 4-2.
+        # The sheet closed with an empty cart leaves no target: the highlight goes (it is not kept with no target). With
+        # the sheet open again a pause opens it anew on [담기] under a new id (its screen scope was not shut); the back
+        # that opened the first one does not open it again in that screen visit.
         highlight = {"preset": "none", "requires_confirmation": False, "decided_by": "rule_placeholder",
-                     "name": HIGHLIGHT, "decision_id": "d0001", "steps_left": 2}
-        for name, opening in (("a pause", {"taps": 0}), ("a back", {"backs": 1})):
+                     "name": HIGHLIGHT, "steps_left": 2, "target_id": "cart-add"}
+        no_pause = {"since_last_input_excluding_system_busy_ms": None}
+        cases = (("a pause", {"taps": 0}, {}, ("open", "row 4-2 rank 7", {**highlight, "decision_id": "d0002"})),
+                 ("a back", {"backs": 1}, no_pause, ("none", "no candidate row", PLACEHOLDER_SUPPORT)))
+        for name, opening, block, again in cases:
             with self.subTest(name):
                 session_id = self.new_session()
                 self.engine(2, "unknown", gaze=False, session_id=session_id)
                 plain, _ = self.features(2, 4, session_id=session_id,
-                                         interaction=interaction_block(options_open=False), **opening)
+                                         interaction=interaction_block(options_open=False, **block), **opening)
                 self.assertEqual(plain.json()["support"], PLACEHOLDER_SUPPORT, "the plain menu: nothing chosen yet")
                 self.engine(4, "unknown", gaze=False, session_id=session_id)
                 opened, _ = self.features(4, 6, session_id=session_id,
-                                          interaction=interaction_block(options_open=True), **opening)
-                self.assertEqual(opened.json()["support"], {**highlight, "target_id": "cart-add"})
+                                          interaction=interaction_block(options_open=True, **block), **opening)
+                self.assertEqual(opened.json()["support"], {**highlight, "decision_id": "d0001"})
                 answers = []
                 for start, options_open in ((6, False), (8, True)):
                     self.engine(start + 2, "unknown", gaze=False, session_id=session_id)
                     response, record = self.features(start, start + 2, session_id=session_id, taps=0,
-                                                     interaction=interaction_block(options_open=options_open))
-                    self.assertEqual(record.decision["transition"], "keep")
-                    answers.append(response.json()["support"])
-                self.assertEqual(answers, [highlight, {**highlight, "target_id": "cart-add"}])
+                                                     interaction=interaction_block(options_open=options_open, **block))
+                    answers.append((record.decision["transition"], record.decision["reason"], response.json()["support"]))
+                withdrawn = ("withdraw", "withdraw condition target_changed", PLACEHOLDER_SUPPORT)
+                self.assertEqual(answers, [withdrawn, again])
 
     def test_a_kept_notice_follows_the_screen_it_is_answered_on(self):
         # Opened on the review screen (1 step left); a back to the menu keeps it (a step forward would withdraw it).

@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from app.infrastructure.external.ai_client import AiEngineClient
 from app.infrastructure.external.ai_schemas import AnalyzeRequest
 from app.modules.decision.rule_table import execution
-from app.modules.decision.schemas import BIG, LARGE_TEXT, LOWER, VOICE, Decision, WindowInput
+from app.modules.decision.schemas import BIG, HIGHLIGHT, LARGE_TEXT, LOWER, VOICE, Decision, WindowInput
 from app.modules.decision.service import DecisionService, window_input
 from app.modules.ordering.repository import OrderingRepository
 from app.modules.sessions.exceptions import ReactionMismatch, SessionCompleted, SessionNotFound
@@ -34,8 +34,10 @@ def support_answer(decision: Decision, now: WindowInput | None = None) -> Suppor
 
     The execution fields (steps_left, target_id, message_id) describe the window being answered: a kept decision
     repeats those fixed when it opened, so for keep they come from the rule table's own execution() on `now`, this
-    window's input line (a 4-2 opened on the plain menu points at cart-add once the options sheet is open). An
-    opened or replacing decision already holds this window's. decision_id stays the held decision's. decided_by is
+    window's input line (a 3-1 notice kept after a back counts the menu's steps left). A kept 4-2 highlight answers the
+    target it opened with, one id and one target, in every window: a measurable window in which its target changed
+    withdraws it (rule_table._keep_unless_target_changed), and one that is not measurable keeps it with that target.
+    An opened or replacing decision already holds this window's. decision_id stays the held decision's. decided_by is
     jev for a 3-1 support Jev chose (JEV_CHOICE_APPLY).
     """
     if decision.transition not in SHOWN or decision.support is None:
@@ -43,10 +45,11 @@ def support_answer(decision: Decision, now: WindowInput | None = None) -> Suppor
     preset, confirm = decision.form()
     fields = execution(decision.support, now) if decision.transition == "keep" and now is not None \
         else decision.execution
+    target = decision.execution.get("target_id") if decision.support == HIGHLIGHT else fields.get("target_id")
     return SupportDecision(preset=preset, requires_confirmation=confirm, decided_by=decision.decided_by,
                            name=decision.support,
                            decision_id=decision.decision_id, steps_left=fields.get("steps_left"),
-                           target_id=fields.get("target_id"), message_id=fields.get("message_id"))
+                           target_id=target, message_id=fields.get("message_id"))
 
 
 def seen_without_touch(window: FeatureWindowRequest, paired) -> bool:
@@ -177,15 +180,18 @@ def scene_signal_inputs(touch: TouchFeatures) -> dict:
 class SessionService:
     def __init__(self, repository: SessionRepository, ordering: OrderingRepository,
                  decision: DecisionService | None = None, send_support: bool = False,
-                 voice_requests: Callable[[str, datetime], frozenset[str]] | None = None):
+                 voice_acceptances: Callable[[str, datetime], Mapping[str, tuple[datetime, int | None]]] | None = None):
         self._repository = repository
         self._ordering = ordering
-        # The voice API's accepted requests of a session (VoiceRepository.request_ids), read under the switch: a voice
-        # request that no placed, measurable /features window has used yet is the new customer's first action for 2-2
-        # as a press is, and so is an utterance the order screen handled itself (touch.interaction voice_command_ids).
-        # The ids such a window has used are kept in the session's decision state
-        # (DecisionService.voice_inputs), so they expire with the session's other records.
-        self._voice_requests = voice_requests
+        # The voice API's accepted requests of a session, each with when it was accepted and the cart quantity then
+        # (VoiceRepository.request_acceptances), read under the switch: a voice request that no placed, measurable
+        # /features window has used yet is the new customer's first action for 2-2 as a press is, and so is an
+        # utterance the order screen handled itself (touch.interaction voice_command_ids). The ids such a window has
+        # used are kept in the session's decision state (DecisionService.voice_inputs), so they expire with the
+        # session's other records. Requests accepted before a pending new-customer event reached the backend are the
+        # previous customer's and are no longer counted (DecisionService.retire_previous_voice), and 2-2 reads the cart
+        # the customer found before their own spoken order (DecisionService.voice_cart).
+        self._voice_acceptances = voice_acceptances
         # Shadow judgment layer: runs beside the response and never changes it (docs/Jev-Integration.md), unless
         # send_support (DECISION_SEND_SUPPORT, the demonstration switch) puts the rule table's decision in support.
         self._decision = decision
@@ -272,8 +278,11 @@ class SessionService:
             ai = ("unavailable" if result is None else "invalid_scores" if not valid
                   else "ok" if result.measurable else "unmeasurable")
             try:
-                # The pilot block's two values only under the demonstration switch: the default mode's records
-                # stay as they are.
+                # The pilot blocks' inputs (options_open, pause_s, the scene-signal counts and gate, the settings that
+                # are on) only under the demonstration switch: with it off they stay None, as for a body without the
+                # blocks. This holds for these inputs only: what the switch does not gate (the measurable rule below,
+                # the span sums of DecisionService._input, the paired engine window's situation and gaze) changes the
+                # switch-off record too, against the backend before the AI engine windows were paired.
                 pilot = {**interaction_inputs(window.touch), **scene_signal_inputs(window.touch),
                          "supports_on": settings_on(window.touch)} if self._send_support else {}
                 if self._send_support:
@@ -295,7 +304,7 @@ class SessionService:
                     measurable = valid and (result.measurable or seen_without_touch(window, paired))
                 voice_ids, change_waits = None, False
                 commands = voice_command_ids(window.touch) if self._send_support else frozenset()
-                if self._send_support and (self._voice_requests is not None or commands):
+                if self._send_support and (self._voice_acceptances is not None or commands):
                     # The session's voice requests the server accepted, and the utterances the order screen handled
                     # itself without one, that no window has used yet: counted here and used up after the decision
                     # below (no await between the read and the update). A window reads only the requests accepted at
@@ -303,9 +312,16 @@ class SessionService:
                     # accepted_at, both the server's UTC wall clock): a window that waited in analysis cannot use an
                     # utterance made after it arrived, which may belong to a customer whose change event has not
                     # reached the backend yet. The screen's own ids need no time: they come in this window's body.
-                    voice_ids = (self._voice_requests(session_id, received_at) if self._voice_requests is not None
-                                 else frozenset()) | commands
+                    accepted = (self._voice_acceptances(session_id, received_at) if self._voice_acceptances is not None
+                                else {})
+                    # First the requests accepted before a pending new-customer event reached the backend: the
+                    # previous customer's, no longer counted from here on, so neither count below includes them.
+                    self._decision.retire_previous_voice(session_id, accepted)
+                    voice_ids = frozenset(accepted) | commands      # one read gives the ids and their carts
                     pilot["voice_inputs"] = self._decision.voice_inputs(session_id, voice_ids, use=False)
+                    if self._voice_acceptances is not None:
+                        # The cart when the earliest of those requests was accepted, read by the same bound.
+                        pilot["voice_cart_items"] = self._decision.voice_cart(session_id, accepted)
                     change_waits = self._decision.change_pending(session_id)
                 situation = paired.situation if paired is not None else None
                 if self._send_support and paired is not None:
@@ -315,7 +331,7 @@ class SessionService:
                     session_id, window, measurable=measurable, ai=ai, situation=situation,
                     gaze=paired.gaze if paired is not None else None,
                     ai_model_version=result.model_version if result is not None else None,
-                    received_at=received_at, vision=paired, placed=placed, **pilot)
+                    received_at=received_at, vision=paired, placed=placed, send_support=self._send_support, **pilot)
                 if voice_ids is not None and placed and measurable and pilot["voice_inputs"]:
                     # Only a placed, measurable window uses a voice input (2-2 reads one there only); a window that is
                     # not measurable or is recorded only (late, off the timeline) leaves it for the next one. Such a

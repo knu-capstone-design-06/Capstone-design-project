@@ -498,6 +498,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((window.received_at, window.ai_model_version, window.rules_version),
                          (wall, "dummy-0.1", RULES_VERSION))
         self.assertEqual((record.answered_at, record.questions_version, record.reason), (wall, QUESTIONS_VERSION, None))
+        self.assertEqual((window.send_support, window.window_start), (None, T0),
+                         "a direct caller gives no switch; the window's start is the body's")
 
     async def test_stages_without_a_client_warn_and_are_marked_apart_from_off(self):
         from app.modules.decision.jev_questions import ScoreStage
@@ -723,15 +725,21 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual([h["t"] - T0.timestamp() for h in repository.history("s1")], [120, 122, 124])
 
     def test_one_wrong_time_costs_that_window_only(self):
+        # Only that window is recorded without being judged. Its stretch (4, 6] is missing from the span sums while it
+        # lies in the span (no zero filling), so the back at 8 s opens 4-2 once the sums are whole again, at 12 s.
         for wrong in (86400, -86400):      # a day ahead, a day behind
             with self.subTest(wrong=wrong):
                 repository, send = self.timed()
                 send(2), send(4), send(wrong + 6)
-                opened = send(8, back_count=1)
-                send(10), send(12, "review")
-                self.assertEqual(self.stale(repository), [False, False, True, False, False, False])
-                self.assertEqual((opened.transition, opened.support), ("open", HIGHLIGHT))
-                self.assertEqual(repository.state("s1").last_t, T0.timestamp() + 12)
+                gapped = send(8, back_count=1)
+                send(10)
+                opened = send(12)
+                send(14, "review")
+                self.assertEqual(self.stale(repository), [False, False, True, False, False, False, False])
+                self.assertEqual([w.inputs["backs_recent"] for w in repository.windows("s1")[3:6]], [None, None, 1])
+                self.assertEqual(((gapped.transition, gapped.support), (opened.transition, opened.support)),
+                                 (("none", None), ("open", HIGHLIGHT)))
+                self.assertEqual(repository.state("s1").last_t, T0.timestamp() + 14)
 
     def test_a_wrong_first_window_does_not_shut_out_the_session_or_stay_in_the_history(self):
         repository, send = self.timed()

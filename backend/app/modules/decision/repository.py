@@ -141,7 +141,7 @@ class DecisionRepository:
             return previous
 
     def note_user_changed(self, session_id: str, event_ids: Sequence[str], window_end: float,
-                          previous_end: float | None) -> ChangeNote | None:
+                          previous_end: float | None, received_at: datetime | None = None) -> ChangeNote | None:
         """Keep the new-customer events of an engine window whose user_changed tag is true, by the engine's event ids
         (DecisionService.change_events). window_end = the end of that engine window (its segment); previous_end = the
         end of the session's engine window received before it (add_vision), None for the first; all epoch seconds on the
@@ -170,7 +170,8 @@ class DecisionRepository:
 
         An engine post: the session's idle time is not refreshed; a session without a state yet gets one (marked once
         like add_vision, so it still expires). Returns the new ids and, when they were only remembered, which condition
-        failed (ChangeNote); None when no id was new."""
+        failed (ChangeNote); None when no id was new. received_at: server UTC when the backend received this engine
+        window; when ids become pending it is kept as SessionState.user_changed_at."""
         with self._lock:
             now = self._expire()
             self._touched.setdefault(session_id, now)
@@ -190,6 +191,7 @@ class DecisionRepository:
             else:
                 reason = None
                 state.user_changed_pending.extend(new)
+                state.user_changed_at = received_at
             return ChangeNote(tuple(new), reason)
 
     def vision(self, session_id: str) -> list[VisionWindow]:
