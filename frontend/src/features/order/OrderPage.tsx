@@ -124,7 +124,8 @@ export function OrderPage() {
       }
       return { sessionId, values };
     });
-    setSupportNotice({ sessionId, text: '화면 설정을 바꿨어요.' });
+    // 오류·처리 중 안내가 닫힌 뒤 설정 적용 알림이 뒤늦게 뜨지 않게 합니다.
+    setSupportNotice(feedback ? null : { sessionId, text: '화면 설정을 바꿨어요.' });
   });
   const observation = captureTouchLogObservation(state, selected ? { productId: selected.product_id, temperature, quantity } : null, voice);
   const touchLog = useTouchLog(screen, category === 'all' ? '전체' : categoryLabels[category], selected?.product_id ?? null, settings, state.session?.session_id ?? null, observation, !sampleMode);

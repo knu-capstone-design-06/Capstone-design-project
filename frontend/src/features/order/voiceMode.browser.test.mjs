@@ -789,6 +789,35 @@ test('음성 설정 적용부: 원래대로는 음성 변경을 먼저 해제하
   } finally { await browser.close(); }
 });
 
+test('음성 설정 적용부: 주문 오류 중에 적용한 설정의 알림이 나중에 나타나지 않는다', async () => {
+  const session = 'voice-settings-order-error';
+  const steps = bootstrap(session);
+  steps[2].body = cartResponse(session, 1, [iced()]);
+  const { browser, page, errors, fixture } = await open([
+    ...steps,
+    mutation(session, '/cart/items/item-iced', { code: 'quantity_limit_exceeded' }, { method: 'PATCH', status: 409 }),
+    mutation(session, '/cart/items/item-iced', cartResponse(session, 2, [iced(2)]), { method: 'PATCH' }),
+  ]);
+  try {
+    await page.locator('[data-log-target="voice-mode-toggle"]').click();
+    const increase = page.locator('[data-log-target="cart:americano:아이스:increase"]');
+    await increase.click();
+    const orderError = page.locator('.order-feedback');
+    await orderError.waitFor();
+    assert(await prepareSettings(page));
+    assert(await finishSettings(page, { highContrast: true }));
+    await page.locator('.kiosk.high-contrast').waitFor();
+    assert(await orderError.isVisible());
+
+    await increase.click();
+    await orderError.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('.total')?.textContent.includes('7,000원'));
+    assert.equal(await page.getByText('화면 설정을 바꿨어요.', { exact: true }).count(), 0);
+    await page.getByText('수량을 바꿨어요.', { exact: true }).waitFor();
+    fixture.verify(); assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 for (const input of ['click', 'tap']) {
   test(`음성 설정 적용부: 적용 안내 중 원래대로를 누르면 복귀 안내가 남는다 (${input})`, async () => {
     const { browser, page, errors, fixture } = await open(bootstrap('voice-settings-undo-notice'), url, false, input === 'tap');
