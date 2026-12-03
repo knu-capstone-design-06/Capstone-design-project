@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { backendApi } from '../../shared/api/index.ts';
 import type { CartItem, Product, SupportReactionRequest, Temperature } from '../../shared/api/index.ts';
 import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
@@ -43,6 +43,7 @@ import type { AcceptedSupports } from './backendSupport.ts';
 import { useSupportDecision } from './hook/useSupportDecision.ts';
 import { SupportStatusLine } from './components/SupportStatusLine.tsx';
 import { StartScreen } from './components/StartScreen.tsx';
+import { useVoiceSettings } from './hook/useVoiceSettings.ts';
 import { clampPage, menuColumns, menuPageSize, pageCount, pageItems, reviewPageSize } from './utils/paging.ts';
 
 const sampleMode = import.meta.env.DEV && import.meta.env.VITE_ORDER_SAMPLE === 'true';
@@ -97,6 +98,8 @@ export function OrderPage() {
     catch { return { ...initialSettings }; }
   });
   const [automaticSettings, setAutomaticSettings] = useState<AutomaticSettings>({ sessionId: '', values: {} });
+  // 프론트 적용부 검토용: 음성 변경은 현재 세션에서만 유지합니다. 정식 저장 정책은 팀 합의 대상입니다.
+  const [voiceSettings, setVoiceSettings] = useState<{ sessionId: string; values: Partial<Settings> }>({ sessionId: '', values: {} });
   const sessionId = state.session?.session_id ?? null;
   // 터치 기록은 세션이 주문을 받을 수 있게 된 때(장바구니까지 받은 때) 그 세션에 묶습니다. 그 전(세션 만들기·장바구니 읽기 중)에 누른 첫 화면
   // 누름은 묶을 때 그 세션의 기록에 옮겨 적으므로(useTouchLog), 장바구니를 늦게 받아도 그 세션에서 처음 나가는 터치 창에 한 번 실립니다.
@@ -104,7 +107,10 @@ export function OrderPage() {
   const [loggedSession, setLoggedSession] = useState<string | null>(null);
   if (loggedSession !== sessionId && (sessionId === null || state.status === 'ready')) setLoggedSession(sessionId);
   // 고객 설정만 저장합니다. 서버 제안으로 켠 설정은 새 세션·새로고침에서 끝납니다.
-  const settings = useMemo(() => currentSettings(manualSettings, automaticSettings, sessionId), [manualSettings, automaticSettings, sessionId]);
+  const baseSettings = useMemo(() => currentSettings(manualSettings, automaticSettings, sessionId), [manualSettings, automaticSettings, sessionId]);
+  const settings = useMemo(() => ({ ...baseSettings,
+    ...(voiceSettings.sessionId === sessionId ? voiceSettings.values : {}),
+  }), [baseSettings, voiceSettings, sessionId]);
   const [screen, setScreen] = useState<'menu' | 'review' | 'complete'>('menu');
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [menuPaging, setMenuPaging] = useState({ key: '', page: 0 });
@@ -133,15 +139,8 @@ export function OrderPage() {
   // 장바구니를 서버에서 다시 읽은 뒤에 이어 갑니다(그동안 backend가 그 요청으로 장바구니를 바꿨을 수 있음).
   const restartCartCheck = useRef(false);
   const restartCartVersion = useRef<number | undefined>(undefined);
-  // 서버 제안을 받아들였을 때와 [원래대로]로 되돌렸을 때 잠깐 뜨는 알림: 그 세션에서만 보입니다. 알림을 띄운 누름이 그 알림을 닫지 않게,
-  // 알림이 뜬 시각과 마지막으로 시작된 누름의 시각을 적어 두고 그 누름보다 먼저 뜬 알림만 '다음 터치'로 닫습니다.
-  const [supportNotice, setSupportNotice] = useState<{ sessionId: string; text: string; at: number } | null>(null);
-  const lastPress = useRef(0);
-  useEffect(() => {
-    const mark = () => { lastPress.current = performance.now(); };
-    document.addEventListener('pointerdown', mark, true);
-    return () => document.removeEventListener('pointerdown', mark, true);
-  }, []);
+  // 수락·음성 변경·복귀 안내 중 같은 세션에서 마지막으로 표시한 안내입니다.
+  const [supportNotice, setSupportNotice] = useState<{ sessionId: string; text: string } | null>(null);
   const [cartSheetOpen, setCartSheetOpen] = useState(false);
   const [autoOffClosed, setAutoOffClosed] = useState(false);
   // 버튼 강조 힌트: 고리와 그 한 줄 안내는 그 조작을 쓰거나 화면이 바뀔 때까지 남습니다(안내는 누름을 받지 않음).
@@ -160,6 +159,20 @@ export function OrderPage() {
   const restartTrigger = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
+  const voiceSettingReceiver = useVoiceSettings({ sessionId, screen, settings,
+    available: voice.enabled && voice.error === null && state.status === 'ready' && !state.order && !selected && !supportOpen && !restartOpen && !cartSheetOpen && !startShown,
+  }, changes => {
+    if (!sessionId) return;
+    setVoiceSettings(current => {
+      const values = { ...(current.sessionId === sessionId ? current.values : {}), ...changes };
+      for (const key of Object.keys(values) as (keyof Settings)[]) {
+        if (values[key] === baseSettings[key]) delete values[key];
+      }
+      return { sessionId, values };
+    });
+    // 오류·처리 중 안내가 닫힌 뒤 설정 적용 알림이 뒤늦게 뜨지 않게 합니다.
+    setSupportNotice(feedback ? null : { sessionId, text: '화면 설정을 바꿨어요.' });
+  });
   const observation = captureTouchLogObservation(state, selected ? { productId: selected.product_id, temperature, quantity } : null, voice);
   const touchLog = useTouchLog(screen, category === 'all' ? '전체' : categoryLabels[category], selected?.product_id ?? null, settings, loggedSession, observation, !sampleMode);
   useEffect(() => {
@@ -289,7 +302,16 @@ export function OrderPage() {
     canOffer: canOfferSupport, enlargeOnly: enlargeInOptions, voiceOrder: voiceOrderAskable(screen, voice), voiceOn: voice.enabled,
     voiceCommandIds: voiceCommands.sessionId === sessionId ? voiceCommands.ids : [],
     voiceAskKept: askOpenBesidesVoice && !selected, onVoiceAsk: askVoiceOrder,
-    onApply: key => { if (sessionId) setAutomaticSettings(current => withAutomatic(current, sessionId, key)); },
+    onApply: key => {
+      if (!sessionId) return;
+      setAutomaticSettings(current => withAutomatic(current, sessionId, key));
+      setVoiceSettings(current => {
+        if (current.sessionId !== sessionId || current.values[key] === undefined) return current;
+        const values = { ...current.values };
+        delete values[key];
+        return { ...current, values };
+      });
+    },
     // 1-1 말로 주문 질문의 대답(카드의 버튼이나 말): 마이크 버튼과 같은 호출로 예는 말로 주문을 켜 두고, 아니요는 끕니다.
     // 카드 밖 누름이 [아니요]이면 그 누름의 click이 끝난 뒤에 끕니다(dismissAsk).
     onVoiceOrder: on => {
@@ -398,10 +420,23 @@ export function OrderPage() {
     const enabled = !(settings.largeText && settings.largeButton);
     setManualSettings(current => ({ ...current, largeText: enabled, largeButton: enabled }));
     revertSupports(['largeText', 'largeButton']);
-    clearAutomaticSettings(['largeText', 'largeButton']);
+    clearAppliedSettings(['largeText', 'largeButton']);
   }
-  function clearAutomaticSettings(keys: (keyof Settings)[]) {
+  function clearAppliedSettings(keys: (keyof Settings)[]) {
+    voiceSettingReceiver.invalidate();
     setAutomaticSettings(current => withoutAutomatic(current, keys));
+    setVoiceSettings(current => {
+      const values = { ...current.values };
+      for (const key of keys) delete values[key];
+      return { ...current, values };
+    });
+    setSupportNotice(null);
+  }
+  const hasVoiceSettings = voiceSettings.sessionId === sessionId && Object.keys(voiceSettings.values).length > 0;
+  function undoVoiceSettings() {
+    voiceSettingReceiver.invalidate();
+    setVoiceSettings({ sessionId: sessionId ?? '', values: {} });
+    setSupportNotice(sessionId && !feedback ? { sessionId, text: '음성으로 바꾸기 전 화면으로 돌아갔어요.' } : null);
   }
   function closeOptions() { setSelected(null); opener.current?.focus(); }
   // 새 주문 없이 닫기([계속 주문하기]·[이어서 주문]·Esc): 창을 열 때 켜져 있던 말로 주문을 마이크 버튼과 같은 호출로 다시 켭니다.
@@ -609,6 +644,9 @@ export function OrderPage() {
   // 고객이 한 일의 알림(담았어요·수량을 바꿨어요·뺐어요·적용)은 잠깐 떴다가 briefNoticeMs가 지나거나 다음 터치에 닫힙니다.
   // 말로 주문이 오래 말이 없어 꺼지면 그 사실도 알림으로 보입니다.
   const autoOffShown = !voice.enabled && voice.autoOff !== null && !autoOffClosed;
+  const clearSupportNotice = useCallback(() => {
+    setSupportNotice(current => current === supportNotice ? null : current);
+  }, [supportNotice]);
   const appliedNotice = (supportNotice?.sessionId === sessionId ? supportNotice.text : '') || (enlargementPreview.applied ? supportCopy.enlarge.applied : '');
   const hintLine = hint && !(hint === 'option-add' && selected) ? hintCopy[hint] : '';
   // 시연 스위치의 남은 단계 안내는 상태가 끝날 때까지 남는 안내입니다. 고객이 한 일의 짧은 알림이나 말로 주문이 꺼진 알림이 뜨면
@@ -627,7 +665,7 @@ export function OrderPage() {
   const noticeIcon = placeNotice ? 'check_circle' : hintLine || (ringLine && notice === ringLine) ? 'pan_tool_alt' : null;
   useNextTouch((appliedNotice !== '' || state.notice !== '' || autoOffShown) && !feedback, touchLog.root, () => {
     controller.clearNotice(); setAutoOffClosed(true); enlargementPreview.closeApplied();
-    setSupportNotice(current => current && current.at < lastPress.current ? null : current);
+    clearSupportNotice();
   });
   // 고리를 둘 조작: 담기 힌트는 옵션 시트의 [담기], 빼기 힌트는 가장 최근 줄의 [삭제](장바구니가 버튼 뒤에 있으면 [담은 메뉴 보기])
   const newestLine = cartLines.find(line => !line.removed)?.item;
@@ -666,14 +704,14 @@ export function OrderPage() {
   const briefShown = !feedback && !hintLine && (appliedNotice !== '' || state.notice !== '');
   useEffect(() => {
     if (!briefShown) return;
-    const timer = setTimeout(() => { controller.clearNotice(); enlargementPreview.closeApplied(); setSupportNotice(null); }, briefNoticeMs);
+    const timer = setTimeout(() => { controller.clearNotice(); enlargementPreview.closeApplied(); clearSupportNotice(); }, briefNoticeMs);
     return () => clearTimeout(timer);
-  }, [briefShown, appliedNotice, state.notice]);
+  }, [briefShown, appliedNotice, state.notice, clearSupportNotice]);
   const standingTop = standing !== null && settings.largeText;
   // 키오스크의 제안은 시트가 열려 있거나 오류·처리 중 안내가 있는 동안 기다리고, 그 밖의 다음 터치에 닫힙니다.
   const offerCard = enlargementPreview.offer && !sheetOpen && !supportOpen && !restartOpen && !feedback ? <OfferCard onAccept={enlargementPreview.accept} onDecline={enlargementPreview.decline} /> : null;
   useNextTouch(offerCard !== null, touchLog.root, enlargementPreview.decline, '.offer-card');
-  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text, at: performance.now() }); }} onDecline={backendSupport.decline} onDismiss={dismissAsk} /> : null;
+  const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text }); }} onDecline={backendSupport.decline} onDismiss={dismissAsk} /> : null;
   const messagePlace = <MessagePlace feedback={sheetOpen ? null : feedback} offer={null} notice={notice} noticeUnits={supportDecision.noticeParts} kiosk={noticeIcon} standing={standingTop ? null : standing} />;
   const pageProducts = pageItems(menuProducts, menuPage, menuSize);
   // 메뉴 화면에는 비워 두는 안내 영역이 없습니다. 안내와 버튼이 있는 카드는 상품 목록 위에 뜨는 자리(쪽 넘김 줄 18 px 위)에 섭니다.
@@ -695,7 +733,7 @@ export function OrderPage() {
     revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]);
     setAutomaticSettings({ sessionId: '', values: {} });
     // 처리 중·오류 안내가 떠 있으면 되돌림 알림을 두지 않습니다(그 안내가 닫힌 뒤에 뒤늦게 뜨지 않게). 화면이 바뀐 것이 곧 결과입니다.
-    setSupportNotice(feedback ? null : { sessionId, text: supportCopy.reverted, at: performance.now() });
+    setSupportNotice(feedback ? null : { sessionId, text: supportCopy.reverted });
   }
   const barCovered = sheetOpen || supportOpen || restartOpen || state.message !== '';
   const barBefore = useRef({ screen, covered: barCovered });
@@ -712,7 +750,7 @@ export function OrderPage() {
     {settings.lowScreen && <div className="low-screen-banner">
       {/* 낮은 화면의 비어 있는 위쪽 전체가 하나의 누름 자리입니다(화면 위로 올리기). 터치 기록에 남도록 주문 화면 안에 둡니다.
           키오스크가 켠 낮은 화면(1-2 [내리기])도 끕니다. 키오스크가 켠 값이 남아 있으면 고객 설정을 덮어 화면이 올라가지 않기 때문입니다. */}
-      <button type="button" className="raise-area" data-log-target="screen-position-pad" onClick={() => { setManualSettings(current => ({ ...current, lowScreen: false })); revertSupports(['lowScreen']); clearAutomaticSettings(['lowScreen']); }}>
+      <button type="button" className="raise-area" data-log-target="screen-position-pad" onClick={() => { setManualSettings(current => ({ ...current, lowScreen: false })); revertSupports(['lowScreen']); clearAppliedSettings(['lowScreen']); }}>
         <Icon name="arrow_upward" />화면 위로 올리기</button>
       <div className="banner-copy" aria-hidden="true"><p className="store-name">온기 카페</p><StepsBar screen={screen} /></div>
     </div>}
@@ -751,12 +789,12 @@ export function OrderPage() {
           disabled: screen === 'complete' ? busy : !count || (screen === 'review' ? orderDisabled : writeDisabled),
           onClick: () => { if (screen === 'complete') { enlargementPreview.reset(); setStartShown(startScreenEnabled); void startNewOrder(); } else if (screen === 'menu') openReview(); else void controller.checkout(); } }}
         armed={barArmed} onBlockedPress={() => setBarChange(count => count + 1)} />
-      <EntryRow supportOpen={supportOpen} onToggleSupport={() => setSupportOpen(!supportOpen)} onUndo={enlargementPreview.largeView || automaticOn ? undoSupports : null} />
+      <EntryRow supportOpen={supportOpen} onToggleSupport={() => setSupportOpen(!supportOpen)} onUndo={hasVoiceSettings ? undoVoiceSettings : enlargementPreview.largeView || automaticOn ? undoSupports : null} />
     </section>
     <HelpSheet ref={helpDialog} settings={settings} combined={combinedEnlargement}
-      onToggle={key => { setManualSettings(current => ({ ...current, [key]: !settings[key] })); revertSupports([key]); clearAutomaticSettings([key]); }}
+      onToggle={key => { setManualSettings(current => ({ ...current, [key]: !settings[key] })); revertSupports([key]); clearAppliedSettings([key]); }}
       onCombined={toggleCombinedEnlargement}
-      onReset={() => { enlargementPreview.reset(); revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]); setAutomaticSettings({ sessionId: '', values: {} }); setManualSettings({ ...initialSettings }); }} onClose={() => setSupportOpen(false)}
+      onReset={() => { voiceSettingReceiver.invalidate(); setSupportNotice(null); setVoiceSettings({ sessionId: '', values: {} }); enlargementPreview.reset(); revertSupports(Object.keys(automaticSettings.values) as (keyof Settings)[]); setAutomaticSettings({ sessionId: '', values: {} }); setManualSettings({ ...initialSettings }); }} onClose={() => setSupportOpen(false)}
       readAloud={<ReadAloudControls root={touchLog.root} voiceController={voiceController} screenKey={`${state.session?.session_id}:${screen}:${selected?.product_id ?? ''}:${restartOpen}:${cartSheetOpen}:${startShown}`} newCustomer={startShown} />} />
     <OptionSheet ref={dialog} product={selected} temperature={temperature} quantity={quantity} remaining={remaining} writeDisabled={writeDisabled}
       status={feedback} hint={hint === 'option-add' ? hintCopy['option-add'] : supportDecision.hint} ask={selected ? supportCard ?? (noticeInSheet ? <MessagePlace variant="popup" feedback={null} notice={noticeInSheet} kiosk="check_circle" standing={null} />
