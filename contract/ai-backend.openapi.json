@@ -3,7 +3,7 @@
   "info": {
     "title": "AI engine → Backend API",
     "version": "0.1.0",
-    "description": "AI 엔진의 실시간 실행기(ai-engine/app/modules/vision/live.py --backend-url, tag_sender.py)가 판단한 창마다 상황 태그를 backend로 보내는 명세입니다. 팀 논문 그림 1의 'AI 엔진 → backend: 상황 태그' 연결이며 한 방향입니다. backend는 받은 창을 같은 세션의 /features 창 가운데 짝 짓기 구간(아래 POST 설명의 식) 안에 그 창의 끝이 드는 창과 짝지어 판단 층에 넘기고(backend/README.md 'AI 엔진 창 입구'), 답은 받음 확인뿐입니다. 원본 영상·얼굴 좌표·이미지는 싣지 않습니다. 다른 계약 파일과 달리 JSON으로 적었습니다. 보내는 쪽과 받는 쪽의 테스트가 표준 라이브러리만으로 아래 예시를 읽게 하려는 것입니다."
+    "description": "AI 엔진의 실시간 실행기(ai-engine/app/modules/vision/live.py --backend-url, tag_sender.py)가 판단한 창마다 상황 태그를 backend로 보내는 명세입니다. 팀 논문 그림 1의 'AI 엔진 → backend: 상황 태그' 연결이며 한 방향입니다. backend는 받은 창을 같은 세션의 /features 창 가운데 짝 짓기 구간(아래 POST 설명의 식) 안에 그 창의 끝이 드는 창과 짝지어 판단 층에 넘기고(backend/README.md 'AI 엔진 창 입구', #107과 함께 들어옴), 답은 받음 확인뿐입니다. 원본 영상·얼굴 좌표·이미지는 싣지 않습니다. 다른 계약 파일과 달리 JSON으로 적었습니다. 보내는 쪽과 받는 쪽의 테스트가 표준 라이브러리만으로 아래 예시를 읽게 하려는 것입니다."
   },
   "servers": [
     {
@@ -144,7 +144,7 @@
         "required": ["face_seen"],
         "properties": {
           "gaze": { "type": ["boolean", "null"], "description": "구간 끝에 화면을 향함. null은 카메라가 가릴 수 없음" },
-          "face_seen": { "type": "boolean", "description": "구간에 얼굴이 보인 줄이 있음(ai-engine contract_view.observations). 누름 · 뒤로가기가 없는 창의 측정 가능 근거(ai-engine 자리표시자의 규칙)" },
+          "face_seen": { "type": "boolean", "description": "구간에 얼굴이 보인 줄이 있음(ai-engine contract_view.observations). 누름 · 뒤로가기가 없는 창의 측정 가능 근거(ai-engine 자리표시자의 규칙). 줄이 없는 구간(프레임 없음)도 false입니다" },
           "scene_tags": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/SceneTag" },

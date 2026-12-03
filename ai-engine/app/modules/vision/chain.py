@@ -161,7 +161,8 @@ class FrameChain:
             if self.p.aid_rule == HEAD_CENTRE:  # the kiosk-view detector files: the aid-class box at the user's head
                 row.update(C.aid_head_columns(aids, row.get("primary_box")))
             elif self.p.aid_rule == HEAD_CENTRE_CARRY:   # the same, followed through the rows without the head box
-                row.update(self.aid_carry.update(t, aids, row.get("primary_box")))
+                # while the main user's head box or any body is seen (features.Observer writes body_state on every row)
+                row.update(self.aid_carry.update(t, aids, row.get("primary_box"), row.get("body_state") == SEEN))
             if self.aid_confirm is not None:    # the confirm reader's input image of the main user (no reading)
                 self.aid_confirm.add_row(row, frame.image, aids)
             row["ms_aids"] = sum(aids.ms.values())

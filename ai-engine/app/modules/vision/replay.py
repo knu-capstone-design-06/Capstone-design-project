@@ -164,7 +164,8 @@ def load_aids(path: str | None, params, threads: int, log):
         if params.aid_rule == HEAD_CENTRE_CARRY:
             log(f"머리 상자가 없는 프레임은 직전 머리 프레임의 그 상자를 머리 트랙 규칙(IoU가 가장 큰 상자, "
                 f"track_iou_min {params.track_iou_min:g} 이상; {params.track_max_gap_s:g}초 넘게 맞는 상자가 없으면 "
-                f"끝)으로 따라가 그 상자의 점수를 읽습니다(aid_head_from carried)")
+                f"끝)으로 따라가 그 상자의 점수를 읽습니다(aid_head_from carried). 주 사용자 머리 상자와 "
+                f"몸(누구의 몸이든)이 모두 {params.track_max_gap_s:g}초 넘게 보이지 않아도 끝납니다")
     elif params.aid_head_min is not None:
         log(f"aid_head_min {params.aid_head_min:g}은 head_centre 읽기에서만 씁니다. 지금 읽기는 {params.aid_rule}입니다")
     return detector, {os.path.basename(path): {"bytes": os.path.getsize(path), "sha256": sha256(path),
