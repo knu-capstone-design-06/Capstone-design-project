@@ -14,7 +14,8 @@ reference starts every reference of the user again) -> the main user's head pitc
 after the same
 anchors (dpitch_user_deg, columns.PitchRef; the gate of face_approach reads it) -> touch counts since the previous row (touch.py). Each part that is not
 available (no ONNX model, blendshapes off, no touch log) leaves its columns blank or absent, so the events layer treats
-the cue as missing ('모름'), never as 'absent'.
+the cue as missing ('모름'), never as 'absent' (except --aid-start-only: a switched-off stretch answers aid_use false
+with a pointer to its start judgment, aid_confirm.py).
 
 Per window (WindowJudge.evaluate, one every params.segment_s; the runners add one shorter window for the input's last
 stretch, marked 'partial'): situation.assess over [t - window_s, t] with the reasons of an 'unknown' (unknown_reasons),

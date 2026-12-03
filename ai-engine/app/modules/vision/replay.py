@@ -192,9 +192,10 @@ def add_aid_confirm_options(ap):
                          "--aid-confirm-model")
     ap.add_argument("--aid-confirm-hold-user", action="store_true",
                     help="after the reader agrees with a wheelchair window, every later window of the same user "
-                         "answers aid_use true, whatever the engine's own window answer is, until the same four ends "
-                         "(a new touch session, a new main user, a window with no main user box or with no rows; "
-                         "includes --aid-confirm-hold; aid_confirm.py); needs --aid-confirm-model")
+                         "that the engine answers false, or true with another class, answers aid_use true with the "
+                         "agreed class (an engine unknown stays unknown), until the same four ends (a new touch "
+                         "session, a new main user, a window with no main user box or with no rows; includes "
+                         "--aid-confirm-hold; aid_confirm.py); needs --aid-confirm-model")
     ap.add_argument("--aid-start-only", action="store_true",
                     help="judge the walking aid at the start of each touch session (and again after a change of "
                          "main user the engine counts): at the first window after a press that answers no aid, "
@@ -204,7 +205,7 @@ def add_aid_confirm_options(ap):
     ap.add_argument("--aid-stick-model", nargs="+", default=None, metavar="READER.onnx",
                     help="stick at the start: person-crop reader ONNX files (one or more) that read the main user's "
                          "crop on each row until the user is answered; a row is a stick frame when any file's "
-                         "max(P(crutch), P(cane)) lies above 0.5 (each file's own decision point), and a user with "
+                         "max(P(crutch), P(cane)) lies above 0.5 (aid_confirm.STICK_P, a [파일럿] start value), and a user with "
                          "--aid-stick-frames such rows is answered aid_use true with the class cane (aid_confirm.py, "
                          "'Stick at the start'); optional, off unless given; needs --aid-confirm-model and "
                          "--aid-start-only")
@@ -282,7 +283,8 @@ def load_aid_confirm(paths, cut: float, bundle, threads: int, log, hold: bool = 
     log(f"휠체어 확인 분류기 켬: 파일 {len(paths)}개(여러 개면 확률 평균). 휠체어로 판정한 창은 같은 창에서 분류기의 "
         f"휠체어 확률 중앙값이 {cut:g}를 넘을 때만 유지합니다"
         + ("; 한 번 맞으면 같은 사용자의 뒤 휠체어 창은 다시 읽지 않고 유지합니다" if hold and not hold_user else "")
-        + ("; 한 번 맞으면 같은 사용자의 뒤 창은 엔진 답과 관계없이 보조기구 사용 참으로 답합니다" if hold_user else "")
+        + ("; 한 번 맞으면 같은 사용자의 뒤 창 가운데 엔진이 거짓이나 다른 클래스로 답한 창은 보조기구 사용 참으로 "
+           "답합니다(엔진이 모름으로 답한 창은 모름으로 둡니다)" if hold_user else "")
         + ("(새 세션 · 사용자 교체 · 주 사용자 상자 없는 창 · 줄 없는 창에서 끝나고 다시 확인)" if hold or hold_user else ""))
     info = {os.path.basename(p): {"bytes": os.path.getsize(p), "sha256": sha256(p), "role": "aid_confirm"}
             for p in paths}

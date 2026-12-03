@@ -4875,9 +4875,10 @@ class AidConfirmTests(unittest.TestCase):
 
     def test_user_hold_answers_every_later_window_and_keeps_the_engine_reading(self):
         """The engine answers wheelchair while the box holds, then no aid. Without the user hold those later windows
-        stay false; with it they answer true after the first agreement, without a reader call, and the record keeps the
-        engine's own status and class (evidence unchanged) beside hold_user true. Without an agreement nothing is
-        added."""
+        stay false; with it they answer true after the first agreement, without a reader call. A window the hold turns
+        true carries the agreed class (one aid_class wheelchair item, also in the contract's scene tags); the record
+        keeps the engine's own status and evidence ids beside hold_user true. A window the engine itself answers
+        wheelchair, or answers unknown, keeps its own answer and evidence. Without an agreement nothing is added."""
         from app.modules.vision.aid_confirm import AidConfirm
         from app.modules.vision.chain import history_s
         b, off, _ = self.replay_fading(None)
@@ -4887,15 +4888,29 @@ class AidConfirmTests(unittest.TestCase):
         _, user, meta = self.replay_fading(AidConfirm(reader, 0.5, keep, hold_user=True))
         reads_at_agreement = user[0]["aid_confirm"]["reads"]
         self.assertEqual(len(reader.ms), reads_at_agreement)              # no reader call after the agreement
-        self.assertEqual({self.aid(r)[0] for r in user}, {True})
+        self.assertEqual({self.aid(u)[0] for o, u in zip(off, user) if self.aid(o)[0] != "unknown"}, {True})
+        turned = 0
         for o, u in zip(off, user):
             tag_o = {t["name"]: t for t in o["situation"]["tags"]}["aid_use"]
             tag_u = {t["name"]: t for t in u["situation"]["tags"]}["aid_use"]
-            self.assertEqual(tag_u["evidence"], tag_o["evidence"])     # the engine's own evidence
+            sent = {t["name"]: t for t in u["contract"]["extension"]["observations"]["scene_tags"]}["aid_use"]
+            self.assertEqual(sent["evidence"], tag_u["evidence"])
+            engine_class = next((e["value"] for e in tag_o["evidence"] if e["obs"] == "aid_class"), None)
+            if tag_o["status"] == "unknown":                           # the engine's unknown stays as it is
+                self.assertEqual(tag_u, tag_o)
+            elif u["aid_confirm"].get("held") and not (tag_o["status"] is True and engine_class == "wheelchair"):
+                turned += 1                                            # turned true by the hold: the agreed class
+                self.assertEqual([(e["event_id"].split("@")[0], e["obs"], e["value"]) for e in tag_u["evidence"]],
+                                 [("aid_head", "aid_class", "wheelchair")])
+                self.assertEqual(u["aid_confirm"]["engine_evidence_ids"],        # each id once, in order
+                                 list(dict.fromkeys(e["event_id"] for e in tag_o["evidence"])))
+            else:
+                self.assertEqual(tag_u["evidence"], tag_o["evidence"])     # the engine's own evidence
             if u["aid_confirm"].get("held"):
                 self.assertTrue(u["aid_confirm"]["hold_user"])
                 self.assertEqual(u["aid_confirm"]["engine_status"], tag_o["status"])
-        self.assertGreater(meta["aid_confirm"]["windows_user_held"], 0)
+        self.assertEqual(meta["aid_confirm"]["windows_user_held"], turned)
+        self.assertGreater(turned, 0)
         _, plain, _ = self.replay_fading(AidConfirm(self.Reader(0.9), 0.5, keep, hold=True))
         self.assertEqual([self.aid(r) for r in plain], [self.aid(r) for r in off])
         _, none, _ = self.replay_fading(AidConfirm(self.Reader(0.1), 0.5, keep, hold_user=True))
@@ -4928,6 +4943,49 @@ class AidConfirmTests(unittest.TestCase):
         self.assertEqual(step.check(o, [], 5.0, sp, cp, session_reset=True)["hold_end"], "session")
         self.assertIs(o["tags"][1]["status"], False)
         self.assertEqual(step.reader.ms, [])
+
+    def test_a_user_held_window_sends_the_agreed_class_and_leaves_an_engine_unknown(self):
+        """Review of 2026-12-02 and 2026-12-03 on #114: a held window whose engine answer is false (no class) or true
+        with another class answers true and sends aid_class wheelchair in the form the backend reads (an aid_head@<the
+        window's last frame> item with obs aid_class; the backend with #107, PairedVision.scene_tag_states), so it
+        reads as a wheelchair (1-2, never 1-1) also when the first agreed window never reached the backend. A window
+        the engine answers unknown (too few rows, no value for the model) stays unknown with its reason and evidence.
+        The engine's own status, class, unknown reason and evidence ids stay in the record in every case."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.contract_view import observations
+        from app.modules.vision.params import PilotParams
+        sp, cp = sit_params(), PilotParams()
+        rows = [{"t_s": round(k * DT, 6), "frame_idx": k} for k in range(25, 35)]   # 2.5 .. 3.4 s
+        for status, cls, reason in ((False, None, None), (True, "cane", None), ("unknown", "crutch", "too_few_rows"),
+                                    ("unknown", None, "no_value_for_model")):
+            case = (status, cls, reason)
+            engine_evidence = [{"event_id": "aid_head@12", "obs": "aid_class", "value": cls, "t": 1.2},
+                               {"event_id": "aid_head@12", "obs": "aid_head_median", "value": 0.2, "t": 1.2}]
+            tag = {"name": "aid_use", "status": status, "unknown_reason": reason,
+                   "evidence": [dict(e) for e in engine_evidence]}
+            o = {"tags": [{"name": "user_changed", "status": False, "unknown_reason": None, "evidence": []}, tag]}
+            step = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold_user=True)
+            step.held = True
+            r = step.check(o, rows, 3.0, sp, cp)
+            sent = {t["name"]: t for t in observations(o, {"facing_screen": None, "face_seen_ratio": 1.0})
+                    ["scene_tags"]}["aid_use"]
+            if status == "unknown":                                        # never turned true
+                self.assertEqual((tag["status"], tag["unknown_reason"], tag["evidence"]),
+                                 ("unknown", reason, engine_evidence), case)
+                self.assertEqual((sent["status"], sent["unknown_reason"]), ("unknown", reason), case)
+                self.assertEqual(step.user_held_windows, 0, case)
+            else:
+                self.assertEqual((tag["status"], tag["unknown_reason"]), (True, None), case)
+                self.assertEqual(tag["evidence"], [{"event_id": "aid_head@30", "obs": "aid_class",
+                                                    "value": "wheelchair", "t": 3.0}], case)
+                self.assertEqual((sent["status"], [(e["obs"], e["value"]) for e in sent["evidence"]]),
+                                 (True, [("aid_class", "wheelchair")]), case)
+            self.assertEqual({k: r[k] for k in ("confirmed", "held", "hold_user", "engine_status", "engine_class",
+                                                "engine_unknown_reason", "engine_evidence_ids")},
+                             {"confirmed": None if status == "unknown" else True,   # an unknown confirms nothing
+                              "held": True, "hold_user": True, "engine_status": status, "engine_class": cls,
+                              "engine_unknown_reason": reason, "engine_evidence_ids": ["aid_head@12"]}, case)
+            self.assertEqual(step.reader.ms, [], case)                     # held: no read
 
     def live_sessions(self, confirm, n=80, heads=None, at=None, aids=None):
         """run_live on the fake camera with the touch entry; at = touch windows by frame (default: 1 s windows of
@@ -4991,7 +5049,8 @@ class AidConfirmTests(unittest.TestCase):
         """A held step (user hold, then engine-wheelchair hold): a window whose aid_use is unknown with the engine's
         reason no_main_user_box or no_frames keeps that unknown and ends the hold (hold_end = that reason), so the next
         no-aid window keeps the engine's false and the next wheelchair window needs a new agreement. Another unknown
-        reason (too_few_rows) does not end it."""
+        reason (too_few_rows) does not end it, and that window stays unknown (the engine's own unknown is never turned
+        true; review of 2026-12-03 on #114)."""
         from app.modules.vision.aid_confirm import AidConfirm
         from app.modules.vision.params import PilotParams
 
@@ -5011,8 +5070,9 @@ class AidConfirmTests(unittest.TestCase):
         self.assertIs(o["tags"][1]["status"], False)
         o = out("unknown", "too_few_rows")                      # another unknown reason does not end it
         step.held = True
-        self.assertTrue(step.check(o, [], 5.0, sp, cp)["held"])
-        self.assertIs(o["tags"][1]["status"], True)
+        r = step.check(o, [], 5.0, sp, cp)
+        self.assertEqual((r["held"], r["confirmed"]), (True, None))
+        self.assertEqual((o["tags"][1]["status"], o["tags"][1]["unknown_reason"]), ("unknown", "too_few_rows"))
         o = out("unknown", "no_frames")                         # a window with no rows is never forced true
         r = step.check(o, [], 6.0, sp, cp)
         self.assertEqual((r["held"], r["hold_end"], o["tags"][1]["status"]), (False, "no_frames", "unknown"))
@@ -6015,7 +6075,8 @@ class AidConfirmTests(unittest.TestCase):
         the answers equal the plain confirm step's and the detector runs on every frame. With one press at 3 s the
         first window that answers no aid and whose span starts at or after the press (and after the chain's reset)
         switches the session off; the windows before it equal the plain step's, the ones after it answer false with
-        start_off and no evidence, and the detector is not called on the frames after the switch."""
+        start_off and one evidence item that points at the judgment window (review of 2026-12-03 on #114: an inherited
+        false, told apart from a measured one), and the detector is not called on the frames after the switch."""
         n = 150
         plain, _, called_plain = self.start_live(self.start_step(), n, self.touch_at(14))
         self.assertEqual(called_plain, list(range(n)))
@@ -6035,10 +6096,15 @@ class AidConfirmTests(unittest.TestCase):
         self.assertFalse(any(self.start_flags(r)[0] for r in recs[:k + 1]))
         after = recs[k + 1:]
         self.assertTrue(after)
+        # the one evidence item points at the judgment window (its last frame and end time): an inherited false
+        pointer = [{"event_id": f"start_judgment@{int(round(judgment['t'] / DT))}", "obs": "start_off",
+                    "value": judgment["t"], "t": judgment["t"]}]
         for r in after:
             tag = {t["name"]: t for t in r["situation"]["tags"]}["aid_use"]
             self.assertEqual((r["aid_confirm"], tag["status"], tag["evidence"]),
-                             ({"confirmed": None, "start_off": True}, False, []), r["t"])
+                             ({"confirmed": None, "start_off": True}, False, pointer), r["t"])
+            sent = {t["name"]: t for t in r["contract"]["extension"]["observations"]["scene_tags"]}["aid_use"]
+            self.assertEqual((sent["status"], sent["evidence"]), (False, pointer), r["t"])
         self.assertLess(len(called), n)
         self.assertEqual(called, list(range(len(called))))       # every frame up to the switch, none after it
         # the switch comes from the release worker, so in live it lands on the frame that released the judgment window
@@ -6547,7 +6613,7 @@ class AidConfirmTests(unittest.TestCase):
     def test_stick_is_never_answered_for_a_wheelchair(self):
         """A window the reader agreed is a wheelchair keeps its answer and its user never gets the stick answer. A
         detector wheelchair row stops the count: stick rows after it never count, and stick rows before it (fewer
-        than N) are cleared."""
+        than N) are cleared; the windows after it carry its time (stick_vetoed_at)."""
         step, _ = self.stick_step({10, 50, 60})
         step.new_start(0.0, "s1")
         step.check = lambda out, *rest, **kw: {"confirmed": True}
@@ -6563,6 +6629,7 @@ class AidConfirmTests(unittest.TestCase):
             self.feed(step, range(91), wheel={wheel})
             tag, rec = self.stick_check(step, 9.0)
             self.assertEqual((tag["status"], rec.get("stick")), (False, None), wheel)
+            self.assertEqual(rec["stick_vetoed_at"], round(wheel * DT, 6), wheel)   # the row that shuts the answer
             self.assertEqual(stick.calls, wheel, wheel)                     # no read from the wheelchair row on
             self.assertEqual(step.summary()["stick"]["per_user"], {"0": 0}, wheel)
 
@@ -6680,12 +6747,17 @@ class AidConfirmTests(unittest.TestCase):
         user stays cane at 10.0 s in every order (judged first, the answered user's wheelchair row is not tested;
         reached first, it sets the time, and the 9.0 s window ends before it). N = 2: 9.0 s false and 10.0 s no stick
         answer in every order, also with a second stick row at 9.1 s and the wheelchair row at 9.2 s, where two stick
-        rows lie before the wheelchair row and the veto alone withholds the answer."""
+        rows lie before the wheelchair row and the veto alone withholds the answer. Every window of a user not
+        answered yet that ends at or after the wheelchair row keeps that row's time in its record (stick_vetoed_at;
+        review of 2026-12-03 on #114), counted stick rows or not; an answered window never carries it."""
         import threading
         cane = (True, {"confirmed": None, "stick": True, "stick_frames": 1, "stick_min": 1})
         none = (False, None)
-        for n_min, marks, wheel, at_9, at_10 in ((1, {90}, 91, cane, cane), (2, {90}, 91, none, none),
-                                                 (2, {90, 91}, 92, none, none)):
+
+        def vetoed(wheel):
+            return False, {"confirmed": None, "stick_vetoed_at": round(wheel * DT, 6)}
+        for n_min, marks, wheel, at_9, at_10 in ((1, {90}, 91, cane, cane), (2, {90}, 91, none, vetoed(91)),
+                                                 (2, {90, 91}, 92, none, vetoed(92))):
             for order in ("judge_first", "rows_first", "late_read"):
                 case = (n_min, wheel, order)
                 step, _ = self.stick_step(marks, n_min=n_min)
@@ -6714,6 +6786,41 @@ class AidConfirmTests(unittest.TestCase):
                 self.assertEqual((step.stick_wheel_t, s["per_user"], s["stick_frame_t"]),
                                  ({0: round(wheel * DT, 6)} if tested else {}, {"0": 0 if tested else 1},
                                   sorted(round(k * DT, 6) for k in marks)), case)
+
+    def test_stick_vetoed_at_stands_also_when_the_wheelchair_row_comes_before_any_stick_row(self):
+        """The AI owner's case (review of 2026-12-03 on #114): the user's first detector wheelchair row at 0.5 s comes
+        before the stick-looking rows at 2.0, 2.1 and 3.0 s, N = 1. The stick files stop at that row, so no stick row
+        is counted and no stick answer comes; every window that ends at or after the row still carries its time
+        (stick_vetoed_at), so the record tells why the voice ask never opened. A window that ends before it carries
+        nothing; the tags stay false."""
+        step, stick = self.stick_step({20, 21, 30}, n_min=1)
+        step.new_start(0.0, "s1")
+        self.feed(step, range(101), wheel={5})
+        tag, rec = self.stick_check(step, 0.4, press=None)
+        self.assertEqual((tag["status"], rec), (False, None))
+        for t_end in (1.0, 3.0, 6.0, 9.0):
+            tag, rec = self.stick_check(step, t_end, press=None)
+            self.assertEqual((tag["status"], rec), (False, {"confirmed": None, "stick_vetoed_at": 0.5}), t_end)
+        s = step.summary()["stick"]
+        self.assertEqual((stick.calls, s["per_user"], s["stick_frames"]), (5, {"0": 0}, 0))   # rows 0.0 .. 0.4 only
+
+    def test_stick_vetoed_at_stands_only_on_windows_of_the_stretchs_session(self):
+        """stick_vetoed_at stands only on windows the stick test reads: a window of the current stretch's session that
+        ends at or after the stretch's start. A window judged before the first session (the walk-in), one of another
+        session, and one that ends before the stretch's start carry nothing, though they end after the wheelchair
+        row; the first window of the session that does carry it inherits the walk-in user's row time."""
+        from app.modules.vision.params import PilotParams
+        step, _ = self.stick_step({20}, n_min=1)
+        self.feed(step, range(41), wheel={5})                  # before any session: the walk-in, wheelchair row 0.5 s
+        rows = self.start_rows(6.0)
+
+        def judge(t_end, session):
+            return step.check_start(self.start_out(False), rows, t_end, sit_params(), PilotParams(), session=session)
+        self.assertIsNone(judge(2.0, None))                    # no session yet
+        step.new_start(3.0, "s1")
+        for t_end, session in ((4.0, None), (4.0, "s0"), (2.9, "s1")):
+            self.assertIsNone(judge(t_end, session), (t_end, session))
+        self.assertEqual(judge(4.0, "s1"), {"confirmed": None, "stick_vetoed_at": 0.5})
 
     def test_stick_count_starts_again_at_a_change_of_user_before_the_first_session(self):
         """With the runners' bound: before the first session a counted change of main user starts a new count, and no

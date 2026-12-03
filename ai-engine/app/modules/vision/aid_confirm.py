@@ -43,11 +43,15 @@ wheelchair user still in view while another person starts the session). The wind
 withdrawn) does not change; such a window is read like any other, so a hold starts at the earliest one window
 length after the reset.
 
-User hold (--aid-confirm-hold-user, off by default; includes the hold): after that agreement EVERY later window of the
-same user answers aid_use true, whatever the engine's own window answer is, until the same end signals (a window
-with no rows or no main user is never answered true). The tag's
-evidence and unknown reason stay the engine's own (its aid_class is the engine's class behind its median, possibly
-another class or none); the record's aid_confirm says hold_user true and gives the engine's own status and class.
+User hold (--aid-confirm-hold-user, off by default; includes the hold): after that agreement every later window of
+the same user that the engine answers false (any class or none) or true with another class answers aid_use true,
+until the same end signals (a window with no rows or no main user is never answered true). A window the engine
+answers unknown, for any reason, stays unknown with its own reason and evidence, and its record's confirmed is
+None: what was not observed stays unknown. A window the hold turns true carries the agreed class: its evidence is
+one aid_class wheelchair item in the form the stick answer writes and the backend reads (aid_head@<the window's
+last frame>), so a held window reads as a wheelchair also when the backend never got the first agreed window. The
+engine's own answer stays in the record's aid_confirm beside hold_user true, for every window of the hold:
+engine_status, engine_class, engine_unknown_reason and engine_evidence_ids (its evidence's event ids).
 A window at which a hold ended carries hold_end (session | user_changed | no_main_user_box | no_frames) in its
 aid_confirm.
 
@@ -75,25 +79,33 @@ with (reason "median"); an unknown window and a withdrawal for another reason ar
 stretch is marked, the stretch is switched off: the judge publishes (stretch, session, start) under start_lock, and
 only while the frame thread is still in that stretch (a late one is dropped). While the frame thread's current stretch
 is off, FrameChain does not call the walking-aid detector nor add_row (no crop, no read-ahead; blank aid columns, as
-for a skipped detector), and every window of that session whose end lies in the stretch answers aid_use false with no
-evidence (aid_confirm start_off true). The judgment window's record carries start_judgment true. The next stretch
-starts the judgment again, with the detector on from its first row.
+for a skipped detector), and every window of that session whose end lies in the stretch answers aid_use false with
+one evidence item that points at the judgment window (event_id start_judgment@<its last frame>, obs start_off, value
+and t its end time), so a reader tells this inherited false from one measured in the window (aid_confirm start_off
+true). The judgment window's record carries start_judgment true. The next stretch starts the judgment again, with the
+detector on from its first row.
 
 Stick at the start (stick readers given, --aid-stick-model with --aid-stick-frames N; needs start only; off by
 default): every row for which add_row makes the main user's crop is read by each stick file (one person-crop reader
-per file, app/inference/aid_confirm.py) on the reader thread (live, the read-ahead pool) or in place (replay, no pool).
-A row is a stick frame when any file's stick value max(P(crutch), P(cane)) lies above STICK_P. Wheelchair first, at
-row level: the first row of a main user not answered yet that the detector itself reads as a wheelchair
-(aid_head_class wheelchair, aid_head_score above aid_head_min, the read-ahead's row test) stops the stick files for
-that user and clears the count the summary keeps; only rows before it count (on the measured clips of wheelchair users
-the readers' stick rows all came after that row): a window that ends before that row is judged by the user's stick
+per file, app/inference/aid_confirm.py) on the reader thread (live, the read-ahead pool) or in place (replay, no
+pool). A row is a stick frame when any file's stick value max(P(crutch), P(cane)) lies above STICK_P (an OR over
+the files, a [파일럿] rule; the demonstration runs one file, where OR and mean are the same). Wheelchair first, at row
+level: the first row of a main user not answered yet that the detector itself reads as a wheelchair (aid_head_class
+wheelchair, aid_head_score above aid_head_min, the read-ahead's row test) stops the stick files for that user and
+clears the count the summary keeps; only rows before it count (on the measured clips of wheelchair users the
+readers' stick rows all came after that row): a window that ends before that row is judged by the user's stick
 frames up to its own end (reads of earlier rows that finish later still count), and a window that ends at or after
-it gets no stick answer while the user is not answered. A user answered already stays cane: the stick files have
-stopped for that user and a later wheelchair row is not tested. A user is answered only by a window that ends before
-its first wheelchair row, so with windows judged in increasing end-time order (as both runners do) how far the frame
-reading has gone does not change a window's answer. Counting by time has this consequence: when a window has the N
-stick frames and a detector wheelchair row follows inside the next window, the earlier window now answers cane in
-every reading order (before, a frame thread that was ahead withheld it), and the user then stays cane.
+it gets no stick answer while the user is not answered. stick_vetoed_at is the time of that row, the row that shuts
+the stick answer for a user not answered yet, and it stands in the aid_confirm of every window of that user that
+ends at or after it and that the stick test reads (a window of the stretch's session that ends at or after the
+stretch's start, outside a switched-off stretch, not already true, with rows and a main user, the user not agreed a
+wheelchair by the reader; a window judged before the first session, as the customer walks in, is not one), also when
+no stick frame was counted (the stick files stop at that row). A user answered already stays cane: the stick files
+have stopped for that user and a later wheelchair row is not tested. A user is answered only by a window that ends
+before its first wheelchair row, so with windows judged in increasing end-time order (as both runners do) how far
+the frame reading has gone does not change a window's answer. Counting by time has this consequence: when a window
+has the N stick frames and a detector wheelchair row follows inside the next window, the earlier window now answers
+cane in every reading order (before, a frame thread that was ahead withheld it), and the user then stays cane.
 The stick frames are counted per main user: a stretch started by a counted change of main user
 starts a new count, and so does a new session, except that a new session carries the key (and count) of the stretch
 before it when that stretch was the walk-in (rows before the first known
@@ -130,7 +142,20 @@ from .events import _blank, _change_obs, new_user, observe_scene, window_any_tap
 WHEELCHAIR = "wheelchair"
 STICK_CLASSES = ("crutch", "cane")    # the stick classes of the person-crop readers' class list
 STICK_CLASS = "cane"                  # the class a stick answer names (module docstring, 'Stick at the start')
-STICK_P = 0.5                         # each stick file's own decision point (the confirm cut's default, CONFIRM_MIN_DEFAULT)
+# [파일럿] start value: a row is a stick frame when a stick file's max(P(crutch), P(cane)) lies above it. The cut every
+# stick reader measurement used (the same value as the confirm cut's default, CONFIRM_MIN_DEFAULT); stricter than the
+# five-class argmax, which can pick a stick class below it.
+STICK_P = 0.5
+
+
+def _class_evidence(rows: list, t_end: float, cls: str) -> list:
+    """One aid_class item naming cls, in the form the backend reads (event_id aid_head@<frame>, obs aid_class; the
+    backend's decision schemas with #107, PairedVision.scene_tag_states): the frame and time of the window's last row
+    up to t_end (no frame and t_end without one)."""
+    inside = [r for r in rows if float(r["t_s"]) <= t_end]
+    last = inside[-1] if inside else None
+    return [{"event_id": f"aid_head@{'' if last is None else last['frame_idx']}", "obs": "aid_class", "value": cls,
+             "t": float(t_end) if last is None else float(last["t_s"])}]
 
 
 def _iou(a, b) -> float:
@@ -226,6 +251,7 @@ class AidConfirm:
         self.start_from = None                # start only, frame thread: (row time, session id, stretch) of the last
         self.off = None                       # start only: (stretch, session id, its start) switched off
         self.off_until = None                 # start only: the start of the stretch after the one switched off
+        self.off_judgment = None              # start only: (last frame, end time) of the window that switched it off
         self.judged_stretch = None            # start only, judge: the stretch its press and mark below belong to
         self.press_t = None                   # start only, judge: the stretch's first placed press
         self.aid_seen = False                 # start only, judge: the stretch had a window answered aid_use true
@@ -372,7 +398,9 @@ class AidConfirm:
                 self.stick_times.append(t)
 
     def _stick_answer(self, tag: dict, record, rows: list, t_end: float, stretch: int):
-        """check_start: the window's stick answer (its aid_confirm record), or None (module docstring)."""
+        """check_start: the window's stick answer (its aid_confirm record); the record with stick_vetoed_at (the time
+        of the user's first detector wheelchair row) on a window of a user not answered yet that ends at or after
+        that row, counted stick frames or not (the tag stays as it is); otherwise None (module docstring)."""
         key = self.stick_key.get(stretch, stretch)
         if record is not None and record.get("confirmed") is True:
             self.stick_wheelchair.add(key)    # the reader agreed with a wheelchair: that answer stays
@@ -392,16 +420,12 @@ class AidConfirm:
             frames = sum(1 for t in self.stick_user_times.get(key, ()) if t <= t_end)
             wheel = self.stick_wheel_t.get(key)
         if not answered:
-            if wheel is not None and t_end >= wheel:   # from the user's first detector wheelchair row: no stick answer
-                return None
+            if wheel is not None and t_end >= wheel:   # the user's first detector wheelchair row shuts the stick answer
+                return {**(record or {"confirmed": None}), "stick_vetoed_at": wheel}   # (counted rows or not)
             if frames < self.stick_min:
                 return None
             self.stick_answered.add(key)
-        inside = [r for r in rows if float(r["t_s"]) <= t_end]
-        last = inside[-1] if inside else None
-        tag.update(status=True, unknown_reason=None,
-                   evidence=[{"event_id": f"aid_head@{'' if last is None else last['frame_idx']}", "obs": "aid_class",
-                              "value": STICK_CLASS, "t": t_end if last is None else float(last["t_s"])}])
+        tag.update(status=True, unknown_reason=None, evidence=_class_evidence(rows, t_end, STICK_CLASS))
         self.stick_windows += 1
         return {**(record or {"confirmed": None}), "stick": True, "stick_frames": frames,
                 "stick_min": self.stick_min}
@@ -457,12 +481,13 @@ class AidConfirm:
 
     def check(self, out: dict, rows: list, t_end: float, situation_params, chain_params,
               images: dict | None = None, session_reset: bool = False, session: str | None = None) -> dict | None:
-        """Applies the step to a window's situation output (its aid_use tag, in place). Returns None when the window
-        was not a wheelchair answer (and no user hold answered it, and no hold ended at it: then {confirmed None,
-        held False, hold_end}), else the window record's aid_confirm. images =
-        snapshot(rows) taken earlier (None: the kept images now). session = the session id the window's release
-        names (live.py; None = not named): another id than the last one named is a new session, by the same rule as
-        WindowJudge's session_reset (replay passes session_reset itself)."""
+        """Applies the step to a window's situation output (its aid_use tag, in place). Returns None when the
+        window was not a wheelchair answer (and no user hold answered it, and no hold ended at it: then
+        {confirmed None, held False, hold_end}), else the window record's aid_confirm; under the user hold a
+        window the engine answers unknown keeps that unknown and its record has confirmed None (held and engine_*
+        as for the others). images = snapshot(rows) taken earlier (None: the kept images now). session = the
+        session id the window's release names (live.py; None = not named): another id than the last one named is
+        a new session, by the same rule as WindowJudge's session_reset (replay passes session_reset itself)."""
         from .situation import _aid_use_by_head
         tag = next(t for t in out["tags"] if t["name"] == "aid_use")
         cls = next((e["value"] for e in tag["evidence"] if e["obs"] == "aid_class"), None)
@@ -492,16 +517,18 @@ class AidConfirm:
         ended = {} if end is None else {"hold_end": end}
         if self.hold_user and self.held:
             engine = {"engine_status": tag["status"], "engine_class": cls,
-                      "engine_unknown_reason": tag["unknown_reason"]}
-            if not engine_wheelchair:
-                self.user_held_windows += 1
-                tag["status"] = True
-                tag["unknown_reason"] = None
-            else:
+                      "engine_unknown_reason": tag["unknown_reason"],
+                      "engine_evidence_ids": list(dict.fromkeys(e["event_id"] for e in tag["evidence"]))}
+            if engine_wheelchair:
                 self.checked += 1
                 self.held_windows += 1
-            return {"confirmed": True, "held": True, "hold_user": True, **engine, "cut": self.cut, "median": None,
-                    "rows": 0, "reads": 0}
+            elif tag["status"] != "unknown":      # false, or true with another class: true with the agreed class
+                self.user_held_windows += 1
+                tag.update(status=True, unknown_reason=None, evidence=_class_evidence(rows, t_end, WHEELCHAIR))
+            # the engine's own unknown (any reason) stays unknown, with its reason and evidence: nothing is confirmed
+            confirmed = None if tag["status"] == "unknown" else True
+            return {"confirmed": confirmed, "held": True, "hold_user": True, **engine, "cut": self.cut,
+                    "median": None, "rows": 0, "reads": 0}
         if not engine_wheelchair:             # the engine's own answer stays; a hold that ended here is recorded
             return None if end is None else {"confirmed": None, "held": False, **ended}
         if self.held:
@@ -600,11 +627,15 @@ class AidConfirm:
         record's aid_confirm (None as check() does)."""
         tag = next(t for t in out["tags"] if t["name"] == "aid_use")
         with self.start_lock:
-            off, until = self.off, self.off_until
+            off, until, judgment = self.off, self.off_until, self.off_judgment
         if (session is not None and off is not None and off[1] == session and t_end >= off[2]
                 and (until is None or t_end < until)):
             self.start_off_windows += 1
-            tag.update(status=False, unknown_reason=None, evidence=[])
+            frame, t_judged = judgment if judgment is not None else ("", None)
+            # false inherited from the start judgment, not measured here: the one item points at that window
+            tag.update(status=False, unknown_reason=None,
+                       evidence=[{"event_id": f"start_judgment@{frame}", "obs": "start_off", "value": t_judged,
+                                  "t": t_judged}])
             return {"confirmed": None, "start_off": True}
         status = tag["status"]
         cls = next((e["value"] for e in tag["evidence"] if e["obs"] == "aid_class"), None)
@@ -636,16 +667,17 @@ class AidConfirm:
                                      and record.get("reason") == "median")
         if not judged or self.aid_seen or self.press_t is None or w0 < self.press_t:
             return record
-        if not self.switch_off(stretch, session, t0):
+        if not self.switch_off(stretch, session, t0, (inside[-1]["frame_idx"], float(t_end))):
             return record
         return {**(record or {"confirmed": None}), "start_judgment": True}
 
-    def switch_off(self, stretch: int, session: str, t0: float) -> bool:
+    def switch_off(self, stretch: int, session: str, t0: float, judgment: tuple | None = None) -> bool:
         """The judge's OFF for a stretch (start_from's values); dropped when the frame thread has moved on to
-        another stretch meanwhile. Whether it was applied."""
+        another stretch meanwhile. judgment = (last frame, end time) of the window that judged it: the start_off
+        windows' evidence points at it. Whether it was applied."""
         with self.start_lock:
             if self.stretch != stretch:
                 return False
-            self.off, self.off_until = (stretch, session, t0), None
+            self.off, self.off_until, self.off_judgment = (stretch, session, t0), None, judgment
         self.sessions_off += 1
         return True
