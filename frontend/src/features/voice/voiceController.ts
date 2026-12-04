@@ -32,7 +32,7 @@ export type VoiceSnapshot = {
   /**
    * 모드를 끈 뒤에도 결과를 기다리는 음성 요청이 있는지입니다(setEnabled(false, { settle: true })). 그 결과는 읽거나 다시 듣지 않고
    * onResult로만 넘깁니다. 서버가 그 요청이 어떻게 끝났는지 답하거나(결과, 받지 않음, 요청·세션 없음) 다른 끄기·세션 변경이 그 요청을 버리면 false입니다.
-   * 답이 없거나 실패한 조회로는 끝나지 않습니다.
+   * 답이 없거나 실패한 조회와 계약 밖의 답(follow)으로는 끝나지 않습니다.
    */
   settling: boolean;
 };
@@ -45,8 +45,9 @@ export type VoiceControllerOptions = {
   /** 결과가 정해질 때마다 불립니다. 장바구니 반영·MCP 실행은 부르는 쪽이 합니다. */
   onResult?: (result: VoiceRequestStatus) => void;
   /**
-   * 모드를 끈 뒤 결과를 기다린 요청(settle)이 결과 없이 끝날 때(서버가 요청을 받지 않음, 그 요청이나 세션이 없다는 답, 끝난 세션) settling이 거짓이 되기 전에
+   * 모드를 끈 뒤 결과를 기다린 요청(settle)이 결과 없이 끝날 때(서버가 요청을 받지 않음(끝난 세션의 410 포함), 그 요청이나 세션이 없다는 답) settling이 거짓이 되기 전에
    * 한 번 불립니다(결과가 있으면 onResult가 같은 때에 불림). 부르는 쪽은 그동안 서버가 바꿨을 수 있는 장바구니를 이때 다시 읽습니다.
+   * 접수 요청에 받았는지 알 수 없는 답(5xx, 계약의 거절이 아닌 4xx 등)이 오면 같은 키로 다시 보내며 부르지 않습니다(follow).
    */
   onSettledWithoutResult?: () => void;
   /** 주입한 경우 reply_text를 읽고, 성공적으로 끝난 질문 뒤에만 다시 듣습니다. */
@@ -78,7 +79,7 @@ export const VOICE_MIN_CONFIDENCE = 0.3;
 // 손님이 떠났거나 음성을 쓰지 않는 것으로 봅니다. 다음 손님이 켜진 음성 모드를 이어받지 않게 합니다.
 export const VOICE_AUTO_OFF_SILENCES = 2;
 export const VOICE_AUTO_OFF_MS = 30_000;
-// 계약(contract/voice.openapi.yaml)의 상태 조회 간격 1초 이상을 따릅니다. 답이 없던 접수 요청과 상태 조회도 이 간격으로 다시 보냅니다.
+// 계약(contract/voice.openapi.yaml)의 상태 조회 간격 1초 이상을 따릅니다. 받았는지 알 수 없는 접수 요청과 답이 없던 상태 조회도 이 간격으로 다시 보냅니다.
 const POLL_INTERVAL_MS = 1_000;
 const MAX_AUTO_RELISTENS = 3;
 const POST_REPLY_MIC_DELAY_MS = 400;
@@ -95,6 +96,39 @@ function errorCode(error: unknown): string | null {
 
 function isSessionExpired(error: unknown): boolean {
   return error instanceof ApiError && error.status === 410 && errorCode(error) === 'session_expired';
+}
+
+// 계약이 정한 접수 거절 다섯 가지입니다(contract/voice.openapi.yaml의 POST /api/v1/sessions/{session_id}/voice/requests 응답 404·409·410·422).
+// HTTP 상태 코드와 code가 함께 맞아야 거절이고, backend는 이 거절을 모두 요청을 저장하기 전에 냅니다.
+const REFUSALS: ReadonlyArray<readonly [number, string]> = [
+  [404, 'session_not_found'], [409, 'request_in_progress'], [409, 'idempotency_key_reused'], [410, 'session_expired'], [422, 'invalid_request'],
+];
+
+/** 접수 요청에 backend가 받지 않았다고 답했는지입니다(REFUSALS의 하나). 그 밖의 4xx는 code가 있어도 받았는지 알 수 없는 답입니다. */
+function isRefused(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const code = errorCode(error);
+  return REFUSALS.some(([status, refusal]) => error.status === status && code === refusal);
+}
+
+/** 접수 응답(2xx)의 요청 ID입니다. 본문에 공백만이 아닌 문자열 request_id가 없으면(null, 빈 값, 다른 형식) null입니다. */
+function acceptedId(answer: unknown): string | null {
+  const id = typeof answer === 'object' && answer !== null && 'request_id' in answer ? answer.request_id : null;
+  return typeof id === 'string' && id.trim() !== '' ? id : null;
+}
+
+/**
+ * 상태 조회의 2xx가 조회한 요청(requestId)의 계약 상태 객체(contract/voice.openapi.yaml의 VoiceRequestStatus)이고 끝난 상태인지입니다.
+ * request_id는 조회한 요청의 ID, status는 SETTLED의 하나, reply_text 문자열이나 null, tool_calls 배열, actions 문자열 배열, error null이나
+ * 객체여야 하고 다른 필드는 보지 않습니다. 아니면 끝이 아니라서 실패한 조회처럼 다시 묻습니다.
+ */
+function isSettledStatus(answer: unknown, requestId: string): answer is VoiceRequestStatus {
+  if (typeof answer !== 'object' || answer === null) return false;
+  const { request_id: id, status, reply_text: reply, tool_calls: tools, actions, error } = answer as Record<string, unknown>;
+  return id === requestId && typeof status === 'string' && SETTLED.has(status as VoiceStatus)
+    && (reply === null || typeof reply === 'string') && Array.isArray(tools)
+    && Array.isArray(actions) && actions.every(action => typeof action === 'string')
+    && (error === null || (typeof error === 'object' && !Array.isArray(error)));
 }
 
 /** 상태 조회에 서버가 그 요청이나 세션이 없다고 답했는지입니다(계약의 404 voice_request_not_found·session_not_found). */
@@ -595,24 +629,32 @@ export class VoiceController {
 
   /**
    * 서버가 이 말을 받았는지, 받은 요청이 어떻게 끝났는지를 서버의 답으로 알 때까지 따라갑니다. 시간으로 끝내지 않습니다.
-   * - 접수 요청에 서버가 오류로 답하면 받지 않은 것입니다: 끝난 세션의 410은 session_expired, 그 밖의 오류 응답은 request_failed.
-   * - 접수 요청에 답이 없으면(연결 실패, 요청의 시간 제한) 받았는지 알 수 없으므로, 같은 키로 같은 요청을 다시 보냅니다. 서버는 같은 키의
-   *   재시도를 새로 접수하지 않고 처음 접수 결과를 돌려줍니다(contract/voice.openapi.yaml의 Idempotency-Key).
-   * - 받은 요청은 상태 조회가 끝난 상태(SETTLED)를 주면 그 결과로, 그 요청이나 세션이 없다고 답하면(isRequestGone) request_failed로
-   *   끝납니다. 처리 중이라는 답, 답이 없는 조회, 실패한 조회는 끝이 아니라서 같은 간격(pollIntervalMs)으로 다시 묻습니다.
+   * 계약(contract/voice.openapi.yaml)이 정한 형식으로 온 끝이라는 답으로만 끝내고(접수 거절은 HTTP 상태 코드와 code, 상태 객체는 필드와
+   * 그 형식을 봄), 그 밖의 답으로는 기다림을 이어 갑니다.
+   * - 접수 요청에 backend가 계약의 거절로 답하면(isRefused) 받지 않은 것입니다: 끝난 세션의 410은 session_expired, 그 밖의 거절은 request_failed.
+   * - 접수 요청의 그 밖의 답은 받았는지 알 수 없으므로, 같은 키로 같은 요청을 다시 보냅니다. 답이 없음(연결 실패, 요청의 시간 제한),
+   *   본문과 상관없는 5xx(backend 앞의 프록시가 대신 답한 502·503·504 포함), 계약의 거절이 아닌 4xx(code가 있든 없든: 프록시나
+   *   프레임워크의 오류 페이지, 429 등), 접수 응답이 아닌 2xx(acceptedId가 null), 따라가지 않은 3xx가 그렇습니다. 서버는 같은 키의
+   *   재시도를 새로 접수하지 않고 처음 접수 결과를 돌려줍니다(contract/voice.openapi.yaml의 Idempotency-Key). 다시 보내는 동안에는
+   *   끝나지 않습니다(settling이나 phase processing이 이어짐).
+   * - 받은 요청은 상태 조회가 그 요청의 계약 상태 객체로 끝난 상태를 주면(isSettledStatus) 그 결과로, 그 요청이나 세션이 없다고 답하면
+   *   (isRequestGone) request_failed로 끝납니다. 처리 중이라는 답, 그 요청의 계약 상태 객체가 아닌 2xx, 410을 포함한 그 밖의 오류 응답,
+   *   답이 없는 조회는 끝이 아니라서 같은 간격(pollIntervalMs)으로 다시 묻습니다. session_expired는 접수 요청에서만 읽습니다.
    * 요청을 버리면(signal이 끊김) 던집니다.
    */
   private async follow(sessionId: string, body: Parameters<VoiceApi['submit']>[1], key: string, signal: AbortSignal): Promise<VoiceRequestStatus | 'request_failed' | 'session_expired'> {
     let requestId: string | null = null;
     for (;;) {
       try {
-        if (requestId === null) requestId = (await this.api.submit(sessionId, body, key, signal)).request_id;
-        const status = await this.api.get(sessionId, requestId, signal);
-        if (SETTLED.has(status.status)) return status;
+        if (requestId === null) requestId = acceptedId(await this.api.submit(sessionId, body, key, signal));
+        if (requestId !== null) {
+          const status: unknown = await this.api.get(sessionId, requestId, signal);
+          if (isSettledStatus(status, requestId)) return status;
+        }
       } catch (error) {
         if (signal.aborted) throw error;
-        if (isSessionExpired(error)) return 'session_expired';
-        if (requestId === null ? error instanceof ApiError : isRequestGone(error)) return 'request_failed';
+        if (requestId === null && isRefused(error)) return isSessionExpired(error) ? 'session_expired' : 'request_failed';
+        if (requestId !== null && isRequestGone(error)) return 'request_failed';
       }
       await wait(this.pollIntervalMs, signal);
     }

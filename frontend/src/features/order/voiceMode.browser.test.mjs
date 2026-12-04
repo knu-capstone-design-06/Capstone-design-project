@@ -253,9 +253,10 @@ test('안내 중단과 페이지 이탈은 재생을 취소하고, 실패는 화
 test('서버 실패 문장을 읽는 동안 같은 문장을 표시하고 서버 문장 없는 오류에만 기본 안내를 쓴다', async () => {
   const session = 'tts-failure-copy';
   const failure = '지금은 음성 주문이 어려워요. 화면을 눌러 주문해 주세요.';
+  // 서버 문장 없는 오류: backend가 계약이 정한 거절로 답한 접수 요청입니다(5xx 같은 계약 밖의 답은 같은 키로 다시 보내므로 쓰지 않음).
   const { browser, page, fixture, errors } = await open([
     ...bootstrap(session), voicePost(session), voiceGet(session, voiceStatus('failed', { reply_text: failure })),
-    { method: 'POST', path: `/api/v1/sessions/${session}/voice/requests`, status: 503, body: { detail: 'unavailable' } },
+    { method: 'POST', path: `/api/v1/sessions/${session}/voice/requests`, status: 409, body: { code: 'request_in_progress', detail: '이전 음성 요청을 처리하고 있습니다.' } },
   ], url, true);
   try {
     await page.locator('[data-log-target="voice-mode-toggle"]').click();
@@ -2001,6 +2002,130 @@ test('말한 주문의 접수 요청에 답이 오지 않으면 실패로 끝내
     fixture.verify(); assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+// 접수 요청에 backend 앞의 프록시가 code로 답하는 모의 서버입니다(리뷰들의 경우를 화면에서 봄, 프론트 리뷰의 재현 방식은 voiceController.test.mjs의
+// 모의 HTTP 응답). 모의 backend는 첫 접수 요청을 받아 접수해 두고(voice-1), 프록시는 그 202 대신 code의 HTML 오류 페이지를 화면에 넘깁니다.
+// 첫 요청은 release 전까지 붙잡고, accepted 전에는 다시 보낸 요청에도 code로 답하며, 그 뒤에는 같은 키의 재전송에 처음 접수(202)를 돌려줍니다.
+// 상태 조회는 완료(cart_updated)를 답합니다.
+async function gatewayServer(page, code) {
+  const text = { 502: 'Bad Gateway', 503: 'Service Temporarily Unavailable', 504: 'Gateway Time-out' }[code];
+  const gateway = { status: code, contentType: 'text/html',
+    body: `<html><head><title>${code} ${text}</title></head><body><center><h1>${code} ${text}</h1></center><hr><center>nginx</center></body></html>` };
+  let release;
+  const firstHeld = new Promise(resolve => { release = resolve; });
+  const server = { posts: [], statusAsked: 0, accepted: false, acceptedKey: null, release };
+  await page.route('**/voice/requests', async route => {
+    const request = route.request();
+    const key = request.headers()['idempotency-key'];
+    server.posts.push({ key, body: request.postData() });
+    server.acceptedKey ??= key;
+    if (server.posts.length === 1) await firstHeld;
+    await route.fulfill(server.accepted && key === server.acceptedKey ? { status: 202, contentType: 'application/json',
+      body: JSON.stringify({ request_id: 'voice-1', status: 'accepted', accepted_at: '2026-12-04T00:00:00Z' }) } : gateway).catch(() => {});
+  });
+  await page.route('**/voice/requests/voice-1', async route => {
+    server.statusAsked += 1;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(voiceStatus('completed', { actions: ['cart_updated'] })) });
+  });
+  return server;
+}
+
+// 준비한 흐름은 첫 장바구니(1개), 완료 뒤 다시 읽은 장바구니(2개, 버전 2), 그 버전의 주문입니다. 그 전에 주문이 나가면 fixture.verify()가 실패합니다.
+function openGateway(session) {
+  const after = cartResponse(session, 2, [iced(2)]);
+  const steps = bootstrap(session); steps[2].body = cartResponse(session, 1, [iced()]);
+  return open([...steps, { method: 'GET', path: `/api/v1/sessions/${session}/cart`, body: after }, mutation(session, '/orders', orderResponse(after), { status: 201 })]);
+}
+
+// 접수 요청이 네 번(첫 요청과 다시 보낸 세 번) 갈 때까지 0.5초마다 check를 부릅니다. 다시 보내는 간격은 조회 간격(1초)이고, 화면이 다시 보내지
+// 않으면 20초 뒤에 실패로 끝냅니다.
+async function whileResent(page, server, check) {
+  let looks = 0;
+  while (server.posts.length < 4) {
+    looks += 1;
+    assert(looks <= 40, `20초 안에 네 번째 접수 요청이 오지 않음(${server.posts.length}번)`);
+    await check(server.posts.length);
+    await page.waitForTimeout(500);
+  }
+  assert(looks > 1, `여러 번 봄(${looks}번)`);
+  assert(server.posts[0].key, 'Idempotency-Key가 있음');
+  assert.deepEqual([...new Set(server.posts.map(post => post.key))], [server.posts[0].key], '다시 보낼 때도 같은 Idempotency-Key');
+  assert.deepEqual([...new Set(server.posts.map(post => post.body))], [server.posts[0].body], '같은 본문');
+  assert.equal(server.statusAsked, 0, '접수 응답을 받기 전에는 상태를 묻지 않음');
+}
+
+const gatewayParticles = { 502: ['로', '가'], 503: ['으로', '이'], 504: ['로', '가'] };
+// 백엔드 리뷰의 재현은 아래 504의 '끈 뒤' 경우입니다: backend가 첫 접수 요청을 실제로 접수했는데 프록시가 그 202 대신 504를 화면에 넘깁니다.
+for (const code of [502, 503, 504]) {
+  const [ro, ga] = gatewayParticles[code];
+  test(`말로 주문을 끈 뒤 첫 접수 요청에 프록시가 ${code}${ro} 답하면 같은 키와 본문으로 다시 보내고, ${code}${ga} 이어지는 동안 주문 조작을 받지 않고 장바구니도 다시 읽지 않으며, 서버가 접수(202)하고 완료(cart_updated)를 답하면 장바구니를 다시 읽은 뒤에 그 버전으로 주문한다`, async () => {
+    const { browser, page, errors, fixture } = await openGateway(`voice-submit-gateway-off-${code}`);
+    try {
+      const server = await gatewayServer(page, code);
+      const carts = () => fixture.requests.filter(request => request.path.endsWith('/cart')).length;
+      const orders = () => fixture.requests.filter(request => request.path.endsWith('/orders'));
+      const review = page.locator('[data-log-target="review-open"]');
+      await page.locator('[data-log-target="voice-mode-toggle"]').click();
+      await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+      await page.evaluate(() => window.voiceFakes.at(-1).final('하나 더 주세요'));
+      await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+      for (let i = 0; i < 50 && server.posts.length < 1; i++) await page.waitForTimeout(100);
+      assert.equal(server.posts.length, 1, '접수 요청이 서버에 가 있음');
+      await turnVoiceOff(page, 'mic');
+      assert.equal(await voiceOn(page), 'false', '말로 주문은 바로 꺼짐');
+      server.release();
+      await whileResent(page, server, async sent => {
+        assert.equal(await review.isDisabled(), true, `${code}${ga} 이어지는 동안 [주문 확인]을 누를 수 없음(접수 요청 ${sent}번)`);
+        await page.evaluate(() => document.querySelector('[data-log-target="review-open"]').click());
+        assert.equal(await page.locator('[data-log-target="simulate-payment"]').count(), 0, '눌러도 주문 확인으로 가지 않음');
+        assert.equal(await page.locator('[data-log-target="voice-mode-toggle"]').isDisabled(), true, '결과를 기다리는 동안 마이크 버튼을 누를 수 없음');
+        assert.equal(carts(), 1, '결과 없이 끝난 것이 아니므로 장바구니를 다시 읽지 않음');
+        assert.equal(orders().length, 0, `그동안 주문 요청 0건(접수 요청 ${sent}번)`);
+      });
+      assert.match(await page.locator('.total').innerText(), /3,500원/, '이전 장바구니 그대로');
+      server.accepted = true;
+      // 서버가 접수하고 완료를 답하면 장바구니를 다시 읽은 뒤에야 주문 조작을 받습니다(fixture.verify()가 읽기 → 주문 순서를 확인).
+      await page.locator('.total').getByText('7,000원').waitFor();
+      await page.locator('[data-log-target="review-open"][data-armed="true"]:not([disabled])').click();
+      await page.locator('[data-log-target="simulate-payment"][data-armed="true"]:not([disabled])').click();
+      await page.locator('.order-number').getByText('DEMO-042').waitFor();
+      assert.deepEqual(orders().map(request => request.body.expected_version), [2], '다시 읽은 장바구니 버전으로 한 번 주문');
+      assert.equal(server.statusAsked, 1, '접수된 뒤 상태를 물어 완료를 받음');
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+
+  test(`말로 주문을 켠 채 주문 확인에서 첫 접수 요청에 프록시가 ${code}${ro} 답하면 같은 키와 본문으로 다시 보내고, ${code}${ga} 이어지는 동안 [주문하기]를 누를 수 없고 주문 요청이 0건이며, 서버가 접수(202)하고 완료(cart_updated)를 답하면 바뀐 장바구니 버전으로 한 번 주문한다`, async () => {
+    const { browser, page, errors, fixture } = await openGateway(`voice-submit-gateway-on-${code}`);
+    try {
+      const server = await gatewayServer(page, code);
+      const orders = () => fixture.requests.filter(request => request.path.endsWith('/orders'));
+      const submit = page.locator('[data-log-target="simulate-payment"]');
+      await page.locator('[data-log-target="voice-mode-toggle"]').click();
+      await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('듣고 있어요'));
+      await page.evaluate(() => window.voiceFakes.at(-1).final('하나 더 주세요'));
+      await page.waitForFunction(() => document.querySelector('.voice-state')?.textContent.includes('알아듣는 중이에요'));
+      await page.locator('[data-log-target="review-open"][data-armed="true"]').click();
+      await submit.waitFor();
+      assert.equal(server.posts.length, 1, '접수 요청이 서버에 가 있음');
+      server.release();
+      await whileResent(page, server, async sent => {
+        assert.equal(await submit.isDisabled(), true, `${code}${ga} 이어지는 동안 [주문하기]를 누를 수 없음(접수 요청 ${sent}번)`);
+        await page.evaluate(() => document.querySelector('[data-log-target="simulate-payment"]').click());
+        assert.match(await page.locator('.voice-state').innerText(), /알아듣는 중이에요/, `그 요청을 버리지 않고 처리 중으로 보임(접수 요청 ${sent}번)`);
+        assert.equal(orders().length, 0, `그동안 주문 요청 0건(접수 요청 ${sent}번)`);
+      });
+      server.accepted = true;
+      // 서버가 접수하고 완료를 답하면 장바구니를 다시 읽은 뒤에야 [주문하기]를 누를 수 있습니다(fixture.verify()가 읽기 → 주문 순서를 확인).
+      await page.locator('.total').getByText('7,000원').waitFor();
+      await page.locator('[data-log-target="simulate-payment"][data-armed="true"]:not([disabled])').click();
+      await page.locator('.order-number').getByText('DEMO-042').waitFor();
+      assert.deepEqual(orders().map(request => request.body.expected_version), [2], '바뀐 장바구니 버전으로 한 번 주문');
+      assert.equal(server.statusAsked, 1, '접수된 뒤 상태를 물어 완료를 받음');
+      fixture.verify(); assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+}
 
 // Frontend-local rehearsal, not an invented voice API payload. Keep the production response unwired.
 async function prepareSettings(page) {
