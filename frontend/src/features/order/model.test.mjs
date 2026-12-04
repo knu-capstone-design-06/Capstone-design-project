@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+// npm test는 이 파일을 통해 음성 설정 검사를 실행합니다. 별도로 등록하면 이 import를 제거합니다.
+import './voiceSettings.test.mjs';
 import { categoryLabels, initialSettings, money, orderNumberText, readSettings, temperatureLabel, temperatureText } from './model.ts';
 import { ApiError } from '../../shared/api/client.ts';
 import { OrderController } from './orderController.ts';
