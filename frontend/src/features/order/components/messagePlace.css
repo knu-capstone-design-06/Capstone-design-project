@@ -38,3 +38,6 @@
 /* 메뉴의 담은 메뉴: 쪽 넘김 줄(또는 단계별 안내 줄)과 묶음 사이 32(말로 주문 중에도). 말로 주문 영역은 담은 메뉴 바로 아래에 붙습니다. */
 .kiosk .menu-section ~ .cart-panel { margin-top: var(--between); }
 .kiosk.large-text .message-place { min-height: 0; padding-bottom: 0; }
+/* 3-1 안내의 문장 단위 줄바꿈: 문장 하나를 한 덩어리로 두어 줄이 문장 사이에서만 바뀝니다. 한 문장이 칸보다 넓으면 그 문장 안에서 바뀝니다(글자 크기는 그대로). */
+.kiosk .notice-units { min-width: 0; }
+.kiosk .notice-unit { display: inline-block; max-width: 100%; }

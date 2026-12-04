@@ -71,10 +71,18 @@ class RuleTableTests(unittest.TestCase):
         self.assertEqual(list(request["questions"]), ["proposal_fits"])
         self.assertEqual(request["questions"]["proposal_fits"]["instructions"]["proposed_support"]["name"], HIGHLIGHT)
 
-    def test_a_pause_needs_the_lowered_threshold_only_with_vision(self):
-        _, (none, opened) = run(SessionState(), window(10.0, pause_s=5.0), window(12.0, pause_s=5.0, gaze=True))
-        self.assertEqual(none.transition, "none")
-        self.assertEqual((opened.transition, opened.support, opened.cues["pause_min_s"]), ("open", HIGHLIGHT, P.lost_pause_s_vision))
+    def test_only_looking_around_lowers_the_pause_and_a_gaze_at_the_screen_does_not(self):
+        # The owner, 2026-11-30 and 2026-12-01: the highlight came too soon; facing the screen no longer lowers the pause.
+        for fields in ({}, {"gaze": True}):
+            with self.subTest(**fields):
+                _, (short,) = run(SessionState(), window(10.0, pause_s=5.0, **fields))
+                self.assertEqual(short.transition, "none", "a 5 s pause opens nothing, facing the screen or not")
+                _, (opened,) = run(SessionState(), window(10.0, pause_s=P.lost_pause_s, **fields))
+                self.assertEqual((opened.transition, opened.support, opened.cues["pause_min_s"], opened.cues["facing_screen"]),
+                                 ("open", HIGHLIGHT, P.lost_pause_s, fields.get("gaze")))
+        _, (around,) = run(SessionState(), window(10.0, pause_s=P.lost_pause_s_vision, gaze=True, situation=situation(AROUND)))
+        self.assertEqual((around.transition, around.support, around.cues["pause_min_s"]), ("open", HIGHLIGHT, P.lost_pause_s_vision),
+                         "looking around lowers it")
 
     def test_companion_opens_the_wait_with_the_hold_timer_and_touch_resumes_withdraws(self):
         state, (opened, kept, withdrawn) = run(
@@ -334,7 +342,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.last_t, (T0 + timedelta(seconds=6)).timestamp())
         rows = self.repository.windows("s1")
         self.assertEqual([r.jev for r in rows], ["asked", "asked", STALE])
-        self.assertEqual(rows[-1].inputs["backs_recent"], 1, "the late window is still a comparison row")
+        self.assertEqual((rows[-1].inputs["backs_segment"], rows[-1].inputs["backs_recent"]), (1, 2),
+                         "the late window is still a comparison row: its own back, and with the back at 2 s in its span")
         self.assertEqual(len(calls), 2, "Jev is not asked about a late window")
         self.assertEqual(len(self.repository.history("s1")), 2, "the trajectory reads judged windows only")
         # The next window reads its previous screen from the last judged window (review), not the late one.
@@ -489,6 +498,8 @@ class DecisionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((window.received_at, window.ai_model_version, window.rules_version),
                          (wall, "dummy-0.1", RULES_VERSION))
         self.assertEqual((record.answered_at, record.questions_version, record.reason), (wall, QUESTIONS_VERSION, None))
+        self.assertEqual((window.send_support, window.window_start), (None, T0),
+                         "a direct caller gives no switch; the window's start is the body's")
 
     async def test_stages_without_a_client_warn_and_are_marked_apart_from_off(self):
         from app.modules.decision.jev_questions import ScoreStage
@@ -694,9 +705,9 @@ class ObservationTests(unittest.TestCase):
         repository, clock = DecisionRepository(), {"now": 1000.0}
         service = DecisionService(repository, P, None, now=lambda: clock["now"])
 
-        def send(seconds, screen="menu", back_count=0, passed=2.0):
+        def send(seconds, screen="menu", back_count=0, passed=2.0, pause_s=None):
             clock["now"] += passed
-            return service.observe("s1", ending_at(seconds, screen, back_count), measurable=True)
+            return service.observe("s1", ending_at(seconds, screen, back_count), measurable=True, pause_s=pause_s)
 
         return repository, send
 
@@ -714,15 +725,21 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual([h["t"] - T0.timestamp() for h in repository.history("s1")], [120, 122, 124])
 
     def test_one_wrong_time_costs_that_window_only(self):
+        # Only that window is recorded without being judged. Its stretch (4, 6] is missing from the span sums while it
+        # lies in the span (no zero filling), so the back at 8 s opens 4-2 once the sums are whole again, at 12 s.
         for wrong in (86400, -86400):      # a day ahead, a day behind
             with self.subTest(wrong=wrong):
                 repository, send = self.timed()
                 send(2), send(4), send(wrong + 6)
-                opened = send(8, back_count=1)
-                send(10), send(12, "review")
-                self.assertEqual(self.stale(repository), [False, False, True, False, False, False])
-                self.assertEqual((opened.transition, opened.support), ("open", HIGHLIGHT))
-                self.assertEqual(repository.state("s1").last_t, T0.timestamp() + 12)
+                gapped = send(8, back_count=1)
+                send(10)
+                opened = send(12)
+                send(14, "review")
+                self.assertEqual(self.stale(repository), [False, False, True, False, False, False, False])
+                self.assertEqual([w.inputs["backs_recent"] for w in repository.windows("s1")[3:6]], [None, None, 1])
+                self.assertEqual(((gapped.transition, gapped.support), (opened.transition, opened.support)),
+                                 (("none", None), ("open", HIGHLIGHT)))
+                self.assertEqual(repository.state("s1").last_t, T0.timestamp() + 14)
 
     def test_a_wrong_first_window_does_not_shut_out_the_session_or_stay_in_the_history(self):
         repository, send = self.timed()
@@ -748,7 +765,7 @@ class ObservationTests(unittest.TestCase):
     def test_a_clock_set_back_leaves_the_windows_before_it_out_of_the_history_and_the_previous_screen(self):
         # Review of #77: after the clock moves back, the two timelines overlap in time; only the epoch tells them apart.
         repository, send = self.timed()
-        send(1000, "menu"), send(3000, "review", back_count=1, passed=2000)     # 4-2 opens on the review screen
+        send(1000, "menu"), send(3000, "review", pause_s=P.lost_pause_s, passed=2000)   # 4-2 opens on the review screen
         send(1004, "review"), send(1006, "review"), send(1008, "review")        # the clock was set back by 2,000 s
         self.assertEqual(self.stale(repository), [False, False, True, False, False])
         state = repository.state("s1")
@@ -774,7 +791,7 @@ class ObservationTests(unittest.TestCase):
         for start, moved_to in ((2, 1804), (3000, 1002)):          # the clock set ahead, the clock set back
             with self.subTest(moved_to=moved_to):
                 repository, send = self.timed()
-                send(start, "review", back_count=1)                                  # 4-2 opens on the review screen
+                send(start, "review", pause_s=P.lost_pause_s)                        # 4-2 opens on the review screen
                 send(moved_to, "menu"), send(moved_to + 2, "review"), send(moved_to + 4, "review")
                 self.assertEqual(self.stale(repository), [False, True, False, False])
                 again = repository.windows("s1")[-2]
@@ -841,7 +858,7 @@ class ObservationTests(unittest.TestCase):
         for odd in (4, 86404):                                        # late; a day ahead
             with self.subTest(odd=odd):
                 repository, send = self.timed()
-                send(2), send(6, "review", back_count=1)              # 4-2 opens on the review screen
+                send(2), send(6, "review", pause_s=P.lost_pause_s)    # 4-2 opens on the review screen
                 send(odd, "menu")                                     # recorded only: not "back to the menu"
                 kept = send(8, "review")
                 self.assertEqual((kept.transition, repository.windows("s1")[-1].inputs["progress_segment"]), ("keep", False))
@@ -933,7 +950,7 @@ class ObservationTests(unittest.TestCase):
     def test_progress_hidden_by_a_window_that_was_not_measurable_is_seen_either_way(self):
         repository = DecisionRepository()
         service = DecisionService(repository, P, None)
-        opened = service.observe("s3", ending_at(2, "review", back_count=1), measurable=True)
+        opened = service.observe("s3", ending_at(2, "review"), measurable=True, pause_s=P.lost_pause_s)
         self.assertEqual((opened.transition, opened.support), ("open", HIGHLIGHT))
         service.observe("s3", ending_at(4, "menu"), measurable=False)        # back to the menu, unseen
         again = service.observe("s3", ending_at(6, "review"), measurable=True)
@@ -1081,7 +1098,7 @@ class ResponseInvarianceTests(unittest.TestCase):
             await asyncio.sleep(0.02)   # the round trip: a stamp taken after it is later than this one
             return httpx.Response(200, json={"session_id": payload["session_id"], "measurable": True, "states": self.SCORES, "model_version": "dummy-0.1"})
 
-        app = create_app(Settings(_env_file=None, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="state_scores"))
+        app = create_app(Settings(_env_file=None, decision_send_support=False, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="state_scores"))
         real_client = httpx.AsyncClient   # app.main.httpx is this module: keep the class before patching it
         with patch("app.main.httpx.AsyncClient",
                    side_effect=lambda **kw: real_client(base_url="http://ai-engine:8001", transport=httpx.MockTransport(handler))), \
@@ -1122,7 +1139,7 @@ class ResponseInvarianceTests(unittest.TestCase):
             return httpx.Response(200, json={"session_id": payload["session_id"], "measurable": measurable,
                                              "states": answers.pop(0), "model_version": "dummy-0.1"})
 
-        app = create_app(Settings(_env_file=None, openai_api_key=None, jev_api_key="jev-secret-value",
+        app = create_app(Settings(_env_file=None, decision_send_support=False, openai_api_key=None, jev_api_key="jev-secret-value",
                                   jev_stages="state_scores"))
         real_client = httpx.AsyncClient
         bodies = []
@@ -1179,7 +1196,7 @@ class FeaturesEndpointTests(unittest.TestCase):
             "touch": {"tap_count": 1, "miss_tap_count": 0, "repeat_tap_count": 0, "back_count": 1, "dwell_ms": 3000}}
 
     def test_jev_stages_off_keeps_the_app_up_with_the_rule_table_alone(self):
-        settings = Settings(_env_file=None, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="off", ai_engine_url="http://127.0.0.1:9")
+        settings = Settings(_env_file=None, decision_send_support=False, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="off", ai_engine_url="http://127.0.0.1:9")
         with TestClient(create_app(settings)) as client:
             self.assertFalse(client.app.state.decision_service.shadow)
             self.assertEqual(client.app.state.decision_service.stage_names, ())
@@ -1187,7 +1204,7 @@ class FeaturesEndpointTests(unittest.TestCase):
     def test_the_response_is_unchanged_while_the_table_runs_beside_it(self):
         for key in (None, "jev-secret-value"):
             with self.subTest(jev_key=bool(key)):
-                settings = Settings(_env_file=None, openai_api_key=None, jev_api_key=key, ai_engine_url="http://127.0.0.1:9",
+                settings = Settings(_env_file=None, decision_send_support=False, openai_api_key=None, jev_api_key=key, ai_engine_url="http://127.0.0.1:9",
                                     jev_stages="state_scores" if key else "off")
                 with TestClient(create_app(settings)) as client:
                     session_id = client.post("/api/v1/sessions").json()["session_id"]
@@ -1211,7 +1228,7 @@ class FeaturesEndpointTests(unittest.TestCase):
         def jev_http(api_key, base_url, timeout_seconds):
             return httpx.AsyncClient(base_url="https://api.typesafe.ai", transport=httpx.MockTransport(slow))
 
-        settings = Settings(_env_file=None, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="state_scores",
+        settings = Settings(_env_file=None, decision_send_support=False, openai_api_key=None, jev_api_key="jev-secret-value", jev_stages="state_scores",
                             ai_engine_url="http://127.0.0.1:9")
         with unittest.mock.patch("app.main.create_jev_http", jev_http):
             with TestClient(create_app(settings)) as client:
@@ -1238,7 +1255,8 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         repository = self.repository()
         self.used_session(repository)
         self.now[0] = T0 + timedelta(hours=2)
-        self.assertEqual(repository.state("s1").next_id, 1, "no other session touched the repository in between")
+        # Fresh but for its id counter, which goes on (backend review of #107: a decision id is never issued twice).
+        self.assertEqual(repository.state("s1").next_id, 7, "no other session touched the repository in between")
         self.assertEqual(repository.windows("s1"), [])
 
     def test_another_sessions_access_expires_an_idle_session(self):
@@ -1256,7 +1274,8 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.now[0] = T0 + RETENTION                        # exactly the retention: still kept
         self.assertEqual(repository.state("s1").next_id, 7)
         self.now[0] = T0 + 2 * RETENTION + timedelta(seconds=1)   # idle one second past it since that access
-        self.assertEqual(repository.state("s1").next_id, 1)
+        self.assertEqual(repository.windows("s1"), [])
+        self.assertEqual(repository.state("s1").next_id, 7, "fresh, its id counter goes on")
 
     async def test_an_answer_arriving_after_the_session_expired_does_not_bring_it_back(self):
         gate = asyncio.Event()
@@ -1276,7 +1295,24 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         await service.drain()
         await http.aclose()
         self.assertEqual((repository.records("s1"), repository.windows("s1")), ([], []))
-        self.assertEqual(repository.state("s1").next_id, 1)
+        self.assertIsNone(repository.state("s1").held)
+        self.assertEqual(repository.state("s1").next_id, 2, "fresh; d0001 was issued, so the counter goes on")
+
+    def test_a_new_decision_after_the_retention_gets_a_new_id_and_a_kept_one_keeps_its_id(self):
+        # Backend review of #107 [P2]: the order screen acts on a decision id once per session.
+        repository = self.repository()
+        service = DecisionService(repository, P, None, stages=())
+        opened = service.observe("s1", ending_at(2, back_count=1), measurable=True)
+        kept = service.observe("s1", ending_at(4), measurable=True)
+        self.assertEqual((opened.transition, opened.decision_id, kept.transition, kept.decision_id),
+                         ("open", "d0001", "keep", "d0001"))
+        self.now[0] = T0 + timedelta(hours=2)                                   # the state expires
+        again = service.observe("s1", ending_at(7202, back_count=1), measurable=True)
+        kept = service.observe("s1", ending_at(7204), measurable=True)
+        self.assertEqual((again.transition, again.decision_id, kept.transition, kept.decision_id),
+                         ("open", "d0002", "keep", "d0002"))
+        other = service.observe("s2", ending_at(7202, back_count=1), measurable=True)
+        self.assertEqual(other.decision_id, "d0001", "each session counts its own")
 
     def test_the_first_window_after_the_retention_reads_no_previous_screen_or_history(self):
         """Expiry comes before the reads of observe(): no previous screen (no progress) and no history."""

@@ -791,6 +791,9 @@ test('옵션 창의 [담기] 자리를 250 ms 간격으로 네 번 눌러도 한
           const point = centerOf(await page.locator('[data-log-target="cart-add"]').boundingBox());
           const press = input === 'mouse' ? () => page.mouse.click(...point) : () => page.touchscreen.tap(...point);
 
+          // 화면 도움 창을 닫으며 시작된 하단 바의 누름 보호는 시계를 멈추기 전에 건 타이머라, 멈춘 뒤에도 실제 시간으로 울려 보호 상태를
+          // 옛 값으로 되돌립니다(그 뒤에는 [주문 확인]이 눌리지 않음). 그 보호가 끝난 뒤에 시계를 멈춥니다.
+          await page.locator('[data-log-target="review-open"][data-armed="true"]').waitFor({ state: 'attached' });
           // 실행 부하와 관계없이 앱이 250 ms 간격으로 누름을 받게 합니다.
           await page.clock.install();
           await page.clock.pauseAt(new Date(Date.now() + 5_000));

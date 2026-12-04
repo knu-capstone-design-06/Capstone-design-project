@@ -8,14 +8,17 @@ import { Sheet } from './Sheet.tsx';
 /**
  * 옵션 시트: 그림, 이름, 설명(또는 이 시트의 처리 중·오류 안내), 온도, 수량, [취소] [금액 담기]. 금액은 [담기] 버튼에만 둡니다.
  * [취소]와 [담기]는 하단 주문 바의 [처음으로]·주요 버튼과 같은 자리에 섭니다. 대상 이름은 기존과 같습니다.
+ * ask: 창이 열려 있는 동안의 크게 보기 묻기 카드(SupportConfirmSheet)나, 그 묻기를 받아들인 뒤의 적용 알림(MessagePlace)으로, 창의 맨 위(그림과 이름 위)에 섭니다. 창 밖의 안내 바는
+ * 그동안 누를 수 없고, 맨 위에 두면 온도·수량·[취소]·[담기]를 덮지 않고 그 자리도 그대로입니다.
  */
-export function OptionSheet({ ref, product, temperature, quantity, remaining, writeDisabled, status, hint = null, onTemperature, onQuantity, onAdd, onClose }: {
+export function OptionSheet({ ref, product, temperature, quantity, remaining, writeDisabled, status, hint = null, ask = null, onTemperature, onQuantity, onAdd, onClose }: {
   ref: Ref<HTMLDialogElement>; product: Product | null; temperature: Temperature; quantity: number; remaining: number;
-  writeDisabled: boolean; status: ReactNode | null; hint?: string | null;
+  writeDisabled: boolean; status: ReactNode | null; hint?: string | null; ask?: ReactNode;
   onTemperature: (temperature: Temperature) => void; onQuantity: (quantity: number) => void; onAdd: () => void; onClose: () => void;
 }) {
   return <Sheet ref={ref} className="option-sheet" labelledBy="option-title" logTarget="option-content" logScroll="options-dialog" onClose={onClose}>
     {product && <>
+      {ask}
       <div className="sheet-head">
         <ProductTile product={product} />
         <div className="sheet-head-text">

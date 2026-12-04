@@ -3,7 +3,8 @@
 judge() is synchronous and only changes the session state. observe() also records the window and, when
 an experiment arm is on, schedules the Jev stages as a background task, so the /features response never
 waits for Jev; the answers are attached to the window's record as they arrive (jev_deadline:
-next_segment). Nothing here reaches the screen yet.
+next_segment). Nothing here reaches the screen unless the demonstration switch DECISION_SEND_SUPPORT puts
+observe()'s decision in the /features answer (sessions/service.support_answer); Jev answers never do.
 """
 
 from __future__ import annotations
@@ -16,18 +17,19 @@ import logging
 import os
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 
 from app.infrastructure.external.jev_client import JevClient
 from app.infrastructure.external.jev_schemas import JevRequest, NoulAnswer, ScoreAnswer
 from app.modules.decision.jev_questions import DEFAULT_STAGES, JevStage, StageInput
 from app.modules.decision.repository import DecisionRepository
-from app.modules.decision.rule_table import apply, decide, tick
+from app.modules.decision.rule_table import apply, decide, react, tick
 from app.modules.decision.schemas import (
-    PILOT_PARAMS, SCREEN_FLOW, STALE, Decision, DecisionParams, JevRecord, SessionState, WindowInput, WindowRecord,
+    CHANGE_EVENT, CHANGED, PILOT_PARAMS, SCREEN_FLOW, STALE, ChangeNote, Decision, DecisionParams, JevRecord,
+    PairedVision, SessionState, VisionWindow, WindowInput, WindowRecord,
 )
-from app.modules.sessions.schemas import FeatureWindowRequest
+from app.modules.sessions.schemas import FeatureWindowRequest, SceneTag, VisionWindowRequest
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +41,20 @@ def steps_left(screen: str | None) -> int | None:
 
 def window_input(window: FeatureWindowRequest, measurable: bool, situation: dict | None = None,
                  gaze: bool | None = None, previous_screen: str | None = None,
-                 between: Sequence[str] = ()) -> WindowInput:
+                 between: Sequence[str] = (), options_open: bool | None = None,
+                 pause_s: float | None = None, **extra) -> WindowInput:
     """One rule-table line from a /features window.
 
-    The contract's five touch counts fill what they can: presses, misses and backs. The screen id gives the steps
-    left and, against the previous window's screen, whether the order moved forward (cart_progress). What the
-    frontend does not send yet stays None (near-miss fixes, pause since the last press, options dialog), and the
-    vision situation and gaze arrive only when the vision values are passed on (docs/Jev-Integration.md).
+    The contract's five touch counts fill what they can: presses, misses and backs (this window's own as
+    misses_segment and backs_segment; misses_recent and backs_recent are these too unless extra gives the span sums
+    DecisionService._input makes of them). The screen id gives the steps
+    left and, against the previous window's screen, whether the order moved forward (cart_progress). The pause and
+    the options dialog come from the order screen's pilot block under the demonstration switch only
+    (sessions/service.interaction_inputs), None otherwise. The vision situation and gaze come from the AI engine
+    window paired with it (paired_vision), None without one. extra: the further WindowInput fields the session
+    service gives under the switch (cart_items, the scene-signal counts of this window) and the span sums
+    DecisionService._input makes of them (fixes_recent, zoom_attempt; misses_recent and backs_recent in both modes);
+    None otherwise, so near-miss fixes stay None without the switch.
     """
     touch = window.touch
     # Progress is known only between two screens of the flow: with a screen id outside it (the voice API's
@@ -56,12 +65,60 @@ def window_input(window: FeatureWindowRequest, measurable: bool, situation: dict
     known = previous_screen in SCREEN_FLOW and window.screen_id in SCREEN_FLOW
     path = [SCREEN_FLOW.index(s) for s in (previous_screen, *between, window.screen_id) if s in SCREEN_FLOW]
     forward = known and any(later > earlier for earlier, later in zip(path, path[1:]))
+    counts = {"misses_recent": touch.miss_tap_count, "backs_recent": touch.back_count, **extra}
     return WindowInput(
         t=window.window_end.timestamp(), measurable=measurable, situation=situation, screen=window.screen_id,
-        steps_left=steps_left(window.screen_id), gaze=gaze, misses_recent=touch.miss_tap_count,
-        backs_recent=touch.back_count, taps_segment=touch.tap_count,
-        progress_segment=forward if known else None,
+        steps_left=steps_left(window.screen_id), gaze=gaze, pause_s=pause_s, taps_segment=touch.tap_count,
+        progress_segment=forward if known else None, options_open=options_open,
+        misses_segment=touch.miss_tap_count, backs_segment=touch.back_count, **counts,
     )
+
+
+def change_events(scene_tags: Sequence[SceneTag]) -> list[str]:
+    """The new-customer events of one engine window (2-2): the event ids main_user_changed@<frame> (CHANGE_EVENT) in
+    the evidence of its user_changed tag when that tag is true, each once, in order. A true tag without such an item
+    gives none and is not an event: without the engine's id the backend cannot tell a new change from the same change
+    seen again in the next overlapping window. The engine's user_changed is true only with these events (vision
+    situation.user_changed), so only another sender's body is left out this way."""
+    ids: list[str] = []
+    for tag in scene_tags:
+        if tag.name == CHANGED and tag.status is True:
+            ids += [e.event_id for e in tag.evidence if e.event_id.startswith(CHANGE_EVENT + "@") and e.event_id not in ids]
+    return ids
+
+
+def recent_signals(own: dict, earlier: Sequence[tuple], t: float, span_s: float, start: float | None = None) -> dict:
+    """fixes_recent (4-1), zoom_attempt (2-1), misses_recent and backs_recent (4-2) of the window ending at t: its own
+    counts (own: fixes_segment, zoom_attempts_segment from the scene signals; misses_segment, backs_segment from the
+    contract's touch counts) summed with those of the earlier windows' input lines (`earlier`: (end, inputs) or (end,
+    inputs, start), times in epoch seconds) that ended in (t - span_s, t), span_s = touch_span_s (window-granular: a
+    /features window counts whole when its end lies in the span; with the order screen's 1 s windows that is this
+    window and the four before it, about (t - 5, t]). A sum is None when this window or any of those lacks the count
+    (no block, a malformed one, or null), and all four are None when a window that would count is missing: a missing
+    window is not counted as zero (docs/Touch-Interaction-Contract-Proposal.md 6, no zero filling). Missing means that
+    a counted window (this one included, its start given as `start`) does not start where the counted window before it
+    ended, or that the oldest counted window does not start where the session's last earlier window ended while that
+    gap reaches into the span. A window the caller leaves out (one recorded only, late) is missing in the same way. The
+    session's first windows have no earlier window, so nothing is missing before them. A window whose start is not
+    known (None, or a 2-tuple: a record made without window_start) cannot be checked against the one before it, and
+    that pair counts as joined. Times compare as the same instants (exact equality). zoom_attempt is true for a sum of
+    one or more."""
+    windows = sorted(((item[0], item[1], item[2] if len(item) > 2 else None) for item in earlier), key=lambda w: w[0])
+    span = [w for w in windows if t - span_s < w[0] < t]
+    counted = span + [(t, own, start)]
+    joined = all(later[2] is None or later[2] == before[0] for before, later in zip(counted, counted[1:]))
+    previous = [w for w in windows if w[0] <= t - span_s]
+    oldest_start = counted[0][2]
+    if previous and oldest_start is not None and oldest_start != previous[-1][0] and oldest_start > t - span_s:
+        joined = False                       # a window ending inside the span is missing before the oldest counted one
+
+    def total(key: str) -> int | None:
+        counts = [own.get(key), *(inputs.get(key) for _, inputs, _ in span)]
+        return None if not joined or any(count is None for count in counts) else sum(counts)
+
+    zooms = total("zoom_attempts_segment")
+    return {"fixes_recent": total("fixes_segment"), "zoom_attempt": None if zooms is None else zooms >= 1,
+            "misses_recent": total("misses_segment"), "backs_recent": total("backs_segment")}
 
 
 # No source. Window times come from the frontend clock, which may run ahead of or behind the server's by a
@@ -113,8 +170,11 @@ def moved(state: SessionState, by: float) -> SessionState:
         state.tag_since += by
     if state.screen_since is not None:
         state.screen_since += by
+    if state.first_press_t is not None:
+        state.first_press_t += by
     for item in state.withdrawn:
         item["scope"] = scope(item.get("scope"))
+    state.back_highlight_scope = scope(state.back_highlight_scope)
     if state.held is not None:
         held = state.held
         state.held = dataclasses.replace(
@@ -123,9 +183,28 @@ def moved(state: SessionState, by: float) -> SessionState:
     return state
 
 
+def pairing_after(window: FeatureWindowRequest) -> datetime:
+    """The lower bound of a /features window's pairing span (after, end]: start - (end - start), so the span is this
+    touch window and one more of its length before it. The one place the bound is made: paired_vision reads the AI
+    engine windows that ended in the span, pressed_before the session's earlier touch windows."""
+    start, end = window.window_start, window.window_end
+    return start - (end - start)
+
+
 def stale_decision() -> Decision:
     """What judge() returns for a window recorded only (late, or off the session's timeline): nothing changes."""
     return Decision("none", {}, reason="window late or off the session's timeline; recorded only")
+
+
+def paired_record(vision: PairedVision | None) -> dict | None:
+    """What a window record keeps of the AI engine windows it read: the latest one (its times, version), its face and
+    its scene tags (no rule of table v0 reads them; the later rows will), and the end of the window the situation came
+    from (the same end when the latest gave it)."""
+    if vision is None:
+        return None
+    return {"window_start": vision.window_start, "window_end": vision.window_end, "received_at": vision.received_at,
+            "model_version": vision.model_version, "face_seen": vision.face_seen, "scene_tags": vision.scene_tags,
+            "situation_window_end": vision.situation_window_end}
 
 
 def recorded_answer(answer):
@@ -172,7 +251,133 @@ class DecisionService:
     def in_flight(self, session_id: str) -> bool:
         return session_id in self._in_flight
 
-    def _input(self, session_id: str, window: FeatureWindowRequest, measurable: bool, situation, gaze) -> WindowInput:
+    def react(self, session_id: str, reaction: str, decision_id: str | None = None, support: str | None = None) -> bool:
+        """The order screen's answer to an ask (sessions/service, under DECISION_SEND_SUPPORT): rule_table.react on the
+        session's state, stored at once. Synchronous with no await, like the window path, so it never interleaves with
+        a window's judgment. False, with nothing recorded, when decision_id names the held decision but support is not
+        that decision's support (the answer is not for the ask it names)."""
+        state = self._repository.state(session_id)
+        held = state.held
+        if decision_id is not None and held is not None and held.decision_id == decision_id and held.support != support:
+            return False
+        self._repository.save_state(session_id, react(state, reaction, decision_id, support))
+        return True
+
+    def change_pending(self, session_id: str) -> bool:
+        """Whether the session holds a new-customer event no press or voice input has used yet (2-2)."""
+        return bool(self._repository.state(session_id).user_changed_pending)
+
+    def voice_inputs(self, session_id: str, accepted: frozenset[str], use: bool) -> int:
+        """How many of the session's accepted voice requests (`accepted`, the voice API's ids) no window has used yet;
+        use=True marks them used by this window (sessions/service, under the switch, once the decision showed it used
+        them). The used ids live in the session state (SessionState.voice_used), so they expire with it
+        (DecisionRepository's retention)."""
+        state = self._repository.state(session_id)
+        waiting = sorted(set(accepted) - set(state.voice_used))
+        if use and waiting:
+            state.voice_used.extend(waiting)
+            self._repository.save_state(session_id, state)
+        return len(waiting)
+
+    def voice_cart(self, session_id: str, accepted: Mapping[str, tuple[datetime, int | None]]) -> int | None:
+        """The cart quantity kept with the earliest of the session's voice requests (`accepted`: the voice API's ids,
+        each with when it was accepted and the cart quantity then, earliest first; VoiceRepository.request_acceptances)
+        that no window has used yet (SessionState.voice_used): the cart that customer found before their own spoken
+        order (WindowInput.voice_cart_items, 2-2). None when no such request waits or it was accepted without the
+        value."""
+        used = set(self._repository.state(session_id).voice_used)
+        return next((cart for rid, (_, cart) in accepted.items() if rid not in used), None)
+
+    def retire_previous_voice(self, session_id: str, accepted: Mapping[str, tuple[datetime, int | None]]
+                              ) -> tuple[str, ...]:
+        """While a new-customer event is pending, the session's voice requests (`accepted`, as voice_cart reads them)
+        accepted before that event reached the backend (SessionState.user_changed_at; both times the server's UTC) are
+        the previous customer's: they are marked as no longer counted (SessionState.voice_used), so they neither open
+        2-2 nor use the event, in this window or any later one, and their kept cart is never the one 2-2 reads. A press
+        made before the event does not use it either. Requests accepted at or after that moment are untouched, and so
+        is everything when no event is pending. Returns the ids marked here."""
+        state = self._repository.state(session_id)
+        since = state.user_changed_at
+        if not state.user_changed_pending or since is None:
+            return ()
+        # A tie (one clock tick) is not "before": order unknown, and the change arrives with the new customer there.
+        old = tuple(rid for rid, (at, _) in accepted.items() if at < since and rid not in state.voice_used)
+        if old:
+            state.voice_used.extend(old)
+            self._repository.save_state(session_id, state)
+        return old
+
+    def add_vision(self, session_id: str, window: VisionWindowRequest, received_at: datetime | None = None
+                   ) -> ChangeNote | None:
+        """Keep a window the AI engine posted for the session, for the /features windows that read it.
+
+        A window whose user_changed tag is true also gives the session's new-customer events (2-2) right here, by the
+        engine's event ids (change_events), when it arrives, not when a /features window pairs it: a window that falls
+        in a stretch that is not measurable, or an engine that runs late, cannot lose it. Every id is remembered; a new
+        id is an event only when the session's previous received engine window ended at or after the end of the
+        first-press touch window (note_user_changed, which gets this window's end and the previous window's end for
+        that). Returns what note_user_changed kept (the new ids and why they were only remembered), None when no id
+        was new; the session service logs it.
+        """
+        obs = window.observations
+        received_at = received_at or self._wall()
+        previous_end = self._repository.add_vision(VisionWindow(
+            session_id, window.window_start, window.window_end, window.situation.model_dump(mode="json"),
+            obs.gaze, obs.face_seen, [tag.model_dump(mode="json") for tag in obs.scene_tags], window.model_version,
+            received_at,
+        ))
+        changes = change_events(obs.scene_tags)
+        if not changes:
+            return None
+        return self._repository.note_user_changed(
+            session_id, changes, window.window_end.timestamp(),
+            None if previous_end is None else previous_end.timestamp(), received_at)
+
+    def paired_vision(self, session_id: str, window: FeatureWindowRequest) -> PairedVision | None:
+        """The AI engine windows a /features window reads: those of the session that ended inside this touch window
+        or the one before it, start - (end - start) < engine window end <= end. The latest of them gives the gaze, the
+        face and the scene tags; the situation comes from the latest of them that names a tag, the latest one when
+        none does (PairedVision).
+
+        The order screen sends a touch window to the engine first and its /features request after the engine's answer
+        (at most one tick of its transport later), and the engine answers after handing on the windows that touch
+        window released when it can within its window interval, so the request of the same touch window usually reads
+        the engine windows of its own stretch. One that arrives late is read by the next request while it still ends
+        inside that request's pairing span. Handing on and reading are best effort: a window whose send ended in a
+        failure may or may not have reached the backend, and a window replaced before it was sent or one that arrives
+        after the pairing span is read by no request. The bound holds two 1 s segments (this stretch's and the one
+        before), all kept: a tag that holds in the earlier one only is not
+        lost behind a later `none`. The only tolerance is the touch window's own length; both times are on the kiosk
+        PC's clock. The session's engine windows that ended at or before that bound are dropped. Called after place()
+        and only for a window it placed: a window recorded only (late, or off the session's timeline) reads no engine
+        window and moves no bound, so the next window placed still reads its own stretch. The bound belongs to the
+        session's current epoch: a confirmed clock move starts pairing again on the new timeline (pair_vision). None:
+        no such window (situation and gaze stay unknown, as without the engine). All windows in the bound are kept on the answer for
+        the scene tags (PairedVision.scene_tag_states: true when any of them says true).
+        """
+        latest, named, inside = self._repository.pair_vision(session_id, pairing_after(window), window.window_end,
+                                                             self._repository.state(session_id).epoch)
+        return None if latest is None else PairedVision(latest, named, inside)
+
+    def pressed_before(self, session_id: str, window: FeatureWindowRequest) -> bool:
+        """Whether an earlier touch window of the session that held a tap or a back ended inside this window's pairing
+        span: pairing_after(window) < its end < this window's end. The press evidence over the same span as the engine
+        windows paired_vision gives this window (sessions/service.measurable_here, under the demonstration switch).
+
+        The session's own recorded windows on its current timeline only, as the scene-signal sums in _input read
+        them: judged windows of the current epoch, not those recorded only (STALE). Their input lines hold the window's
+        own taps (taps_segment) and backs (backs_segment; backs_recent is a span sum that would lend an earlier back
+        to a window without one), their record time t is their end. Called after place() and before
+        observe() records this window: the epoch is the one this window is placed in (a window that confirms a clock
+        move has started the new one), and this window is not among the records."""
+        after, t = pairing_after(window).timestamp(), window.window_end.timestamp()
+        epoch = self._repository.state(session_id).epoch
+        return any(w.epoch == epoch and w.jev != STALE and after < w.t < t
+                   and ((w.inputs.get("taps_segment") or 0) > 0 or (w.inputs.get("backs_segment") or 0) > 0)
+                   for w in self._repository.windows(session_id))
+
+    def _input(self, session_id: str, window: FeatureWindowRequest, measurable: bool, situation, gaze,
+               options_open: bool | None = None, pause_s: float | None = None, **extra) -> WindowInput:
         # The previous screen is the last judged window that ended no later than this one: for a late window,
         # the one before it in time, so its comparison row keeps the time order of the screens. Only windows
         # the table could act on count (measurable, a screen of the flow): when the window that crossed to the
@@ -191,12 +396,23 @@ class DecisionService:
         crossed = {id(w) for w, after in zip(recorded, [w.epoch for w in recorded[1:]] + [epoch]) if after > w.epoch}
         windows = [w for w in recorded if w.jev != STALE or id(w) in crossed]
         judged = [w for w in windows if w.epoch < epoch] + [w for w in windows if w.epoch == epoch and w.t <= t]
+        # The span sums read the judged windows of this epoch only: their times are on this one timeline (an epoch's
+        # first windows, like a session's, have nothing earlier to join). A window recorded only (STALE) is left out,
+        # so its stretch counts as missing. The contract's misses and backs of this window go with its scene-signal
+        # counts; each window's start is checked against the end of the one before it (recent_signals).
+        touch = window.touch
+        own = {**extra, "misses_segment": touch.miss_tap_count, "backs_segment": touch.back_count}
+        extra = {**extra, **recent_signals(
+            own, [(w.t, w.inputs, w.window_start.timestamp() if w.window_start is not None else None)
+                  for w in judged if w.epoch == epoch and w.jev != STALE], t, self._params.touch_span_s,
+            window.window_start.timestamp())}
         seen = [i for i, w in enumerate(judged) if w.jev != STALE and w.inputs.get("measurable")
                 and w.inputs.get("screen") in SCREEN_FLOW]
         if not seen:
-            return window_input(window, measurable, situation, gaze)
+            return window_input(window, measurable, situation, gaze, options_open=options_open, pause_s=pause_s,
+                                **extra)
         return window_input(window, measurable, situation, gaze, judged[seen[-1]].inputs.get("screen"),
-                            [w.inputs.get("screen") for w in judged[seen[-1] + 1:]])
+                            [w.inputs.get("screen") for w in judged[seen[-1] + 1:]], options_open, pause_s, **extra)
 
     def judge(self, session_id: str, window: FeatureWindowRequest, measurable: bool,
               situation: dict | None = None, gaze: bool | None = None) -> Decision:
@@ -204,6 +420,13 @@ class DecisionService:
         placed = self._place(session_id, window.window_end.timestamp())
         inp = self._input(session_id, window, measurable, situation, gaze)
         return self._decide(session_id, inp)[0] if placed else stale_decision()
+
+    def place(self, session_id: str, window: FeatureWindowRequest) -> bool:
+        """_place ahead of observe(), for a caller that reads the session's timeline before the window is observed: the
+        session service in both modes, so only a placed window pairs engine windows (paired_vision) and pressed_before
+        reads the epoch this window is placed in. The result goes to observe(placed=...), which then does not place the
+        window again: placed once either way."""
+        return self._place(session_id, window.window_end.timestamp())
 
     def _place(self, session_id: str, t: float) -> bool:
         """Whether the window ending at t is judged (True) or recorded only (False). Called once per window.
@@ -216,7 +439,9 @@ class DecisionService:
         off) is recorded only as well: judged, it would lapse an open ask at once or send the session back.
         Only when the next window follows that one, two in a row on another timeline, has the frontend clock
         really moved: a new epoch starts, the times the session holds move with the clock, and that window is
-        judged. One wrong time beyond CLOCK_JUMP_S in the middle of a session costs that window and no other.
+        judged. One wrong time beyond CLOCK_JUMP_S in the middle of a session costs that window's judgment and no
+        other's; the span sums of the windows after it are unknown while its stretch lies in the span
+        (recent_signals).
         When the session's very first window is the wrong one it is judged (there is nothing to compare it
         with), the next window is the one recorded only, and the one after it starts a new epoch.
 
@@ -282,15 +507,23 @@ class DecisionService:
 
     def observe(self, session_id: str, window: FeatureWindowRequest, measurable: bool,
                 situation: dict | None = None, gaze: bool | None = None, ai: str | None = None,
-                ai_model_version: str | None = None, received_at: datetime | None = None) -> Decision:
+                ai_model_version: str | None = None, received_at: datetime | None = None,
+                vision: PairedVision | None = None, options_open: bool | None = None,
+                pause_s: float | None = None, placed: bool | None = None, send_support: bool | None = None,
+                **extra) -> Decision:
         """judge(), record the window, then ask Jev in the background when the arm is on and the window allows.
 
         One call chain per session at a time: while an answer is still on its way, the next window is recorded
         as skipped rather than asked; the window after it asks again. A window that is late or off the
         session's timeline (_place) is recorded as STALE: no support or screen changes, no Jev call.
+        vision is the AI engine windows the situation and gaze came from (paired_vision), kept on the record.
+        options_open and pause_s come from the order screen's pilot block under the demonstration switch only, and
+        so do the further input fields in extra (window_input). placed: place()'s result when the caller placed the
+        window first (the session service); None places it here. send_support: the caller's DECISION_SEND_SUPPORT,
+        kept on the record (None for a caller that gives none).
         """
-        placed = self._place(session_id, window.window_end.timestamp())
-        inp = self._input(session_id, window, measurable, situation, gaze)
+        placed = self._place(session_id, window.window_end.timestamp()) if placed is None else placed
+        inp = self._input(session_id, window, measurable, situation, gaze, options_open, pause_s, **extra)
         epoch = self._repository.state(session_id).epoch
         # The windows before this one, of this epoch only (not those from before the frontend clock moved).
         history = self._repository.history(session_id, epoch)
@@ -312,6 +545,7 @@ class DecisionService:
              "tag": decision.meta.get("tag"), "policy": decision.policy},
             self.stage_names, why, self._jev.model if self._jev else None, timed_out, epoch=epoch, ai=ai,
             ai_model_version=ai_model_version, received_at=received_at or self._wall(),
+            vision_window=paired_record(vision), send_support=send_support, window_start=window.window_start,
         )
         self._repository.add_window(record)
         if why == "asked":

@@ -89,6 +89,20 @@ test('빈 세션 ID를 서버로 보내지 않는다', () => {
   assert.throws(() => api.sendFeatureWindow(' ', {}), /세션 ID/);
 });
 
+test('손님의 대답(support-reactions)은 세션 경로에 JSON으로 보내고 204의 빈 본문을 받는다', async () => {
+  const calls = [];
+  const api = createBackendApi('/backend/', async (url, init) => { calls.push({ url, ...init }); return new Response(null, { status: 204 }); });
+  const body = { decision_id: 'd0001', support: 'voice_order', reaction: 'refuse' };
+  assert.equal(await api.sendSupportReaction('session/1', body), null);
+  assert.deepEqual(calls.map(({ url, method }) => [url, method]), [['/backend/api/v1/sessions/session%2F1/support-reactions', 'POST']]);
+  assert.deepEqual(JSON.parse(calls[0].body), body);
+  assert.equal(calls[0].headers['Content-Type'], 'application/json');
+  assert(calls[0].signal instanceof AbortSignal, '세션 요청과 같은 시간 제한(ORDER_REQUEST_TIMEOUT_MS)');
+  assert.equal(calls[0].credentials, 'same-origin');
+  assert.throws(() => api.sendSupportReaction(' ', body), /세션 ID/);
+  await assert.rejects(createBackendApi('', async () => Response.json({ detail: 'session expired' }, { status: 410 })).sendSupportReaction('s', body), ApiError);
+});
+
 test('상품·Cart·주문 API의 경로·본문·중복 키와 같은 출처 쿠키를 사용한다', async () => {
   const calls = [], key = 'fcf3640b-d36f-4cf4-8ab0-93ce1a0867c5';
   const api = createBackendApi('/backend', async (url, init) => { calls.push({ url, ...init }); return Response.json({}); });

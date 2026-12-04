@@ -20,6 +20,22 @@ export function distanceToRect(point: Point, rect: Rect) {
   );
 }
 
+/**
+ * 지금 로컬 세션에서 그 대상(data-log-target)을 누른 마지막 누름과 그 끝(pointer_end나 pointer_interrupted, 아직 없으면 null)입니다.
+ * 서버 세션이 준비되기 전의 첫 화면 누름(order-start)을 그 누름이 시작한 세션의 기록에 옮겨 적는 데 씁니다(useTouchLog).
+ */
+export function lastPressOn(saved: SavedLog, targetId: string): { start: LogEvent; end: LogEvent | null } | null {
+  const events = saved.events.filter(event => event.sessionId === saved.sessionId);
+  const field = (event: LogEvent, key: string) => event.data && typeof event.data === 'object' ? (event.data as Record<string, unknown>)[key] : undefined;
+  const start = [...events].reverse().find(event => {
+    const target = field(event, 'target');
+    return event.kind === 'pointer_start' && !!target && typeof target === 'object' && (target as Record<string, unknown>).id === targetId;
+  });
+  if (!start) return null;
+  const end = events.find(event => (event.kind === 'pointer_end' || event.kind === 'pointer_interrupted') && field(event, 'inputId') === start.id) ?? null;
+  return { start, end };
+}
+
 export function createTouchLog(storage: StoragePort | null, id = () => crypto.randomUUID(), now = () => Date.now(), collectFeatures = false) {
   let warning: string | null = null;
   let saved: SavedLog = { version: 1, sessionId: id(), serverSessionId: null, startedAt: now(), events: [] };

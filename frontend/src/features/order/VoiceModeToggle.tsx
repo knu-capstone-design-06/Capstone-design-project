@@ -13,13 +13,15 @@ const errorCopy: Record<VoiceInputError, string> = {
   no_session: '주문 준비가 끝나면 음성 입력을 사용할 수 있어요.',
   request_failed: '음성 요청을 처리하지 못했어요. 다시 말하거나 화면을 눌러 주문해 주세요.',
   session_expired: '이미 주문을 마쳤어요. 새로 주문하려면 처음부터 다시 주문해 주세요.',
-  timeout: '음성 응답이 늦어지고 있어요. 화면을 눌러 주문해 주세요.',
 };
+
+/** 장바구니를 바꾸지 않고 끝난 말(completed)의 확인 문장입니다. 말로 주문은 이 문장을 읽은 뒤 다시 듣습니다(OrderPage). */
+export const voiceCheckedCopy = '말씀을 확인했어요.';
 
 function resultCopy(result: VoiceRequestStatus): string {
   switch (result.status) {
     case 'completed': return result.reply_text?.trim() || (result.actions.includes('cart_updated')
-      ? '음성 주문 결과를 장바구니에 반영하고 있어요.' : '말씀을 확인했어요.');
+      ? '음성 주문 결과를 장바구니에 반영하고 있어요.' : voiceCheckedCopy);
     case 'needs_confirmation': return result.reply_text || '말씀하신 내용을 확인해 주세요.';
     case 'needs_clarification': return result.reply_text || '원하는 메뉴와 옵션을 다시 말씀해 주세요.';
     case 'ignored': return '';
@@ -58,6 +60,7 @@ function useVoiceView(controller: VoiceController, sampleMode: boolean, ready = 
  * 말로 주문 버튼: 탭 줄 오른쪽 끝의 둥근 마이크 버튼입니다(글자 없음, 지름 = 그 모드의 조작 높이, 채움 #163F35, 흰 마이크).
  * 켜지면 고른 모습에 멈춘 고리가 둘레에 서고, 상태 문장은 말로 주문 영역에 보입니다. 설명 문장은 낭독기용으로만 둡니다.
  * 이 브라우저가 음성 인식을 지원하지 않으면 버튼을 두지 않고(이유 문장은 낭독기에 남김), 주문 준비 전에는 누를 수 없는 모습입니다.
+ * 끌 때 서버가 이미 받은 음성 요청은 버리지 않고 결과를 기다립니다(settle: 그동안 주문 화면은 주문 조작을 받지 않음).
  */
 export function VoiceButton({ controller, ready, sampleMode }: { controller: VoiceController; ready: boolean; sampleMode: boolean }) {
   const { voice, canUse } = useVoiceView(controller, sampleMode, ready);
@@ -66,7 +69,7 @@ export function VoiceButton({ controller, ready, sampleMode }: { controller: Voi
       <span className="mic-ring" aria-hidden="true" /><span className="mic-ring" aria-hidden="true" />
       <button type="button" className={`voice-mic${voice.enabled ? ' is-on' : ''}`} role="switch" aria-checked={voice.enabled}
         aria-label="말로 주문하기" aria-describedby={previewId} data-log-target="voice-mode-toggle"
-        disabled={!canUse} onClick={() => controller.setEnabled(!voice.enabled)}><Icon name="mic" /></button>
+        disabled={!canUse} onClick={() => controller.setEnabled(!voice.enabled, { settle: true })}><Icon name="mic" /></button>
     </>}
     <p className="voice-mode-preview sr-only" id={previewId} hidden={!voice.enabled && canUse}>{!voice.supported ? '이 브라우저에서는 음성 입력을 사용할 수 없어요. 음성 인식을 지원하는 Chrome에서 열어 주세요.'
       : !ready ? '주문 준비가 끝나면 말로 주문을 켤 수 있어요.'

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { VoiceController } from '../voice/voiceController.ts';
 import { FakeRecognition, factory, tick } from '../voice/voiceFakes.mjs';
 import { createTouchLog } from './touchLog.ts';
-import { buildTouchFeatureWindow } from './interactionFeatures.ts';
+import { buildTouchFeatureWindow, FEATURE_WINDOW_MS } from './interactionFeatures.ts';
 
 for (const ending of ['complete', 'stop', 'failure', 'off', 'session', 'hidden']) {
   test(`TTS controller → touch wait aggregation: ${ending}`, async t => {
@@ -42,7 +42,8 @@ for (const ending of ['complete', 'stop', 'failure', 'off', 'session', 'hidden']
       clock = 3000;
       let extra = buildTouchFeatureWindow(recorder.read(), clock, 1).touch.interaction;
       assert.equal(extra.voice_processing, false); assert.equal(extra.voice_busy, true);
-      assert.equal(extra.voice_busy_ms, 1800);
+      // voice_busy_ms counts the busy time inside the sent window, so of the 1800 ms busy stretch the window holds at most its own length.
+      assert.equal(extra.voice_busy_ms, Math.min(1800, FEATURE_WINDOW_MS));
       assert.equal(extra.since_last_input_excluding_system_busy_ms, 200);
       if (ending === 'stop') controller.stopReply();
       if (ending === 'off') controller.setEnabled(false);

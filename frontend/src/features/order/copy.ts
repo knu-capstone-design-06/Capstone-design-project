@@ -1,4 +1,4 @@
-import { money } from './model.ts';
+import { money, orderNumberText } from './model.ts';
 
 /** 고객 화면의 안내 문구입니다. 서버 오류 상세는 고객에게 그대로 표시하지 않습니다. */
 export const orderCopy = {
@@ -48,8 +48,32 @@ export const restartCopy = {
     ? `'처음부터 주문하기'를 누르면 담은 메뉴 ${count}개(${money(amount)})가 모두 지워져요.`
     : "'처음부터 주문하기'를 누르면 처음 화면으로 돌아가요.",
   // 고객이 화면 도움에서 고른 설정이 켜져 있을 때만 보입니다. 키오스크가 제안해서 켠 설정은 새 주문에서 끝나므로 말하지 않습니다.
+  // 첫 화면을 켠 화면에서는 보이지 않습니다. 첫 화면이 뜨면 고른 설정도 기본값으로 돌아가기 때문입니다(OrderPage).
   keep: '화면 도움에서 고른 설정은 그대로예요.',
 };
+
+/**
+ * 말로 주문이 켜진 채 키오스크가 소리로 읽는 문장입니다(OrderPage가 VoiceController로 읽음). 그 화면에 이미 있는 말로 씁니다.
+ * review: 주문 확인에 왔을 때 담은 수와 금액을 말하고 이대로 주문할지 묻습니다(주문 확인의 "담은 메뉴 N개", "총 주문 금액", [주문하기]).
+ * done: 말로 한 주문이 끝난 뒤 한 번 읽는 완료 화면의 문장입니다("주문이 끝났어요", "주문번호"와 그 번호).
+ */
+export const voiceOrderCopy = {
+  review: (count: number, amount: number) => `담은 메뉴 ${count}개, 총 주문 금액 ${money(amount)}이에요. 이대로 주문할까요?`,
+  done: (orderNumber: string) => `주문이 끝났어요. 주문번호 ${orderNumberText(orderNumber)}`,
+};
+
+/** 첫 화면의 시작 안내입니다(화면 전체가 누름 자리). */
+export const startCopy = { prompt: '시작하려면 화면을 눌러 주세요' };
+
+/**
+ * 처음으로 확인 창의 제목·안내·두 대답입니다. 2-2 새 손님(continue_or_new_order 결정)이 담은 메뉴가 있는 화면에서 연 창은 결정 290의
+ * 문구를, 고객이 누른 [처음으로](담은 메뉴가 없을 때의 결정도)는 위의 [처음으로] 문구를 씁니다. 두 대답의 자리와 처리는 같습니다.
+ */
+export function restartWords(byDecision: boolean, count: number, amount: number) {
+  return byDecision && count > 0
+    ? { title: '이어서 주문할까요?', fact: `담아 둔 메뉴 ${count}개(${money(amount)})가 있어요.`, cancel: '이어서 주문', confirm: '지우고 새로 주문', keep: false }
+    : { title: '처음부터 주문할까요?', fact: restartCopy.cart(count, amount), cancel: '계속 주문하기', confirm: '처음부터 주문하기', keep: true };
+}
 
 /** 키오스크가 먼저 띄우는 화면 지원의 문구입니다. '버튼을 크게 했어요.'는 임시로 정한 문구입니다. */
 export const supportCopy = {
@@ -71,3 +95,31 @@ export const hintCopy = {
   'cart-remove': "빼려는 메뉴 옆 '삭제'를 눌러 주세요",
 };
 export type HintKind = keyof typeof hintCopy;
+
+/**
+ * 4-2 다음 동작 강조가 하단 주문 바의 [주문 확인]·[주문하기]를 가리킬 때 고리와 함께 안내 자리에 띄우는 한 줄입니다.
+ * 옵션 창의 말풍선 "아래 '담기'를 눌러 주세요"와 같은 꼴로 버튼 이름만 바꿉니다.
+ */
+export const highlightCopy = {
+  'review-open': "아래 '주문 확인'을 눌러 주세요",
+  'order-submit': "아래 '주문하기'를 눌러 주세요",
+} as const;
+
+/**
+ * 시연 스위치의 3-1 남은 단계 안내입니다(steps_left = 주문이 끝나기 전까지 남은 화면 수).
+ * 문구는 주문 화면 디자인 명세의 힌트 문구 "앞으로 2단계 남았어요"에서 수만 바꿉니다.
+ */
+export const stepsLeftCopy = (steps: number) => `앞으로 ${steps}단계 남았어요`;
+
+/** 3-1 안내의 격려 문장입니다. 문구는 시나리오 트리 3-1의 임시 문구입니다. */
+export const encourageCopy = '천천히 하셔도 괜찮아요.';
+
+/**
+ * 시연 스위치의 3-1 안내(message_id steps_left_notice) 한 줄입니다: 남은 단계 문장과 격려 문장을 한 알림에 함께 띄웁니다.
+ * 남은 단계 수를 모르면(null) 격려 문장만 띄웁니다.
+ * 화면에서는 문장 하나를 한 덩어리로 두어 줄이 바뀌면 문장 사이에서만 바뀌게 합니다(queueNoticeParts, MessagePlace의 noticeUnits).
+ */
+export const queueNoticeParts = (steps: number | null) => steps === null ? [encourageCopy] : [`${stepsLeftCopy(steps)}.`, encourageCopy];
+export const queueNoticeCopy = (steps: number | null) => queueNoticeParts(steps).join(' ');
+/** 알림 자리에 지금 보이는 문구가 3-1 안내이면 그 문장들을, 다른 알림이면 null을 돌려줍니다(문장 단위 줄바꿈은 3-1 안내에만). */
+export const noticeUnitsFor = (notice: string, parts: string[] | null) => parts && parts.join(' ') === notice ? parts : null;
