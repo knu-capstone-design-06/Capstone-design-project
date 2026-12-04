@@ -93,7 +93,7 @@
 
 | 단계 | 하는 것 | 화면 | 필요한 것 |
 |---|---|---|---|
-| 0. 그림자 | Jev를 부르고 답을 기록만 함 | 규칙표 결과 그대로, `decided_by: rule_placeholder` | 5장 1~6번, 키(10장의 구현은 `extension` 계약 없이 `/features` 창만으로 돕니다. 비전 값이 들어오려면 `extension`이나 다른 입구가 필요합니다) |
+| 0. 그림자 | Jev를 부르고 답을 기록만 함 | 규칙표 결과 그대로, `decided_by: rule_placeholder` | 5장 1~6번, 키(10장의 구현은 `extension` 계약 없이 `/features` 창만으로 돕니다. 비전 값은 ai-engine이 backend의 `/vision-windows`로 직접 보내는 창으로 들어옵니다. 받는 쪽은 #107, 보내는 쪽은 #109입니다) |
 | 1. 비교 실험 | 같은 창 입력에서 규칙표 결정과 Jev 답을 나란히 기록하고, 출처 있는 기준으로 둔 임계값의 결과를 촬영본으로 확인함 | 그대로 | 0단계 기록, 파일럿 촬영 데이터, 기록 분석 스크립트 |
 | 2. 적용 | 합의된 `T_LOWER`·`T_AID`·`T_CHOICE`로 결정을 바꿈 | `decided_by: jev`인 창이 생김 | 5장 7번, 임계값 합의, 프론트의 확인 UI(`requires_confirmation`)가 이미 동작하는지 확인 |
 

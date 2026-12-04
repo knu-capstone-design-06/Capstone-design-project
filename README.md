@@ -8,7 +8,7 @@
 
 처음 읽는 분께: ① 프로젝트가 무엇인지는 이 문서의 '프로젝트 목표'와 '시스템 아키텍처', ② 지금 어디까지 됐는지는 '현재 구현 상태' 표(날짜·담당·문서 링크), ③ 다음 날짜는 '일정', ④ 낯선 말은 '용어'를 보세요. 부분별 세부 상태는 각 폴더의 README이고, 팀 검토 문서는 `docs/*-Review.md`·`docs/*-Implementation.md`, 인터페이스 형식과 합의 상태는 `contract/`에서 확인합니다(음성 명세와 신규 주문 API는 팀 검토용 초안).
 
-## 현재 구현 상태 (2026-10-14 갱신; 컴퓨터 비전 행은 2026-11-22, 프론트엔드 행은 2026-12-03, 백엔드 행은 2026-11-30)
+## 현재 구현 상태 (2026-10-14 갱신; 컴퓨터 비전 행은 2026-12-05, 프론트엔드 행은 2026-12-03, 백엔드 행은 2026-11-30)
 
 | 부분 | 담당(GitHub) | 상태 | 자세한 문서 |
 |---|---|---|---|
@@ -139,7 +139,7 @@ flowchart TD
 
 ### 자동 지원
 
-아래 흐름은 목표 구성입니다. backend 판단 층은 PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남깁니다. 3~4단계의 비전 창 출력 전달과 5~7단계의 판단 결과 적용은 아직 연결하지 않았습니다(위 '시스템 아키텍처').
+아래 흐름은 목표 구성입니다. backend 판단 층은 PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남깁니다. 3~4단계의 비전 창 출력 전달은 #107·#109로 구현했고 시험 기기 확인 전입니다. 5~7단계에서 화면이 받는 지원은 기본이 `preset: none`이고, backend의 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 판단을 받습니다(위 '시스템 아키텍처').
 
 1. 프론트엔드가 터치 · 화면 이동 · 실행 결과를 기록합니다.
 2. 키오스크 PC의 ai-engine ① 비전 관측 층이 카메라 영상에서 얼굴 · 고개 방향 · 거리 · 주변 사람 · 보조기구 관측값을 뽑습니다. 영상은 PC 밖으로 나가지 않습니다.
@@ -218,7 +218,7 @@ Jev에는 상황 태그와 근거, 터치 통계, 현재 화면과 UI 설정, �
 | STT | Chrome 내장 인식(Web Speech API) | 독립 모듈 구현(PR #42, `frontend/src/features/voice/`), 메뉴 화면 연결(PR #53), 2026-11-16 개발 PC에서 실제 마이크·OpenAI 연동 1건 검증, 시험 기기 검증 대기. 수행계획서의 OpenAI Whisper는 쓰지 않으며 예비 경로도 뺌(PR #36, 멘토·팀 공유 전) |
 | 음성 의도 해석 | OpenAI Chat Completions(구조화 출력) | backend가 호출. 모델은 `OPENAI_MODEL`(기본 `gpt-4o-mini`). 2026-11-16 개발 PC에서 실제 OpenAI 해석 1건(HTTP 200·`cart_updated`) 확인, 시험 기기 재검증 대기 |
 | TTS | OpenAI 음성 합성(`gpt-4o-mini-tts`, backend가 호출)과 브라우저 내장 음성 합성 | 음성 모드에서 키오스크가 읽는 안내는 backend의 `VOICE_SPEECH_ENABLED=true`(기본 꺼짐)와 `OPENAI_API_KEY`가 있으면 서버 음성(`POST .../voice/speech`)으로 읽고, 꺼져 있거나 실패하면 브라우저 음성으로 읽음(PR #116). 수동 화면 읽기는 브라우저 음성(2026-10-25 로컬 구현), 서버 응답 자동 읽기·재청취는 PR #79로 연결. 시험 기기의 한국어 음성·스피커 검증 대기 |
-| 판단 층 | backend 판단 층(Jev 호출, 접근성 기능 선택) | backend에 둠(2026-11-04 결정). PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남김(그림자 모드). 계약은 그대로이며 현재 서버 지원 응답은 자리 표시(`decided_by: rule_placeholder`, `preset: none`). 규칙표만 쓴 조건과 Jev 단계를 더한 조건은 `JEV_STAGES`로 바꿔 ablation으로 비교. Jev 실패 시 규칙표 v0를 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정함 |
+| 판단 층 | backend 판단 층(Jev 호출, 접근성 기능 선택) | backend에 둠(2026-11-04 결정). PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남김(그림자 모드). 서버 지원 응답은 기본이 자리 표시(`decided_by: rule_placeholder`, `preset: none`)이고, 시연 스위치 `DECISION_SEND_SUPPORT`를 켜면 규칙표의 판단(#107). 규칙표만 쓴 조건과 Jev 단계를 더한 조건은 `JEV_STAGES`로 바꿔 ablation으로 비교. Jev 실패 시 규칙표 v0를 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정함 |
 | 실시간 전달 | SSE 또는 WebSocket | 지원 제안·상태 전달. `docs/Voice-MCP-Implementation.md` 3.4는 SSE를 제안(팀 검토 전) |
 | 컨테이너 | Docker, Docker Compose | 시연 · 개발: 세 서비스를 한 PC에서 함께 실행 |
 | 배포 | AWS EC2, AWS Amplify | 제안 구성 |
@@ -346,6 +346,8 @@ Capstone-design/
 
 - [`contract/frontend-backend.openapi.yaml`](contract/frontend-backend.openapi.yaml) 0.6.0은 프론트엔드 ↔ 백엔드 계약입니다. 백엔드는 `/features`의 선택형 `touch.interaction`을 검증해 판단 층까지 전달합니다. 시연 스위치(`DECISION_SEND_SUPPORT`)를 끈 서버의 규칙표 평가, 창 기록, Jev 질문은 기존 입력을 사용하고, 스위치를 켜면 규칙표가 `touch.interaction`과 `touch.scene_signals`의 값도 읽습니다.
 - [`contract/backend-ai.openapi.yaml`](contract/backend-ai.openapi.yaml)은 백엔드 ↔ ai-engine 계약입니다. 내부 `/v1/analyze`의 터치 입력은 기존 지표 5개로 구성합니다.
+- [`contract/ai-backend.openapi.json`](contract/ai-backend.openapi.json) 0.1.0은 ai-engine → 백엔드 계약입니다. ai-engine이 창마다 상황 · 시선 · 얼굴 · 장면 태그를 `POST /api/v1/sessions/{session_id}/vision-windows`로 보냅니다(받는 쪽 #107, 보내는 쪽 #109).
+- [`contract/frontend-ai.openapi.json`](contract/frontend-ai.openapi.json) 0.1.0은 프론트엔드 → 같은 키오스크 PC의 ai-engine 계약입니다. 프론트엔드가 `/features`로 보내는 터치 창을 ai-engine의 `POST /touch-windows`에도 보냅니다(보내는 쪽 #107, 받는 쪽 #109).
 - [`contract/voice.openapi.yaml`](contract/voice.openapi.yaml): 프론트엔드 ↔ 백엔드 음성 요청. 팀 검토 전 제안(판 번호는 파일의 `info.version`)
 
 신규 주문 API 6개는 `x-contract-status: draft`로 표시한 팀 검토용 명세입니다. 설계 이유·미정 정책은 [`docs/Product-Cart-Order-API-Draft.md`](docs/Product-Cart-Order-API-Draft.md)에 기록합니다. 명세 반영은 서버 구현이나 실제 주문·결제 연결 완료를 의미하지 않습니다. 프론트 호출 함수·타입·화면은 초안에 맞춰 준비했으며 `x-frontend-status: prepared`, 서버 주문 API는 `x-backend-status: implemented`로 구분합니다. 백엔드 라우터·서비스·메모리 저장소·시연 상품 데이터는 PR #40에서 구현했습니다. 프론트의 주요 주문 흐름·응답 유실 재확인은 2026-10-14 실제 백엔드를 연결해 검증했습니다. 미정 계약·정책은 팀에서 합의합니다. 구체적인 담당자·일정은 팀에서 정하고 PR에 기록합니다.
