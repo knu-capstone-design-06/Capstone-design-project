@@ -734,7 +734,7 @@ test('인식기가 없거나 세션이 없으면 켜지 않고 이유를 남긴�
 });
 
 test('서버가 받지 않은 요청은 오류로 남기고 다시 듣지 않으며, 받은 요청은 처리 중이라는 답이 이어져도 끝났다는 답이 올 때까지 처리 중으로 둔다', async () => {
-  // 접수 요청에 서버가 오류로 답함(다른 요청을 처리 중): 받지 않은 요청이라 기다리지 않습니다.
+  // 접수 요청에 backend가 계약이 정한 거절로 답함(다른 요청을 처리 중): 받지 않은 요청이라 기다리지 않습니다.
   const refused = setup([]);
   refused.api.submit = async () => { throw new ApiError(409, { code: 'request_in_progress', detail: '이전 음성 요청을 처리하고 있습니다.' }); };
   refused.controller.setEnabled(true);
@@ -791,15 +791,6 @@ test('주문 완료 세션 거절 뒤에는 다시 듣지 않고, 새 세션에�
   assert.equal(controller.listen(), true);
   assert.equal(FakeRecognition.instances.length, 2);
   controller.dispose();
-});
-
-test('410이어도 session_expired가 아니면 일반 요청 실패로 둔다', async () => {
-  const { api, controller } = setup([status('completed')]);
-  api.submit = async () => { throw new ApiError(410, { detail: 'gone' }); };
-  controller.setEnabled(true);
-  FakeRecognition.last().final(['아메리카노 주세요', 0.9]);
-  await tick(20);
-  assert.equal(controller.getSnapshot().error, 'request_failed');
 });
 
 test('마이크가 무음으로 두 번 연달아 닫히면 음성 모드를 저절로 끈다', () => {
@@ -1195,6 +1186,211 @@ test('접수 요청에 답이 없으면 같은 키로 다시 보내고, 서버�
     assert.deepEqual(delivered, ['completed']);
     assert.notEqual(controller.getSnapshot().phase, 'processing');
   } finally { controller.dispose(); }
+});
+
+// 음성 API(createVoiceApi)는 그대로 쓰고 HTTP 응답만 모의합니다(프론트 리뷰의 재현 방식). post(n)·get(n)은 n번째(0부터) 접수 요청·상태 조회에
+// 돌려줄 Response입니다. 접수 요청은 보낸 키와 본문을 적고, 결과와 결과 없는 끝은 그때의 settling과 함께 적습니다.
+function mockedHttp(post, get) {
+  FakeRecognition.reset();
+  const posts = [], gets = [], delivered = [], ends = [];
+  let keys = 0;
+  const fetcher = async (url, init) => {
+    if (init.method === 'POST') { posts.push({ key: init.headers['Idempotency-Key'], body: init.body }); return post(posts.length - 1); }
+    gets.push(url);
+    return get(gets.length - 1);
+  };
+  const controller = new VoiceController({ api: createVoiceApi('/backend', fetcher), recognition: factory, pollIntervalMs: 1, autoOffMs: 0,
+    createKey: () => `key-${++keys}`, onResult: result => delivered.push([result.status, controller.getSnapshot().settling]),
+    onSettledWithoutResult: () => ends.push(controller.getSnapshot().settling) });
+  controller.setContext({ sessionId: 'session-1', screenId: 'menu' });
+  return { controller, posts, gets, delivered, ends };
+}
+const json = (code, body) => () => Response.json(body, { status: code });
+const page = (code, text) => () => new Response(`<html><head><title>${code} ${text}</title></head><body><center><h1>${code} ${text}</h1></center><hr><center>nginx</center></body></html>`,
+  { status: code, headers: { 'Content-Type': 'text/html' } });
+const accepted = json(202, { request_id: 'vr_1', status: 'accepted', accepted_at: '2026-12-04T00:00:00Z' });
+
+// 첫 접수 요청이 서버에 가 있는 동안 how가 'settle'이면 말로 주문을 끄고(setEnabled(false, { settle: true })), 'on'이면 켠 채 둡니다. 그 뒤 접수
+// 요청에 unknown이 답하는 동안 잠금이 이어지고 같은 키와 본문으로 다시 보내는지 보고, 접수(202)와 처리 중·완료를 답해 결과가 넘어가는지 봅니다.
+// settle로 끈 뒤에는 그 결과를 settling이 풀리기 전에 넘기고, 켜진 채에는 결과를 넘긴 뒤 처리 중이 아닙니다.
+async function unknownThenAccepted(unknown, how, label) {
+  let release, server = 'unknown';
+  const held = new Promise(resolve => { release = resolve; });
+  const { controller, posts, gets, delivered, ends } = mockedHttp(
+    async n => { if (n === 0) await held; return server === 'unknown' ? unknown() : accepted(); },
+    n => (n === 0 ? json(200, status('processing')) : json(200, status('completed', { actions: ['cart_updated'] })))());
+  try {
+    controller.setEnabled(true);
+    FakeRecognition.last().final(['아메리카노 하나 더', .9]);
+    await until(() => posts.length === 1, `${label}: 접수 요청을 보냄`);
+    if (how === 'settle') controller.setEnabled(false, { settle: true });
+    release();
+    await until(() => posts.length >= 4, `${label}: 받았는지 알 수 없는 접수 요청을 다시 보냄`);
+    const snapshot = controller.getSnapshot();
+    if (how === 'settle') assert.deepEqual([snapshot.enabled, snapshot.settling], [false, true], `${label}: settling이 이어짐`);
+    else assert.deepEqual([snapshot.phase, snapshot.error], ['processing', null], `${label}: 처리 중으로 남음`);
+    assert.deepEqual([ends, delivered], [[], []], `${label}: 결과 없이 끝내지 않음(onSettledWithoutResult를 부르지 않음)`);
+    assert.equal(gets.length, 0, `${label}: 요청 ID가 없으니 상태를 묻지 않음`);
+    assert.deepEqual([...new Set(posts.map(post => post.key))], ['key-1'], `${label}: 다시 보낼 때도 같은 키`);
+    assert.deepEqual([...new Set(posts.map(post => post.body))], [posts[0].body], `${label}: 같은 본문`);
+    assert.equal(JSON.parse(posts[0].body).text, '아메리카노 하나 더', label);
+    assert.equal(FakeRecognition.instances.length, 1, `${label}: 끝나기 전에는 다시 듣지 않음`);
+    server = 'accepted';
+    await until(() => delivered.length > 0, `${label}: 접수된 뒤 상태를 따라가 결과를 넘김`);
+    assert.deepEqual(delivered, [['completed', how === 'settle']],
+      how === 'settle' ? `${label}: 완료를 settling이 풀리기 전에 넘김` : `${label}: 완료를 넘김(켜진 채에는 settling이 없음)`);
+    assert.deepEqual(ends, [], label);
+    assert.deepEqual(gets.map(url => url.endsWith('/voice/requests/vr_1')), [true, true], `${label}: 처리 중이라는 답 뒤에 한 번 더 물음`);
+    if (how === 'settle') assert.equal(controller.getSnapshot().settling, false, `${label}: 결과를 넘긴 뒤 settling이 풀림`);
+    else assert.notEqual(controller.getSnapshot().phase, 'processing', `${label}: 결과를 넘긴 뒤 처리 중이 아님`);
+  } finally { controller.dispose(); }
+}
+
+test('프론트 리뷰의 재현: 첫 접수 요청에 프록시가 502·503·504(HTML)로 답하면 받았는지 알 수 없으므로 같은 키와 본문으로 다시 보내고, 서버가 접수와 결과를 답할 때까지 잠금(settle로 끈 뒤의 settling, 켜진 채의 처리 중)을 이어 가며, settle로 끈 뒤에는 완료를 settling이 풀리기 전에 넘긴다', async () => {
+  for (const [code, text] of [[502, 'Bad Gateway'], [503, 'Service Temporarily Unavailable'], [504, 'Gateway Time-out']]) {
+    for (const how of ['settle', 'on']) await unknownThenAccepted(page(code, text), how, `${code} ${how}`);
+  }
+});
+
+test('접수 요청에 계약 밖의 답(5xx, 계약의 다섯 거절이 아닌 4xx, 접수 응답이 아닌 2xx, 따라가지 않은 3xx, 답 없음)이 오면 받았는지 알 수 없으므로 거절로 보지 않고 같은 키로 다시 보내며, 요청 ID 없이 상태를 묻지 않는다', async () => {
+  const unknown = {
+    '503 JSON code': json(503, { code: 'service_unavailable', detail: '일시적인 서비스 불가' }),
+    '503 계약의 code': json(503, { code: 'request_in_progress', detail: '이전 음성 요청을 처리하고 있습니다.' }),
+    '500 text': () => new Response('Internal Server Error', { status: 500, headers: { 'Content-Type': 'text/plain' } }),
+    '404 HTML': page(404, 'Not Found'),
+    '404 JSON detail': json(404, { detail: 'Not Found' }),
+    '413 HTML': page(413, 'Request Entity Too Large'),
+    '410 JSON detail': json(410, { detail: 'gone' }),
+    '409 JSON detail': json(409, { detail: 'Conflict' }),
+    // FastAPI의 기본 형식: 요청 검증 오류(422)와 본문을 해석하지 못한 요청(400)입니다.
+    '422 FastAPI 기본 형식': json(422, { detail: [{ type: 'missing', loc: ['body', 'text'], msg: 'Field required', input: null }] }),
+    '400 FastAPI 본문 해석 실패': json(400, { detail: 'There was an error parsing the body' }),
+    // code가 있어도 계약의 다섯 거절이 아니면(HTTP 상태 코드와 code가 함께 맞지 않으면) 받았는지 알 수 없는 답입니다.
+    '409 JSON 다른 code': json(409, { code: 'cart_version_conflict', detail: '장바구니가 변경되었습니다.' }),
+    '410 JSON 다른 code': json(410, { code: 'gone', detail: 'gone' }),
+    '429 JSON code': json(429, { code: 'too_many_requests', detail: '요청이 너무 많습니다.' }),
+    '400 JSON invalid_request': json(400, { code: 'invalid_request', detail: '요청 형식이 올바르지 않습니다.' }),
+    '401 JSON code': json(401, { code: 'unauthorized', detail: '인증이 필요합니다.' }),
+    '접수 요청의 404 voice_request_not_found': json(404, { code: 'voice_request_not_found', detail: '음성 요청을 찾을 수 없습니다.' }),
+    '202 {}': json(202, {}),
+    '200 null': json(200, null),
+    '202 request_id null': json(202, { request_id: null, status: 'accepted' }),
+    '202 request_id 빈 문자열': json(202, { request_id: '', status: 'accepted' }),
+    '202 request_id 공백': json(202, { request_id: '  ', status: 'accepted' }),
+    '200 HTML': () => new Response('<html><body>ok</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    '302 따라가지 않은 이동': () => new Response('', { status: 302 }),
+    '연결 실패': () => Promise.reject(new TypeError('Failed to fetch')),
+  };
+  for (const [kind, answer] of Object.entries(unknown)) {
+    for (const how of ['settle', 'on']) await unknownThenAccepted(answer, how, `${kind} ${how}`);
+  }
+});
+
+test('접수 요청을 backend가 계약의 오류 형식으로 거절하면(404 session_not_found, 409 request_in_progress·idempotency_key_reused, 422 invalid_request) 다시 보내지 않고 request_failed로, 410 session_expired는 session_expired로 바로 끝내며, settle로 끈 뒤이면 settling이 풀리기 전에 onSettledWithoutResult를 한 번 부른다', async () => {
+  const refusals = [
+    [404, 'session_not_found', '세션을 찾을 수 없습니다.', 'request_failed'],
+    [409, 'request_in_progress', '이전 음성 요청을 처리하고 있습니다.', 'request_failed'],
+    [409, 'idempotency_key_reused', '같은 키로 다른 요청을 보냈습니다.', 'request_failed'],
+    [422, 'invalid_request', '요청 형식이 올바르지 않습니다.', 'request_failed'],
+    [410, 'session_expired', '새 이용 세션을 시작해 주세요.', 'session_expired'],
+  ];
+  // before: 거절 전에 받았는지 알 수 없는 답(502)이 몇 번 왔는지입니다. 다시 보낸 접수 요청을 거절해도 같습니다.
+  for (const [before, [code, name, detail, outcome]] of [...refusals.map(refusal => [0, refusal]), [2, refusals[1]]]) {
+    for (const how of ['settle', 'on']) {
+      const label = `${before}번 502 뒤 ${code} ${name} ${how}`;
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      const { controller, posts, gets, delivered, ends } = mockedHttp(
+        async n => { if (n === 0) await held; return (n < before ? page(502, 'Bad Gateway') : json(code, { code: name, detail }))(); },
+        () => { throw new Error('상태를 묻지 않아야 함'); });
+      try {
+        controller.setEnabled(true);
+        FakeRecognition.last().final(['아메리카노 하나 더', .9]);
+        await until(() => posts.length === 1, `${label}: 접수 요청을 보냄`);
+        if (how === 'settle') controller.setEnabled(false, { settle: true });
+        release();
+        if (how === 'settle') await until(() => ends.length > 0, `${label}: 결과 없이 끝남`);
+        else await until(() => controller.getSnapshot().phase !== 'processing', `${label}: 끝남`);
+        await tick(20);
+        assert.equal(posts.length, before + 1, `${label}: 거절 뒤에는 다시 보내지 않음`);
+        assert.deepEqual([gets.length, delivered], [0, []], label);
+        if (how === 'settle') {
+          assert.deepEqual([ends, controller.getSnapshot().settling], [[true], false], `${label}: settling이 풀리기 전에 한 번`);
+          // 끝난 세션의 거절이면 다시 켜도 듣지 않습니다.
+          assert.equal(controller.setEnabled(true), outcome === 'request_failed', label);
+          assert.equal(controller.getSnapshot().error, outcome === 'session_expired' ? 'session_expired' : null, label);
+        } else {
+          assert.deepEqual([controller.getSnapshot().phase, controller.getSnapshot().error], ['idle', outcome], label);
+          assert.equal(FakeRecognition.instances.length, 1, `${label}: 다시 듣지 않음`);
+        }
+      } finally { controller.dispose(); }
+    }
+  }
+});
+
+// 접수(202)된 뒤 상태 조회에 unknown이 답하는 동안 잠금이 이어지고 다시 묻는지 보고, 그 요청의 계약 상태 객체로 완료를 답하면 그 결과로 끝나는지
+// 봅니다. how와 결과를 넘기는 때는 unknownThenAccepted와 같습니다.
+async function statusUnknownThenSettled(unknown, how, label) {
+  let release, server = 'unknown';
+  const held = new Promise(resolve => { release = resolve; });
+  const { controller, posts, gets, delivered, ends } = mockedHttp(
+    async n => { if (n === 0) await held; return accepted(); },
+    () => (server === 'unknown' ? unknown : json(200, status('completed', { actions: ['cart_updated'] })))());
+  try {
+    controller.setEnabled(true);
+    FakeRecognition.last().final(['아메리카노 하나 더', .9]);
+    await until(() => posts.length === 1, `${label}: 접수 요청을 보냄`);
+    if (how === 'settle') controller.setEnabled(false, { settle: true });
+    release();
+    await until(() => gets.length >= 3, `${label}: 계약 밖의 답 뒤에 상태를 다시 물음`);
+    const snapshot = controller.getSnapshot();
+    if (how === 'settle') assert.deepEqual([snapshot.enabled, snapshot.settling], [false, true], `${label}: settling이 이어짐`);
+    else assert.deepEqual([snapshot.phase, snapshot.error], ['processing', null], `${label}: 처리 중으로 남음`);
+    assert.deepEqual([ends, delivered], [[], []], `${label}: 결과로도 결과 없이도 끝내지 않음(onSettledWithoutResult를 부르지 않음)`);
+    assert.equal(posts.length, 1, `${label}: 접수된 뒤에는 접수 요청을 다시 보내지 않음`);
+    assert.equal(FakeRecognition.instances.length, 1, `${label}: 끝나기 전에는 다시 듣지 않음`);
+    server = 'contract';
+    await until(() => delivered.length > 0, `${label}: 그 요청의 계약 상태 객체로 끝남`);
+    assert.deepEqual(delivered, [['completed', how === 'settle']],
+      how === 'settle' ? `${label}: 완료를 settling이 풀리기 전에 넘김` : `${label}: 완료를 넘김(켜진 채에는 settling이 없음)`);
+    assert.deepEqual(ends, [], label);
+    if (how === 'settle') assert.equal(controller.getSnapshot().settling, false, `${label}: 결과를 넘긴 뒤 settling이 풀림`);
+    else assert.notEqual(controller.getSnapshot().phase, 'processing', `${label}: 결과를 넘긴 뒤 처리 중이 아님`);
+  } finally { controller.dispose(); }
+}
+
+test('상태 조회의 2xx가 조회한 요청의 계약 상태 객체가 아니거나(actions가 없는 completed, 다른 요청의 상태 객체 등) 계약 밖의 오류 응답(410, 계약의 code가 없는 404, 5xx)이면 끝으로 보지 않고 잠금(settle로 끈 뒤의 settling, 켜진 채의 처리 중)을 이어 가며 다시 묻고, 조회한 요청의 계약 상태 객체로 완료를 답하면 그 결과로 끝난다', async () => {
+  const without = (field, answer = status('completed', { actions: ['cart_updated'] })) => { delete answer[field]; return answer; };
+  const unknown = {
+    'actions 없는 completed': json(200, without('actions')),
+    'actions가 null인 failed': json(200, status('failed', { actions: null })),
+    'actions에 문자열이 아닌 값': json(200, status('completed', { actions: [1] })),
+    'tool_calls 없는 needs_confirmation': json(200, without('tool_calls', status('needs_confirmation', { reply_text: '담을까요?' }))),
+    'tool_calls가 null': json(200, status('completed', { tool_calls: null })),
+    'reply_text가 숫자': json(200, status('completed', { reply_text: 3 })),
+    'reply_text 없음': json(200, without('reply_text')),
+    'error가 문자열': json(200, status('failed', { error: 'ai_unavailable' })),
+    'error가 배열': json(200, status('failed', { error: [] })),
+    'error 없음': json(200, without('error')),
+    'request_id 없음': json(200, without('request_id')),
+    // 조회한 요청(vr_1)이 아닌 요청의 상태 객체입니다.
+    '다른 요청의 상태 객체': json(200, status('completed', { request_id: 'vr_OTHER', actions: ['cart_updated'] })),
+    '모르는 status': json(200, status('done')),
+    '200 null': json(200, null),
+    '200 HTML': () => new Response('<html><body>ok</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    // 계약은 상태 조회에 410을 정하지 않습니다(session_expired는 접수 요청에서만 읽음).
+    '상태 조회의 410 session_expired': json(410, { code: 'session_expired', detail: '새 이용 세션을 시작해 주세요.' }),
+    // 계약이 상태 조회에 정한 오류는 404 voice_request_not_found·session_not_found뿐입니다. 프록시나 프레임워크의 404,
+    // 다른 code의 404, 다른 HTTP 상태 코드에 실린 그 code, 5xx는 끝이 아닙니다.
+    '상태 조회의 502 HTML': page(502, 'Bad Gateway'),
+    '상태 조회의 404 HTML': page(404, 'Not Found'),
+    '상태 조회의 404 JSON detail': json(404, { detail: 'Not Found' }),
+    '상태 조회의 404 다른 code': json(404, { code: 'product_not_found', detail: '상품을 찾을 수 없습니다.' }),
+    '상태 조회의 500 voice_request_not_found': json(500, { code: 'voice_request_not_found', detail: '음성 요청을 찾을 수 없습니다.' }),
+  };
+  for (const [kind, answer] of Object.entries(unknown)) {
+    for (const how of ['settle', 'on']) await statusUnknownThenSettled(answer, how, `${kind} ${how}`);
+  }
 });
 
 test('소리로 물은 질문을 중단한 뒤 "마지막 안내 다시 듣기"로 끝까지 읽으면 played를 부르고, 다른 안내를 다시 읽으면 부르지 않는다', async () => {
