@@ -11,7 +11,7 @@ import { useTouchLog } from './useTouchLog.ts';
 import { captureTouchLogObservation } from './touchLogObservation.ts';
 import { VoiceButton, VoicePanel, voiceAutoOffNotice, voiceCheckedCopy } from './VoiceModeToggle.tsx';
 import { ReadAloudControls } from './ReadAloudControls.tsx';
-import { createReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
+import { createReplySpeaker, createServerReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
 import './components/tokens.css';
 import './order.css';
 import './orderAccessibility.css';
@@ -76,23 +76,34 @@ export function OrderPage() {
   // 처음으로 창이 열린 동안 결과를 기다린 음성 요청이 결과를 냈는지, 또는 결과 없이 끝나 장바구니를 이미 다시 읽었는지입니다(그렇다면
   // closeRestart는 다시 읽지 않음).
   const settledResult = useRef(false);
-  const [voiceController] = useState(() => new VoiceController({
-    api: createVoiceApi(), recognitionOnly: sampleMode, replySpeaker: createReplySpeaker(),
-    // tool_calls are only an explanation. The backend marks a completed Cart write with this action.
-    onResult: result => {
-      settledResult.current = true;
-      if (result.status === 'needs_confirmation' || result.status === 'needs_clarification') reviewAsked.current = null;
-      if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice();
-    },
-    // 말로 주문을 끈 뒤 결과를 기다린 요청이 결과 없이 끝나면(서버가 그 요청을 받지 않았거나, 그 요청이나 세션이 없다고 답함) 그사이 서버가
-    // 장바구니를 바꿨을 수 있으므로, 주문 조작을 다시 받기 전에 장바구니를 한 번 다시 읽습니다. settling이 풀리기 전에 불리고 읽는 동안은 처리
-    // 중(saving)이라 잠금이 이어집니다. 서버가 그 요청이 끝났다고 답하지 않는 동안에는 불리지 않고 잠금이 이어집니다(VoiceController의 follow).
-    onSettledWithoutResult: () => { settledResult.current = true; rereadCartAfterVoice(); },
-    beforeSubmit: text => voiceCommand.current(text),
-    // 서버 안내 없이 끝난 주문(completed)에 읽고 다시 들을 확인 문장: 화면이 그때 보이는 문장입니다(장바구니를 바꿨으면 안내 자리의
-    // '음성 주문을 장바구니에 반영했어요.', 바꾸지 않았으면 말로 주문 영역의 '말씀을 확인했어요.').
-    completedReply: result => result.actions.includes('cart_updated') ? orderCopy.voiceCartUpdated : voiceCheckedCopy,
-  }));
+  // 서버 음성은 그때의 세션으로 요청합니다. 서버 음성이 꺼져 있거나 실패하면 브라우저 음성으로 읽습니다.
+  const speechSession = useRef<string | null>(null);
+  const [voiceController] = useState(() => {
+    const api = createVoiceApi();
+    const browserSpeaker = createReplySpeaker();
+    return new VoiceController({
+      api, recognitionOnly: sampleMode,
+      replySpeaker: sampleMode ? browserSpeaker : createServerReplySpeaker({
+        fallback: browserSpeaker,
+        synthesize: (text, signal) => speechSession.current
+          ? api.speech(speechSession.current, text, signal) : Promise.reject(new Error('세션 없음')),
+      }),
+      // tool_calls are only an explanation. The backend marks a completed Cart write with this action.
+      onResult: result => {
+        settledResult.current = true;
+        if (result.status === 'needs_confirmation' || result.status === 'needs_clarification') reviewAsked.current = null;
+        if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice();
+      },
+      // 말로 주문을 끈 뒤 결과를 기다린 요청이 결과 없이 끝나면(서버가 그 요청을 받지 않았거나, 그 요청이나 세션이 없다고 답함) 그사이 서버가
+      // 장바구니를 바꿨을 수 있으므로, 주문 조작을 다시 받기 전에 장바구니를 한 번 다시 읽습니다. settling이 풀리기 전에 불리고 읽는 동안은 처리
+      // 중(saving)이라 잠금이 이어집니다. 서버가 그 요청이 끝났다고 답하지 않는 동안에는 불리지 않고 잠금이 이어집니다(VoiceController의 follow).
+      onSettledWithoutResult: () => { settledResult.current = true; rereadCartAfterVoice(); },
+      beforeSubmit: text => voiceCommand.current(text),
+      // 서버 안내 없이 끝난 주문(completed)에 읽고 다시 들을 확인 문장: 화면이 그때 보이는 문장입니다(장바구니를 바꿨으면 안내 자리의
+      // '음성 주문을 장바구니에 반영했어요.', 바꾸지 않았으면 말로 주문 영역의 '말씀을 확인했어요.').
+      completedReply: result => result.actions.includes('cart_updated') ? orderCopy.voiceCartUpdated : voiceCheckedCopy,
+    });
+  });
   const voice = useSyncExternalStore(voiceController.subscribe, voiceController.getSnapshot);
   const [manualSettings, setManualSettings] = useState(() => {
     try { return readSettings(localStorage.getItem(settingsStorageKey) ?? localStorage.getItem('kiosk-sample-order-v1')); }
@@ -107,6 +118,7 @@ export function OrderPage() {
   // 터치 창은 주문을 받을 수 있는 동안만 나가므로(canSend), 묶기 전의 기록은 어느 창에도 들지 않던 것입니다.
   const [loggedSession, setLoggedSession] = useState<string | null>(null);
   if (loggedSession !== sessionId && (sessionId === null || state.status === 'ready')) setLoggedSession(sessionId);
+  useLayoutEffect(() => { speechSession.current = sessionId; }, [sessionId]);
   // 고객 설정만 저장합니다. 서버 제안으로 켠 설정은 새 세션·새로고침에서 끝납니다.
   const baseSettings = useMemo(() => currentSettings(manualSettings, automaticSettings, sessionId), [manualSettings, automaticSettings, sessionId]);
   const settings = useMemo(() => ({ ...baseSettings,

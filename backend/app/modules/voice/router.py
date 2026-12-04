@@ -8,9 +8,10 @@ from fastapi.routing import APIRoute
 
 from app.modules.voice.exceptions import VoiceError
 from app.modules.voice.schemas import (
-    VoiceErrorResponse, VoiceRequestAccepted, VoiceRequestCreate, VoiceRequestStatus,
+    VoiceErrorResponse, VoiceRequestAccepted, VoiceRequestCreate, VoiceRequestStatus, VoiceSpeechCreate,
 )
 from app.modules.voice.service import VoiceService
+from app.modules.voice.speech import VoiceSpeechService
 
 
 def _error(status_code: int, code: str, detail: str) -> JSONResponse:
@@ -61,3 +62,21 @@ def get_voice_request(
     session_id: str, request_id: str, service: VoiceService = Depends(get_voice_service),
 ):
     return service.get(session_id, request_id)
+
+
+def get_voice_speech(request: Request) -> VoiceSpeechService:
+    return request.app.state.voice_speech
+
+
+@router.post(
+    "/{session_id}/voice/speech", response_class=Response,
+    responses={
+        200: {"content": {"audio/mpeg": {}}, "description": "MP3 audio of the text"},
+        **{status: {"model": VoiceErrorResponse} for status in (404, 422, 429, 503)},
+    },
+)
+async def create_voice_speech(
+    session_id: str, body: VoiceSpeechCreate, speech: VoiceSpeechService = Depends(get_voice_speech),
+):
+    audio = await speech.synthesize(session_id, body.text)
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})

@@ -23,6 +23,11 @@ services:
       OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-}
       # true: completed voice results change the cart. Empty = tool_calls only.
       VOICE_EXECUTE_TOOLS: ${VOICE_EXECUTE_TOOLS:-}
+      # true (with OPENAI_API_KEY): kiosk replies are read with OpenAI speech. Empty = browser voice.
+      VOICE_SPEECH_ENABLED: ${VOICE_SPEECH_ENABLED:-}
+      OPENAI_TTS_MODEL: ${OPENAI_TTS_MODEL:-}
+      OPENAI_TTS_VOICE: ${OPENAI_TTS_VOICE:-}
+      OPENAI_TTS_TIMEOUT_SECONDS: ${OPENAI_TTS_TIMEOUT_SECONDS:-}
       # Optional Supabase persistence; keep the value in the uncommitted root .env.
       DATABASE_URL: ${DATABASE_URL:-}
       # Jev decision model (TypeSafe AI). Empty key = never called.

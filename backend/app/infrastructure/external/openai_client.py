@@ -59,6 +59,31 @@ class OpenAiClient:
             return None
 
 
+    async def speech(
+        self, text: str, model: str, voice: str, instructions: str, timeout_seconds: float
+    ) -> bytes | None:
+        """MP3 audio for text from /audio/speech. None means transport, HTTP or empty-body failure."""
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                response = await self._http.post(
+                    "/audio/speech",
+                    json={
+                        "model": model, "voice": voice, "input": text,
+                        "instructions": instructions, "response_format": "mp3",
+                    },
+                    timeout=timeout_seconds,
+                )
+                response.raise_for_status()
+                if not response.content:
+                    raise ValueError("OpenAI speech response is empty")
+                return response.content
+        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+            # Do not log the spoken text, keys or response bodies.
+            status = f" {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else ""
+            logger.warning("OpenAI speech unavailable (%s%s)", type(exc).__name__, status)
+            return None
+
+
 def create_openai_http(api_key: str, timeout_seconds: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url=OPENAI_BASE_URL,
