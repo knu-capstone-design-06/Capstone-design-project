@@ -48,8 +48,12 @@ class Settings(BaseSettings):
     jev_stages: str = "off"
     # Demonstration switch. Off: the judgment layer only records (shadow mode) and every /features answer keeps
     # support at preset none. On: the answer's support carries the rule table's decision; Jev answers are still
-    # only recorded.
+    # only recorded, except the 3-1 choice under JEV_CHOICE_APPLY below.
     decision_send_support: bool = False
+    # Demonstration switch beside it. On, with DECISION_SEND_SUPPORT, a Jev key and the state_scores stage: scene 3-1
+    # takes Jev's choice among its supports when a valid answer comes by the next window, else the rule table's default.
+    # Off (default): Jev answers stay records only.
+    jev_choice_apply: bool = False
 
     @field_validator("database_url")
     @classmethod

@@ -87,7 +87,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.ordering_repository = OrderingRepository()
                 session_repository = SessionRepository()
             # Jev answers decisions in shadow mode; nothing reaches the screen until thresholds
-            # are agreed (docs/Jev-Integration.md). No key: the rule table still runs, Jev is not asked.
+            # are agreed (docs/Jev-Integration.md), except the 3-1 choice under JEV_CHOICE_APPLY.
+            # No key: the rule table still runs, Jev is not asked.
             app.state.jev_client = None
             if settings.jev_api_key is not None:
                 jev_http = await stack.enter_async_context(create_jev_http(
@@ -100,9 +101,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             app.state.decision_repository = DecisionRepository()
             # JEV_STAGES picks the experiment arm: off = rule table alone, or 1..n Jev stages.
+            # JEV_CHOICE_APPLY acts only under DECISION_SEND_SUPPORT (and with a key and the state_scores stage).
             app.state.decision_service = DecisionService(
                 app.state.decision_repository, PILOT_PARAMS, app.state.jev_client,
                 stages=build_stages(settings.jev_stages),
+                choice_apply=settings.jev_choice_apply and settings.decision_send_support,
             )
             # The voice requests are kept for the voice service, and the session service counts a session's requests
             # as voice inputs for 2-2 with when each was accepted and the cart it was accepted on
