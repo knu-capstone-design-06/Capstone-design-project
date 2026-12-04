@@ -77,6 +77,7 @@ chmod 600 "$demo_env"
 | 기본 연결 및 터치 주문 | `OPENAI_API_KEY=`, `JEV_API_KEY=`, `JEV_STAGES=off`, `VOICE_EXECUTE_TOOLS=false`, `DATABASE_URL=` |
 | DB 저장 및 재시작 검증 | 검증용 프로젝트의 `kiosk_backend` 전용 TLS 연결 문자열을 `DATABASE_URL`에 설정한다. 사전에 마이그레이션과 상품 시드 상태를 확인한다. [DB 설정](../../db/README.md) |
 | 실제 음성 주문까지 시연 | 팀의 `OPENAI_API_KEY`를 서버에 주입하고 `VOICE_EXECUTE_TOOLS=true`를 설정한다. 시연 PC 브라우저에서 마이크 권한을 허용한다. [백엔드 음성 설정](../../backend/README.md) |
+| 서버 음성 안내까지 시연 | 위 음성 설정에 더해 `VOICE_SPEECH_ENABLED=true`를 설정한다(선택: `OPENAI_TTS_MODEL`, `OPENAI_TTS_VOICE`, `OPENAI_TTS_TIMEOUT_SECONDS`). 꺼져 있거나 합성에 실패하면 화면은 브라우저 음성으로 읽는다. [서버 음성 안내](../../docs/Voice-MCP-Implementation.md#서버-음성-안내-2026-12-03) |
 
 ## 3. 배포 및 SSM 접속
 
@@ -137,6 +138,16 @@ aws ssm start-session --profile $awsProfile --region ap-northeast-2 `
 
    ```powershell
    python -m app.modules.connectivity.smoke --base-url http://127.0.0.1:18080/backend
+   ```
+
+   서버 음성 안내를 켠 검증에서는 같은 터널에서 아래 요청이 `200`과 `audio/mpeg`를 돌려주는지 확인한다. `503`의 `speech_disabled`는 `VOICE_SPEECH_ENABLED=true` 또는 `OPENAI_API_KEY`가 backend 컨테이너에 닿지 않은 것이다.
+
+   ```powershell
+   $api = 'http://127.0.0.1:18080/backend/api/v1'
+   $sessionId = (Invoke-RestMethod -Method Post -Uri "$api/sessions").session_id
+   $speech = Invoke-WebRequest -Method Post -Uri "$api/sessions/$sessionId/voice/speech" `
+       -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes('{"text":"주문하시겠어요?"}'))
+   "$($speech.StatusCode) $($speech.Headers['Content-Type']) $($speech.RawContentLength)"
    ```
 
 2. 브라우저에서 상품 목록을 열고 테스트 세션으로 상품 1개를 담아 모의 주문을 확정한다. 화면에 모의 주문번호가 표시되고 새 주문 시작 시 빈 장바구니가 보이면 통과다. 음성 실행을 켠 검증에서는 실제 마이크로 장바구니 반영을 확인한 뒤 화면에서 모의 주문을 확정한다.

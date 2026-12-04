@@ -155,7 +155,7 @@ MCP 서버는 외부 AI의 도구 호출을 backend 호출로 바꿔 주는 역�
 
 ## 5. 결정이 필요한 항목
 
-- [ ] TTS 방식: 브라우저 내장 `speechSynthesis` / 서버 TTS(비용 발생)
+- [x] TTS 방식: 서버 TTS(OpenAI `gpt-4o-mini-tts`)를 우선 쓰고, 꺼져 있거나 실패하면 브라우저 내장 `speechSynthesis`로 읽음(2026-12-03, 비전 담당 요청 #104). 아래 '서버 음성 안내' 절 참고
 - [ ] 음성 처리 중 터치 허용 여부
 - [ ] STT 변경 공유: 수행계획서는 Whisper 기준이므로 Chrome 내장 인식으로 바꾸는 것을 멘토·팀과 공유하고 보고서에 반영
 - [ ] Chrome 인식은 음성을 Google 서버로 보냄: 실험 참가자 동의 안내에 포함할지
@@ -283,3 +283,22 @@ frontend 음성 입력 (`frontend/src/features/voice/`, 화면 요소 없음)
 현재 구현은 `lang = 'ko-KR'`만 지정하고 브라우저의 기본 음성을 사용합니다. 기본 음성이 원격 음성(`localService: false`)이면 메뉴·장바구니 등 읽을 화면 글자가 브라우저 음성 서비스로 전송될 수 있으며, 오프라인 재생도 보장하지 않습니다. G10 배포 전 설치된 한국어 음성의 `localService`와 네트워크 사용 여부를 확인하고, 로컬 음성 우선 선택·원격 음성 허용 정책을 정해야 합니다.
 
 실제 G10 스피커·한국어 음성 설치·마이크로 다시 유입되는 소리·스크린리더와의 중복 낭독은 실물에서 확인해야 합니다. 브라우저 검사의 모의 인식기·음성 합성 객체는 실제 인식 품질과 소리 출력을 검증하지 않습니다. 실행 방법과 로컬 범위는 [주문 기능 README](../frontend/src/features/order/README.md#2026-10-25-로컬-파일럿-터치-집계와-pr-55-반영)를 따릅니다.
+
+## 서버 음성 안내 (2026-12-03)
+
+음성 모드에서 키오스크가 읽는 서버 안내(질문·실패 안내의 `reply_text`)와 [마지막 안내 다시 듣기]는 backend가 OpenAI 음성 합성으로 만든 MP3로 읽습니다. `VoiceController`의 `replySpeaker`를 거치는 다른 문장도 같은 경로를 탑니다.
+
+- 경로: `POST /api/v1/sessions/{session_id}/voice/speech` `{ text }` → `audio/mpeg`(`contract/voice.openapi.yaml` 0.5.0). 프론트는 backend만 부르고, OpenAI 키는 backend에만 있습니다.
+- 켜기: backend `VOICE_SPEECH_ENABLED=true`와 `OPENAI_API_KEY`. 기본은 꺼짐이라 키만으로는 합성 비용이 들지 않습니다. 모델·목소리는 `OPENAI_TTS_MODEL`(기본 `gpt-4o-mini-tts`), `OPENAI_TTS_VOICE`(기본 `marin`).
+- 되돌아가기: 서버가 꺼져 있거나(503 `speech_disabled`) 합성에 실패하거나(503 `speech_unavailable`) 5초 안에 음성이 오지 않거나, 받은 음성을 재생하지 못하면(시작 전 30초 상한에 닿는 경우 포함) 같은 문장을 브라우저 음성으로 읽습니다. 재생이 시작된 뒤 30초 상한에 닿으면 손님이 듣던 문장을 브라우저 음성으로 다시 읽지 않고 끝냅니다. `speech_disabled`를 받으면 60초 동안은 서버에 묻지 않고, 일시 실패는 다음 문장에서 다시 묻습니다. 손님이 [안내 중단]을 누르면 브라우저 음성으로 넘기지 않고 멈춥니다(`frontend/src/features/voice/serverReplySpeech.ts`).
+- 비용과 남용: 같은 문장은 서버 메모리에 최근 64개를 두어 다시 합성하지 않고, 합성 중인 문장에 온 요청은 그 결과를 함께 받습니다. 한 세션은 60초에 30번, 서버 전체는 60초에 120번까지, 문장은 200자까지입니다. 문장과 음성은 DB·디스크·로그에 남기지 않지만, 캐시의 원문과 MP3는 세션이 끝나도 밀려나거나 backend가 다시 시작될 때까지 메모리에 남습니다. 세션은 인증 없이 만들 수 있으므로 backend를 공개 주소로 열 때는 이 상한과 비용을 다시 봅니다.
+- 시연에서 켜기: 환경 파일에 `VOICE_SPEECH_ENABLED=true`와 `OPENAI_API_KEY`를 넣고 backend를 다시 띄운 뒤, 세션을 만들어 `POST /api/v1/sessions/{session_id}/voice/speech`가 200 `audio/mpeg`인지 확인합니다. 503 `speech_disabled`면 `VOICE_SPEECH_ENABLED=true` 또는 `OPENAI_API_KEY`가 컨테이너에 닿지 않은 것입니다(`docker-compose.yml`의 backend 환경 목록).
+- 수치를 정한 이유(측정값이 아닌 시작값이며 시연 서버에서 다시 봅니다):
+  - 화면 대기 5초: 손님이 안내를 기다리는 한계로 잡았습니다. 넘으면 브라우저 음성이 바로 읽습니다.
+  - 서버 합성 제한 4초: 화면이 포기하기 전에 backend도 끝내도록 5초보다 짧게 두고, 세션 확인과 전송에 1초를 남겼습니다.
+  - 재생 상한 30초: 안내 문장(`reply_text` 60자 이하)은 몇 초면 끝나므로, 재생 끝 알림이 오지 않을 때 마이크가 다시 열리지 않는 일만 막습니다.
+  - 캐시 64개: 반복 안내(인사·확인 질문)는 남기고 메모리는 수 MB 안에 둡니다.
+  - 호출 상한(세션 60초에 30번, 전체 120번): 정상 대화는 1분에 몇 문장이므로 반복 호출 고장만 막습니다.
+- 알림: OpenAI 이용 정책에 따라 말로 주문 영역에 "안내 음성은 AI로 만든 목소리예요."를 보입니다.
+- 범위: [화면 도움 → 음성 안내]의 화면 읽기(`ReadAloudControls.tsx`)는 그대로 브라우저 음성입니다.
+- 남은 것: OpenAI 안내에 따르면 `/v1/audio/speech`의 `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`는 2027-01-06에 종료되고 Realtime API의 `gpt-realtime-2.1-mini`로 옮겨야 합니다(2026-11-30 비전 담당 확인). `OPENAI_TTS_MODEL`에는 `/v1/audio/speech` 모델만 쓸 수 있으므로, Realtime API로 옮기려면 `openai_client.py`에 새 호출을 더해야 합니다. 인터넷 없이 돌려야 하면 오픈소스 모델(#104 리뷰의 후보)을 다시 봅니다.

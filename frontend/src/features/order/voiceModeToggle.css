@@ -55,3 +55,4 @@
 .kiosk[data-listening='on']::after { content: ''; position: fixed; inset: 0; z-index: 21; pointer-events: none;
   box-shadow: inset 0 0 var(--ambient-depth) var(--ui-ring); animation: ambient-breathe var(--pulse-duration) var(--pulse-ease) infinite; }
 @media (prefers-reduced-motion: reduce) { .kiosk[data-listening='on']::after { animation: none; } }
+.kiosk .voice-ai-note { margin: 0; font-size: var(--fs-s); color: var(--ui-ink); opacity: 0.8; }

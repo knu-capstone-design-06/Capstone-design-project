@@ -11,7 +11,7 @@ import { useTouchLog } from './useTouchLog.ts';
 import { captureTouchLogObservation } from './touchLogObservation.ts';
 import { VoiceButton, VoicePanel, voiceAutoOffNotice } from './VoiceModeToggle.tsx';
 import { ReadAloudControls } from './ReadAloudControls.tsx';
-import { createReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
+import { createReplySpeaker, createServerReplySpeaker, createVoiceApi, VoiceController } from '../voice/index.ts';
 import './components/tokens.css';
 import './order.css';
 import './orderAccessibility.css';
@@ -60,11 +60,22 @@ export function OrderPage() {
     if (import.meta.env.DEV) console.warn('주문 응답 검증 실패 필드:', fields);
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
-  const [voiceController] = useState(() => new VoiceController({
-    api: createVoiceApi(), recognitionOnly: sampleMode, replySpeaker: createReplySpeaker(),
-    // tool_calls are only an explanation. The backend marks a completed Cart write with this action.
-    onResult: result => { if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice(); },
-  }));
+  // 서버 음성은 그때의 세션으로 요청합니다. 서버 음성이 꺼져 있거나 실패하면 브라우저 음성으로 읽습니다.
+  const speechSession = useRef<string | null>(null);
+  const [voiceController] = useState(() => {
+    const api = createVoiceApi();
+    const browserSpeaker = createReplySpeaker();
+    return new VoiceController({
+      api, recognitionOnly: sampleMode,
+      replySpeaker: sampleMode ? browserSpeaker : createServerReplySpeaker({
+        fallback: browserSpeaker,
+        synthesize: (text, signal) => speechSession.current
+          ? api.speech(speechSession.current, text, signal) : Promise.reject(new Error('세션 없음')),
+      }),
+      // tool_calls are only an explanation. The backend marks a completed Cart write with this action.
+      onResult: result => { if (result.actions.includes('cart_updated')) void controller.refreshCartAfterVoice(); },
+    });
+  });
   const voice = useSyncExternalStore(voiceController.subscribe, voiceController.getSnapshot);
   const [manualSettings, setManualSettings] = useState(() => {
     try { return readSettings(localStorage.getItem(settingsStorageKey) ?? localStorage.getItem('kiosk-sample-order-v1')); }
@@ -74,6 +85,7 @@ export function OrderPage() {
   // 프론트 적용부 검토용: 음성 변경은 현재 세션에서만 유지합니다. 정식 저장 정책은 팀 합의 대상입니다.
   const [voiceSettings, setVoiceSettings] = useState<{ sessionId: string; values: Partial<Settings> }>({ sessionId: '', values: {} });
   const sessionId = state.session?.session_id ?? null;
+  useLayoutEffect(() => { speechSession.current = sessionId; }, [sessionId]);
   // 고객 설정만 저장합니다. 서버 제안으로 켠 설정은 새 세션·새로고침에서 끝납니다.
   const baseSettings = useMemo(() => ({ ...manualSettings,
     ...(automaticSettings.sessionId === sessionId ? automaticSettings.values : {}),
