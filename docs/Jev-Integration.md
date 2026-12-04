@@ -2,7 +2,7 @@
 
 - 작성일: 2026-11-01
 - 상태: 5장의 1~4번(설정, 환경변수, 클라이언트, 응답 검증)은 #74로 병합됐고, 판단 층 뼈대와 그림자 호출(10장)은 그 다음 PR입니다. 판단 층은 backend에 둡니다(2026-11-04 결정). 임계값은 출처 있는 기준을 찾아 두고 촬영본으로 결과를 확인한 뒤 적용합니다.
-- 읽는 순서: **10장이 1·2·5·8장의 호출 위치·시점 설계(ai-engine이 질문을 만들고 backend가 보냄, 창 안/다음 창 미정)를 대체합니다.** 앞 장들은 경위 기록으로 남깁니다. 비전 단서는 ai-engine이 backend로 직접 보냅니다(팀 논문 그림 1). 그 창의 형식과 backend의 수신 엔드포인트, 시험 기기에서의 연결 확인은 후속 계약과 통합 PR에서 다룹니다. 이 문서는 `contract/`를 바꾸지 않습니다.
+- 읽는 순서: **10장이 1·2·5·8장의 호출 위치·시점 설계(ai-engine이 질문을 만들고 backend가 보냄, 창 안/다음 창 미정)를 대체합니다.** 앞 장들은 경위 기록으로 남깁니다. 비전 단서는 ai-engine이 backend로 직접 보냅니다(팀 논문 그림 1). 그 창의 형식은 `contract/ai-backend.openapi.json`에 있고, 받는 쪽은 backend의 `/vision-windows`(#107), 보내는 쪽은 AI 엔진 실행기(#109)입니다. 시험 기기에서의 연결 확인은 남은 일입니다. 이 문서는 `contract/`를 바꾸지 않습니다.
 - 대상: Back-end·Vision·Front-end·AI 담당자
 - 목적: ai-engine은 비전 창(상황 태그·근거·측정 품질)을 backend로 보내고, backend 판단 층의 `DecisionService`가 규칙표 상태·터치 입력·비전 창으로 `state`와 질문을 조합해 Jev 요청(`JevRequest`)을 만들어 TypeSafe Jev API에 보냅니다(9.1). 그 답을 기록하고, 합의된 임계값이 생기면 지원 결정에 반영하기까지 누가 무엇을 구현하는지 정리합니다.
 
@@ -150,7 +150,7 @@
 
 ### 9.1 자리
 
-backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과는 ai-engine → backend로 오므로 지원 판단의 입력이 모이는 곳이 backend이고, 외부 AI는 backend만 부릅니다(AGENTS.md 4장). Jev 요청은 backend 판단 층이 만듭니다. `DecisionService`가 규칙표 상태와 터치 입력으로 `state`(상황·화면·터치·시선·세션)를 채우고 **질문만 더합니다**(`backend/app/modules/decision/service.py`, `jev_questions.py`). 2026-11-04에 이 절을 쓸 때는 비전의 `jev_request.state`를 그대로 받는 안이었으나, 지금은 ai-engine이 보내는 비전 창에서 필요한 칸(상황 태그·시선·장면 태그)을 backend가 골라 `state`에 넣습니다. 그 수신과 매핑은 #107·#109 범위입니다.
+backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과는 ai-engine → backend로 오므로 지원 판단의 입력이 모이는 곳이 backend이고, 외부 AI는 backend만 부릅니다(AGENTS.md 4장). Jev 요청은 backend 판단 층이 만듭니다. `DecisionService`가 규칙표 상태와 터치 입력으로 `state`(상황·화면·터치·시선·세션)를 채우고 **질문만 더합니다**(`backend/app/modules/decision/service.py`, `jev_questions.py`). 2026-11-04에 이 절을 쓸 때는 비전의 `jev_request.state`를 그대로 받는 안이었으나, 지금은 ai-engine이 보내는 비전 창에서 필요한 칸(상황 태그·시선·장면 태그)을 backend가 골라 `state`에 넣습니다. 받는 쪽은 #107의 backend `/vision-windows`이고, `DecisionService`가 `/features` 창과 짝 지은 비전 창의 `situation`과 `gaze`를 `state`에 넣습니다. 보내는 쪽은 AI 엔진 실행기(#109)입니다.
 
 ### 9.2 질문: 상태 점수 5개
 
@@ -195,7 +195,7 @@ backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과�
 | 단계 | 하는 것 | 화면 |
 |---|---|---|
 | 0 | 터치 통계만으로 상태 점수 5개를 묻고 기록(비전 없이도 가능). 자리표시자 점수와 나란히 저장 | 그대로 |
-| 1 | ai-engine이 backend로 보내는 비전 창의 계약과 수신(#107·#109) 뒤 `state.vision`을 채움. 진짜 멀티모달 | 그대로 |
+| 1 | 완료: ai-engine이 backend로 보내는 비전 창(`contract/ai-backend.openapi.json`, 받는 쪽 #107, 보내는 쪽 #109)의 `situation`과 `gaze`로 `state`의 상황과 `state.vision`을 채움. 진짜 멀티모달. 남은 일: 시험 기기에서의 연결 확인 | 그대로 |
 | 2 | 촬영 데이터로 Jev 점수와 실제 상황을 맞춰 보고 임계값 결정 | 그대로 |
 | 3 | `StateScores`를 Jev 답으로 바꾸고(`model_version`에 Jev 버전), 지원 결정도 `decided_by: jev` | 바뀜 |
 
