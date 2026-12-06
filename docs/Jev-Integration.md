@@ -105,7 +105,7 @@
 - `usage.input_tokens`를 합산해 비용을 봅니다. 질문 하나의 `state`는 수십 줄의 이름·수치라 크지 않지만, 창마다 부르면 횟수가 쌓입니다.
 - 지연을 창마다 재서 p50·p95를 남깁니다. 지금 ai-engine 호출 제한이 2초이므로, Jev 호출을 같은 요청 안에서 기다릴지(응답이 느려짐) 다음 창에 반영할지(`jev_deadline: next_segment`가 이미 그 뜻) 결정이 필요합니다.
 - confidence 분포를 질문 종류별로 봅니다. TypeSafe는 버전이 바뀌면 임계값을 다시 맞추라고 합니다(https://docs.typesafe.ai/models.md).
-- `docs/Convention.md` 7장대로 실험마다 규칙표 버전(`rule_table_v0`), Jev 모델 버전, 질문 문구 버전(`WHAT`·`FIT_CRITERIA`·`CHOICE_CRITERIA`가 바뀌면 기록)을 함께 적습니다.
+- `docs/Convention.md` 7장대로 실험마다 규칙표 버전(지금은 `rule_table_v3`), Jev 모델 버전, 질문 문구 버전(`WHAT`·`FIT_CRITERIA`·`CHOICE_CRITERIA`가 바뀌면 기록)을 함께 적습니다.
 
 ### 7.1 실험 조건(arm)과 설정
 
@@ -113,7 +113,7 @@
 
 | 조건 | `JEV_STAGES` | 판단 | 기록 |
 |---|---|---|---|
-| A. 규칙표만 | `off` | 규칙표 v0(if/else) | 창마다 창 기록(`WindowRecord`: 입력 한 줄과 결정의 요약 8칸. 세션 상태 전체는 기록하지 않음) |
+| A. 규칙표만 | `off` | 규칙표(if/else) | 창마다 창 기록(`WindowRecord`: 입력 한 줄과 결정의 요약 8칸. 세션 상태 전체는 기록하지 않음) |
 | B. Jev 1단계 | `state_scores` | 규칙표 + 상태 점수 5개 | A의 기록 + 단계 `state_scores` 답 |
 | C. Jev 2단계 | `state_scores,support_choice` | B + 허용 후보 중 지원 선택 | B의 기록 + 단계 `support_choice` 답 |
 | D. 예측 단계 | `state_scores,next_difficulty` | B + 최근 창들의 흐름으로 다음 어려움 예측(9.6) | B의 기록 + 단계 `next_difficulty` 답 |
