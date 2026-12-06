@@ -71,7 +71,7 @@ by hand, or stepped by time sync) is not followed: every later window is placed 
 vision README).
 
 Touch. The reported counts (the order screen's window, frontend interactionFeatures.ts FEATURE_WINDOW_MS:
-2 s on main, 1 s with #107; the entry reads each window by its own start and end times) are the only
+1 s; 2 s before #107; the entry reads each window by its own start and end times) are the only
 touch input; every reported window is kept as long as the rows. They reach the chain in two ways:
 - the press anchor of the face-size reference (columns.FaceSizeRef, '첫 누름'): a window with tap_count > 0 says its
   session had a press by its end, so from the next frame on that session's reference collects with the press anchor;

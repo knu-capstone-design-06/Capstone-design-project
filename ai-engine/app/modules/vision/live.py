@@ -33,7 +33,7 @@ From ai-engine/:
   windows of that session cover it without a gap, from its start (the session's start, when later) to its end
   (TouchState.touch_until: the windows follow one another on the order screen's clock, as sent), so its 'no touch'
   cues read complete touch. Each touch window is read by its own start and end times (the order
-  screen's window length, interactionFeatures.ts FEATURE_WINDOW_MS: 2 s on main, 1 s with #107); a 1-s
+  screen's window length, interactionFeatures.ts FEATURE_WINDOW_MS: 1 s; 2 s before #107); a 1-s
   touch window thus releases the one segment that ends inside it, at the first frame after the touch
   window came, a 2-s one the two segments it covers, and after a late touch window one window releases
   several at once. A later window that arrives before an earlier one does not release the segment of
