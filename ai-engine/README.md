@@ -1,6 +1,6 @@
 # ai-engine 초기 실행 환경
 
-Python 3.12 기반 FastAPI 서버입니다. `contract/backend-ai.openapi.yaml`(0.2.0)의 `GET /health`, `POST /v1/analyze`를 제공합니다. backend만 호출하는 내부 서버이며 DB·외부 AI API를 쓰지 않습니다.
+Python 3.12 기반 FastAPI 서버입니다. `contract/backend-ai.openapi.yaml`(0.2.0)의 `GET /health`, `POST /v1/analyze`를 제공합니다. backend만 호출하는 내부 서버이며 DB·외부 AI API를 쓰지 않습니다. 같은 패키지의 비전 실시간 실행기(`app/modules/vision/live.py`)는 이 서버와 따로 도는 프로세스로, 주문 화면의 터치 창을 받고(`--serve`) 창마다 상황 태그를 backend로 보냅니다(`--backend-url`).
 
 `/v1/analyze`는 점수를 계산하지 않고 명세의 예시 값을 그대로 돌려주는 **자리 표시**입니다. 지원 판단은 backend 판단 층(PR #77)이 규칙표(`rule_table_v3`)로 하며, 이 자리 표시 결과를 실제 UI 결정에 쓰면 안 됩니다.
 
@@ -58,7 +58,7 @@ docker compose up --build
 python -m unittest discover -s tests -v
 ```
 
-명세 예시 요청·응답, vision 생략/null, 판단 불가, 세션 ID 유지, 점수 범위, 잘못된 요청 거절, 명세와 같은 operationId를 확인합니다. 비전 모듈 테스트(`tests/test_vision.py`)는 관측값·보조 함수·시각 파일 테스트를 numpy·OpenCV만으로 돌리고, 추론 테스트는 MediaPipe와 모델 파일이 있을 때만 돌며 없으면 건너뜁니다(모듈 README).
+명세 예시 요청·응답, vision 생략/null, 판단 불가, 세션 ID 유지, 점수 범위, 잘못된 요청 거절, 명세와 같은 operationId를 확인합니다. 비전 모듈 테스트 `tests/test_vision.py`·`tests/test_situation.py`·`tests/test_vision_chain.py`·`tests/test_vision_links.py`·`tests/test_recording_camera.py`도 같은 명령으로 함께 실행됩니다. 관측값·보조 함수·시각 파일 테스트는 numpy·OpenCV만으로 돌고, 필요한 패키지(MediaPipe · ONNX Runtime 등)나 모델 파일이 없으면 그 테스트만 건너뜁니다(모듈 README '테스트').
 
 ## 구조
 
@@ -66,5 +66,5 @@ python -m unittest discover -s tests -v
 | --- | --- |
 | `app/main.py` | 앱 생성, `/health`, 라우터 등록 |
 | `app/modules/analyze/` | `/v1/analyze` 엔드포인트와 요청·응답 모델 |
-| `app/inference/` | 모델 로딩·추론: `placeholder.py`(판단 자리 표시) · `vision.py`(MediaPipe 3종 불러오기 · 프레임 추론, 비전 모듈이 사용) |
-| `app/modules/vision/` | 비전 관측, 상황 태그 3개와 장면 태그 6개(MediaPipe, 머리 탐지기, 보조기구 · 휴대폰 탐지기 선택 입력). 실행·테스트는 [모듈 README](app/modules/vision/README.md) |
+| `app/inference/` | 모델 로딩·추론: `placeholder.py`(판단 자리 표시) · `vision.py`(MediaPipe 3종 불러오기 · 프레임 추론) · `head.py` · `head_direction.py`(머리 탐지기 · 카메라 시점 분류기) · `aid.py` · `phone.py`(보조기구 · 휴대폰 탐지기) · `aid_confirm.py`(휠체어 확인 · 지팡이 분류기). `placeholder.py` 말고는 비전 모듈이 씀. ONNX 모델 파일은 저장소에 없음 |
+| `app/modules/vision/` | 비전 관측, 상황 태그 3개와 장면 태그 6개(MediaPipe, 머리 탐지기, 보조기구 · 휴대폰 탐지기와 휠체어 확인 · 지팡이 분류기 선택 입력), 실시간 실행기의 터치 입구와 상황 태그 보내기. 실행·테스트는 [모듈 README](app/modules/vision/README.md) |
