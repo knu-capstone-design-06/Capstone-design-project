@@ -141,6 +141,8 @@ for (const settings of [[], ['lowScreen'], ['largeText'], ['largeText', 'largeBu
       assert.equal(await page.evaluate(() => window.ttsFakes.playing), null, '수동 화면 읽기를 먼저 중단');
       await page.evaluate(() => window.voiceFakes.at(-1).final('아이스 아메리카노 두 잔'));
       await page.waitForFunction(() => window.ttsFakes.playing?.text === '아이스 아메리카노 2잔 담을까요?');
+      // 서버 음성을 먼저 묻고(고정 응답은 꺼짐) 같은 문장을 브라우저 음성으로 읽습니다.
+      assert(fixture.speechRequests.some(request => request.body?.text === '아이스 아메리카노 2잔 담을까요?'), '서버 음성 요청');
       const stop = page.locator('[data-log-target="voice-reply-stop"]');
       assert(await stop.isVisible());
       await screenshot(page, `tts-question-${settings.join('-') || 'normal'}`);

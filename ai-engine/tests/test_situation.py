@@ -713,6 +713,41 @@ class SceneCueTests(unittest.TestCase):
         seated = observe_scene(put(rows, 0, 9, head_ratio_user=1.0), (0.0, 0.9), head_approach_ratio_min=1.2)
         self.assertIs(seated_height(seated, 0.6, 0.5, seated_head_cy_min=0.7)[0], True)
 
+    def test_the_size_aware_head_path_reads_the_settled_head_given_its_size(self):
+        """seated_head_size_k and seated_head_adj_min: where the face cannot tell, the settled user's head-box centre
+        minus k * ln(height) decides (at a camera above the eye a seated head is lower and smaller, a lean lower and
+        larger). Rows before the user settled do not count (head_not_settled); k = 0 is the height alone; without
+        both values the plain head path (seated_head_cy_min) decides as before."""
+        import math
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.situation import seated_height
+        small = "0.45;0.70;0.55;0.80"                              # centre 0.75, height 0.10 (low and small: seated)
+        lean = "0.35;0.55;0.65;0.95"                               # centre 0.75, height 0.40 (low and large: a lean)
+        base = {**OPTIONAL, "primary_track": 1, "head_count": 1, "main_user_settled": True}
+        seated = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": small}), (0.0, 0.9))
+        leaning = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": lean}), (0.0, 0.9))
+        (ev,) = seated.of("head_settled")
+        self.assertAlmostEqual(ev["obs"]["log_h_median"], math.log(0.10))
+        self.assertEqual((ev["obs"]["head_cy_median"], ev["obs"]["rows"]), (0.75, 10))
+        k, bound = 0.1, 0.75 - 0.1 * math.log(0.2)                  # boundary at the score of a 0.2-high head
+        self.assertIs(seated_height(seated, 0.6, 0.5, None, k, bound)[0], True)
+        self.assertIs(seated_height(leaning, 0.6, 0.5, None, k, bound)[0], False)    # the larger head is forgiven
+        self.assertIs(seated_height(leaning, 0.6, 0.5, seated_head_cy_min=0.7)[0], True)   # the plain path is not
+        self.assertIs(seated_height(leaning, 0.6, 0.5, None, 0.0, 0.7)[0], True)    # k = 0: the height alone
+        walk = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": small, "main_user_settled": False}),
+                             (0.0, 0.9))
+        self.assertEqual(walk.of("head_settled"), [])
+        self.assertEqual(seated_height(walk, 0.6, 0.5, None, k, bound)[:3:2], (None, "head_not_settled"))
+        half = observe_scene(put(rows_of([(10, GONE)], extra={**base, "primary_box": small}), 0, 5,
+                                 main_user_settled=False), (0.0, 0.9))
+        self.assertEqual(seated_height(half, 0.6, 0.5, None, k, bound)[2], "too_few_rows")   # 4 of 10 settled
+        nobox = observe_scene(rows_of([(10, GONE)], extra={**base, "primary_box": None}), (0.0, 0.9))
+        self.assertEqual(seated_height(nobox, 0.6, 0.5, None, k, bound)[2], "no_main_user_box")
+        self.assertEqual(seated_height(seated, 0.6, 0.5, None, k, None)[2], "no_main_user_face")  # one value: off
+        faced = observe_scene(rows_of(face(10), extra={**base, "face_in_primary": True, "face_cy": 0.5,
+                                                       "primary_box": small}), (0.0, 0.9))
+        self.assertIs(seated_height(faced, 0.6, 0.5, None, k, bound)[0], False)     # the face still decides first
+
     def test_face_approach_does_not_count_a_bowed_head(self):
         """A larger face while the head is pitched down beyond the camera's head-down boundary is bowing (a phone,
         the counter), not leaning in to read: the window is judged False (as the company-video check counted it);
@@ -733,13 +768,30 @@ class SceneCueTests(unittest.TestCase):
 
     def test_the_head_down_gate_needs_the_share_of_the_window(self):
         """The head-down gate reads a pitch median only when it stands on face_visible_min of the window's frames, as
-        the boundary was calibrated: two bowed face rows before the landmarker loses the leaning face do not hide the
-        approach (True asks no share)."""
+        the boundary was calibrated: two bowed face rows among ten grown ones do not hide the approach. The size itself
+        asks the same share for True as for False: two grown face rows before the landmarker loses the face are
+        unknown (too_few_rows), not an approach."""
         from app.modules.vision.events import observe_scene
         from app.modules.vision.situation import face_approach
-        rows = rows_of(face(2), [(8, GONE)], extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": 30.0})
+        rows = put(rows_of(face(10), extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": None}), 0, 1,
+                   dpitch_user_deg=30.0)
         sc = observe_scene(rows, (0.0, 0.9))
         self.assertEqual(face_approach(sc, 1.2, 0.5, head_down_pitch_min=PITCH_TEST)[::2], (True, None))
+        rows = rows_of(face(2), [(8, GONE)], extra={**OPTIONAL, "iod_ratio_user": 1.4, "dpitch_user_deg": 30.0})
+        sc = observe_scene(rows, (0.0, 0.9))
+        self.assertEqual(face_approach(sc, 1.2, 0.5, head_down_pitch_min=PITCH_TEST)[::2], (None, "too_few_rows"))
+
+    def test_a_few_large_face_rows_after_a_turn_back_are_not_an_approach(self):
+        """The same share for True as for False: a user turns back to the screen after looking away; the window holds
+        three face rows (the first after the face is found again reads 1.43) and seven rows without the face. That is
+        unknown (too_few_rows); aca10213 read it True because True asked no share. Seven face rows of ten at 1.43
+        are an approach."""
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.situation import face_approach
+        turn = rows_of([(7, GONE)], face(3), extra={**OPTIONAL, "iod_ratio_user": 1.43})
+        self.assertEqual(face_approach(observe_scene(turn, (0.0, 0.9)), 1.2, 0.5)[::2], (None, "too_few_rows"))
+        lean = rows_of([(3, GONE)], face(7), extra={**OPTIONAL, "iod_ratio_user": 1.43})
+        self.assertEqual(face_approach(observe_scene(lean, (0.0, 0.9)), 1.2, 0.5)[::2], (True, None))
 
     def test_change_evidence_reads_the_same_from_rows_csv_and_a_data_frame(self):
         """Track ids from rows.csv are text ('2') and a data frame gives NaN for an empty cell: the evidence carries
@@ -817,6 +869,22 @@ class SceneCueTests(unittest.TestCase):
         for flags in self.KEPT:
             kept = observe_scene(put([dict(r) for r in rows], 14, 14, **flags), (0.0, 1.9))
             self.assertEqual((kept.aid_anchor_rows, aid_use(kept, 0.5)[0]), (20, True), flags)
+
+    def test_after_a_change_of_user_the_head_centre_aid_score_reads_the_new_user_only(self):
+        """aid_head (the head_centre reading) follows the same cut as aid_score: the earlier user's wheelchair box does
+        not reach the new user's aid_use; reacquire / stitch / a first-approach swap keep it."""
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.situation import aid_use
+        rows = self.changed_rows({"aid_head_score": 0.8, "aid_head_class": "wheelchair"},
+                                 {"aid_head_score": 0.0, "aid_head_class": None})
+        sc = observe_scene(rows, (0.0, 1.9))
+        (score,) = sc.of("aid_head")
+        self.assertEqual(score["obs"], {"aid_head_median": 0.0, "rows": 6, "aid_class": None})
+        self.assertIs(aid_use(sc, None, aid_rule="head_centre", aid_head_min=0.5)[0], False)
+        for flags in self.KEPT:
+            kept = observe_scene(put([dict(r) for r in rows], 14, 14, **flags), (0.0, 1.9))
+            self.assertEqual(aid_use(kept, None, aid_rule="head_centre", aid_head_min=0.5)[:1], (True,), flags)
+            self.assertEqual(kept.of("aid_head")[0]["obs"]["aid_class"], "wheelchair", flags)
 
     def test_only_the_main_users_face_counts_when_the_head_detector_ran(self):
         """A face matched to no head box while the main user's track lives (face_in_primary None) may be someone
@@ -1029,6 +1097,82 @@ class SceneTagTests(unittest.TestCase):
         self.assertEqual(tag(noanchor, aid_use_min=0.5), (UNKNOWN, "no_anchor"))
         self.assertEqual(tag(rows_of(face(10)), aid_use_min=0.5), (UNKNOWN, "column:aid_owner"))   # detector off
 
+    def test_aid_use_under_the_head_centre_reading_reads_the_aid_class_box_at_the_users_head(self):
+        """aid_rule head_centre (the kiosk-view detector files): the same window logic on aid_head_score - the median of
+        the rows with the main user's head box above aid_head_min, too few rows unknown - and the evidence names the
+        class behind the median. No cut: unknown (no_value_for_model), whatever aid_use_min says; the column missing
+        (the detector off, or rows of the owner_box reading): column:aid_head_score; no head box on any row:
+        no_main_user_box; a head box with no aid box around its centre (0.0) is a value. The default reading reads
+        aid_any_score as before and ignores these columns and the cut."""
+        from app.modules.vision.situation import assess
+        head = {**OPTIONAL, "aid_owner": "no", "aid_any_score": 0.05, "aid_head_score": 0.7,
+                "aid_head_class": "wheelchair"}
+
+        def window(rows, **values):
+            out, _ = assess(rows, rows[-1]["t_s"], P, landmarker_num_faces=1, **values)   # check_output runs inside
+            return self.tags(out)["aid_use"], {e["obs"]: e["value"] for e in out["tags"][4]["evidence"]}
+
+        def tag(rows, **values):
+            return window(rows, **values)[0]
+        rows = rows_of(face(10), extra=head)
+        self.assertEqual(window(rows, aid_rule="head_centre", aid_head_min=0.5),
+                         ((True, None), {"aid_head_median": 0.7, "rows": 10, "aid_class": "wheelchair"}))
+        self.assertEqual(tag(rows, aid_rule="head_centre", aid_head_min=0.7), (False, None))   # equal is not above
+        self.assertEqual(tag(rows, aid_rule="head_centre"), (UNKNOWN, "no_value_for_model"))
+        self.assertEqual(tag(rows, aid_rule="head_centre", aid_use_min=0.5), (UNKNOWN, "no_value_for_model"))
+        self.assertEqual(window(rows, aid_use_min=0.5),                     # the default reading, as before
+                         ((False, None), {"aid_any_median": 0.05, "rows": 10, "owner_yes_rows": 0}))
+        self.assertEqual(tag(rows, aid_use_min=0.5, aid_head_min=0.5), (False, None))   # a cut alone switches nothing
+        zero = rows_of(face(10), extra={**head, "aid_head_score": 0.0, "aid_head_class": None})
+        self.assertEqual(window(zero, aid_rule="head_centre", aid_head_min=0.5),
+                         ((False, None), {"aid_head_median": 0.0, "rows": 10, "aid_class": None}))
+        nohead = rows_of(face(10), extra={**head, "aid_head_score": None, "aid_head_class": None})
+        self.assertEqual(tag(nohead, aid_rule="head_centre", aid_head_min=0.5), (UNKNOWN, "no_main_user_box"))
+        few = put(rows_of(face(10), extra={**head, "aid_head_score": None, "aid_head_class": None}), 0, 2,
+                  aid_head_score=0.7, aid_head_class="wheelchair")      # 3 rows of 10 carry the score
+        self.assertEqual(tag(few, aid_rule="head_centre", aid_head_min=0.5), (UNKNOWN, "too_few_rows"))
+        owner = rows_of(face(10), extra={**OPTIONAL, "aid_owner": "yes", "aid_any_score": 0.7})
+        self.assertEqual(tag(owner, aid_rule="head_centre", aid_head_min=0.5), (UNKNOWN, "column:aid_head_score"))
+        self.assertEqual(tag(rows_of(face(10)), aid_rule="head_centre", aid_head_min=0.5),
+                         (UNKNOWN, "column:aid_head_score"))
+        mixed = put(put(rows_of(face(11), extra=head), 0, 4, aid_head_score=0.2, aid_head_class="cane"), 5, 5,
+                    aid_head_score=0.6, aid_head_class="crutch")       # 0.2 x 5 (cane), 0.6 (crutch), 0.7 x 5
+        self.assertEqual(window(mixed, aid_rule="head_centre", aid_head_min=0.5)[1],
+                         {"aid_head_median": 0.6, "rows": 11, "aid_class": "crutch"})
+        even = put(rows_of(face(10), extra=head), 0, 4, aid_head_score=0.2, aid_head_class="cane")
+        status, evidence = window(even, aid_rule="head_centre", aid_head_min=0.5)
+        self.assertEqual((status, evidence["aid_class"]), ((False, None), "wheelchair"))   # the upper middle row
+        self.assertAlmostEqual(evidence["aid_head_median"], 0.45)
+        with self.assertRaises(ValueError):
+            tag(rows, aid_rule="largest")
+
+    def test_aid_use_under_the_carry_reading_judges_the_aid_head_rows_as_head_centre_does(self):
+        """aid_rule head_centre_carry differs from head_centre only in the rows' values (the chain carries the aid box
+        through rows without the head box, aid_head_from 'carried'): on the same rows the tag, its reason and its
+        evidence are the same, carried rows count as values, and the cut and the column checks are the same."""
+        from app.modules.vision.situation import assess
+        head = {**OPTIONAL, "aid_owner": "no", "aid_any_score": 0.05, "aid_head_score": 0.7,
+                "aid_head_class": "wheelchair", "aid_head_from": "carried"}
+
+        def window(rows, **values):
+            out, _ = assess(rows, rows[-1]["t_s"], P, landmarker_num_faces=1, **values)
+            return self.tags(out)["aid_use"], {e["obs"]: e["value"] for e in out["tags"][4]["evidence"]}
+        put_head = put(rows_of(face(10), extra=head), 0, 2, aid_head_from="head")   # 3 head rows, 7 carried
+        few = put(rows_of(face(10), extra={**head, "aid_head_score": None, "aid_head_class": None,
+                                          "aid_head_from": None}), 0, 2, aid_head_score=0.7,
+                  aid_head_class="wheelchair", aid_head_from="head")
+        nohead = rows_of(face(10), extra={**head, "aid_head_score": None, "aid_head_class": None,
+                                          "aid_head_from": None})
+        for rows in (put_head, few, nohead, rows_of(face(10))):
+            for cut in (None, 0.5, 0.7):
+                self.assertEqual(window(rows, aid_rule="head_centre_carry", aid_head_min=cut),
+                                 window(rows, aid_rule="head_centre", aid_head_min=cut), cut)
+        self.assertEqual(window(put_head, aid_rule="head_centre_carry", aid_head_min=0.5),
+                         ((True, None), {"aid_head_median": 0.7, "rows": 10, "aid_class": "wheelchair"}))
+        self.assertEqual(window(few, aid_rule="head_centre_carry", aid_head_min=0.5)[0], (UNKNOWN, "too_few_rows"))
+        self.assertEqual(window(nohead, aid_rule="head_centre_carry", aid_head_min=0.5)[0],
+                         (UNKNOWN, "no_main_user_box"))
+
     def test_a_stitched_track_break_is_no_change(self):
         rows = rows_of(face(5), face(5), extra={**OPTIONAL, "primary_track": 1, "head_count": 1})
         put(rows, 5, 9, primary_track=2)
@@ -1116,7 +1260,7 @@ class SceneTagTests(unittest.TestCase):
         tags = self.tags(assess(few, few[-1]["t_s"], P, landmarker_num_faces=1, seated_face_cy_min=0.6,
                                 approach_ratio_min=1.2)[0])
         self.assertEqual((tags["seated_height"], tags["face_approach"]),
-                         ((UNKNOWN, "face_near"), (True, None)))    # the lean loses the face: no share asked
+                         ((UNKNOWN, "face_near"), (UNKNOWN, "too_few_rows")))   # True asks the share too
         lost = put(rows_of(face(10), extra={**OPTIONAL, "face_cy": None, "iod_ratio_user": None}), 0, 0,
                    face_cy=0.5, iod_ratio_user=1.0)                           # one face row, then the face is lost
         tags = self.tags(assess(lost, lost[-1]["t_s"], P, landmarker_num_faces=1, seated_face_cy_min=0.6,

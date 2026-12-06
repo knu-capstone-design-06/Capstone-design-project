@@ -94,7 +94,9 @@ export function VoicePanel({ controller, sampleMode, messages = null }: { contro
   const state = voice.phase === 'listening' ? '듣고 있어요' : voice.phase === 'processing' ? '알아듣는 중이에요'
     : voice.phase === 'speaking' ? '안내를 읽고 있어요' : '마이크 꺼짐';
   return <section className="voice-mode-control" data-enabled={voice.enabled} aria-label="말로 주문">
-    <p className="voice-state"><Icon name={speaking ? 'volume_up' : voice.phase === 'idle' ? 'mic_off' : 'mic'} />{state}</p>
+    {/* AI 음성 고지는 상태 줄 오른쪽에 둡니다. 줄을 더하면 큰 글씨에서 질문·안내 문장이 하단 고정 영역에 가려집니다. */}
+    <p className="voice-state"><Icon name={speaking ? 'volume_up' : voice.phase === 'idle' ? 'mic_off' : 'mic'} />{state}
+      <span className="voice-ai-note"><span className="sr-only">,</span>{' '}AI 음성 안내</span></p>
     <div className="voice-text">
       {voice.lastTranscript && <p className="voice-mode-transcript"><span className="sr-only">인식한 말 </span><strong dir="rtl"><span dir="ltr">{voice.lastTranscript}</span></strong></p>}
       {messages}
@@ -102,7 +104,6 @@ export function VoicePanel({ controller, sampleMode, messages = null }: { contro
       {question && failure && <p className="voice-mode-failure" role="status" aria-live="polite">{failure}</p>}
       {voice.replyAudioError && <p className="voice-mode-failure" role="status">음성 안내를 재생하지 못했어요. 화면을 확인하고 ‘다시 말하기’를 눌러 주세요.</p>}
     </div>
-    <p className="voice-ai-note">안내 음성은 AI로 만든 목소리예요.</p>
     {(canListen || speaking || canReplay) && <div className="voice-answers">
       {canListen && <button type="button" className="voice-mode-listen" data-log-target="voice-listen" onClick={() => controller.listen()}>다시 말하기</button>}
       {speaking && <button ref={stopButton} type="button" className="voice-mode-listen" data-log-target="voice-reply-stop" onClick={() => controller.stopReply()}>안내 중단</button>}

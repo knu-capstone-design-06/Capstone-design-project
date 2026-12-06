@@ -1,4 +1,5 @@
-"""Calibrate the scene-tag boundaries (params.SCENE_BOUNDARIES, five) and the track-stitch boundaries of the user change
+"""Calibrate the scene-tag boundaries (params.SCENE_BOUNDARIES, five), the size-aware seated values (params.SEATED_SIZE)
+and the track-stitch boundaries of the user change
 (params.STITCH_BOUNDARIES) for one camera from standing-use recordings.
 
 From ai-engine/:
@@ -32,6 +33,15 @@ far the same main-user head box moves within track_max_gap_s (columns.stitch_mot
 the same track at most track_max_gap_s later; centre shift in box widths and heights, |ln height ratio|) over all
 recordings. They need rows with the main user's head box (a replay with the head detector); no value is written when
 fewer than two recordings give pairs.
+seated_head_size_k and seated_head_adj_min (params.SEATED_SIZE, seated_height's size-aware head path) use the windows'
+head_settled medians (the main user's head-box rows after the user settled, main_user_settled; head_approach as for
+seated_head_cy_min; the same min_share): the slope sign of the box centre on ln(box height) inside the recordings
+(least squares over every main-user box row, each recording's rows centred on its own means: the movement of one
+person, as leaning in; the differences between people drop out) decides whether the size counts. Slope above 0 (a
+larger head sits lower: a camera above the eye): k = SD of the window centre medians / SD of the window ln-height
+medians (the two standardised and given equal weight); otherwise k = 0 (the height alone). seated_head_adj_min =
+mean + 2 SD of the window scores centre - k ln(height). No value without windows from two recordings or without
+spread in either median.
 For comparison the same is printed over every face row (per frame) and over one median per recording.
 
 The tool sets no minimum number of windows: it prints the counts and leaves the judgment to the reader. It writes no
@@ -55,8 +65,9 @@ import sys
 
 from app.modules.vision.columns import (CHANGE_COLUMNS, add_face_size_ratio, add_head_size_ratio, add_main_user_change,
                                         add_pitch_user, main_user_face, stitch_motion)
-from app.modules.vision.events import _box_cy, observe_scene
-from app.modules.vision.params import SCENE_METHOD, STITCH_BOUNDARIES, STITCH_METHOD, load_bundle
+from app.modules.vision.events import _box_cy, _box_h, observe_scene
+from app.modules.vision.params import (SCENE_METHOD, SEATED_SIZE, SEATED_SIZE_METHOD, STITCH_BOUNDARIES, STITCH_METHOD,
+                                      load_bundle)
 
 QUANTITIES = (("seated_face_cy_min", "face_height", "face_cy_median", "face_cy"),
               ("head_approach_ratio_min", "head_size", "head_ratio_median", "head_ratio_user"),
@@ -178,14 +189,67 @@ def calibrate(recordings: list, window_s: float, segment_s: float, approach_rati
                 medians.append(statistics.median(per))
         out[field] = {"windows": summary(values), "frames": summary([]), "recordings": summary(medians),
                       "recordings_with_windows": used, "windows_dropped": 0}
+    out.update(seated_size(recordings, window_s, segment_s, min_share, head_approach))
     out["approach_used"], out["head_approach_used"] = approach, head_approach
     return out
+
+
+def within_slope(recordings: list) -> tuple:
+    """(slope, rows) of the main user's head-box centre on ln(box height) inside the recordings: every row with a box,
+    each recording's rows centred on that recording's means, one least-squares slope over all (None below two rows or
+    without spread)."""
+    sxx = sxy = 0.0
+    n = 0
+    for rows in recordings:
+        pts = [(math.log(h), cy) for cy, h in ((_box_cy(r.get("primary_box")), _box_h(r.get("primary_box")))
+                                               for r in rows) if cy is not None and h is not None]
+        if len(pts) < 2:
+            continue
+        mx, my = statistics.fmean(p[0] for p in pts), statistics.fmean(p[1] for p in pts)
+        sxx += sum((x - mx) ** 2 for x, _ in pts)
+        sxy += sum((x - mx) * (y - my) for x, y in pts)
+        n += len(pts)
+    return (sxy / sxx if sxx else None), n
+
+
+def seated_size(recordings: list, window_s: float, segment_s: float, min_share: float | None = None,
+                head_approach: float | None = None) -> dict:
+    """{"seated_head_size_k": result, "seated_head_adj_min": result} (module docstring), each result with "windows"
+    (summary; for k: n windows, value k), "recordings_with_windows", "windows_dropped", "slope" and "slope_rows"."""
+    pairs, used, dropped = [], 0, 0
+    for rows in recordings:
+        times = [float(r["t_s"]) for r in rows]
+        got = False
+        for t in window_ends(rows, segment_s):
+            part = rows[bisect.bisect_left(times, t - window_s):bisect.bisect_right(times, t)]
+            cues = observe_scene(part, (t - window_s, t), None, head_approach)
+            for e in cues.of("head_settled"):
+                if min_share is not None and e["obs"]["rows"] < min_share * cues.frames:
+                    dropped += 1
+                else:
+                    pairs.append((e["obs"]["head_cy_median"], e["obs"]["log_h_median"]))
+                    got = True
+        used += got
+    slope, slope_rows = within_slope(recordings)
+    sd_cy = statistics.stdev(p[0] for p in pairs) if len(pairs) >= 2 else None
+    sd_h = statistics.stdev(p[1] for p in pairs) if len(pairs) >= 2 else None
+    k = None
+    if slope is not None and sd_cy and sd_h:
+        k = sd_cy / sd_h if slope > 0 else 0.0
+    scores = [] if k is None else [cy - k * lh for cy, lh in pairs]
+    common = {"recordings_with_windows": used, "windows_dropped": dropped, "slope": slope, "slope_rows": slope_rows,
+              "frames": summary([]), "recordings": summary([])}
+    return {"seated_head_size_k": {"windows": {"n": len(pairs), "mean": None, "sd": sd_cy if k is not None else None,
+                                               "value": k}, **common},
+            "seated_head_adj_min": {"windows": summary(scores), **common}}
 
 
 def no_value_reason(field: str, r: dict) -> str | None:
     """Why no value is written for this field's result r (None: the value is written)."""
     if r["recordings_with_windows"] < 2:
         return f"windows from {r['recordings_with_windows']} recording(s)"
+    if field in SEATED_SIZE and r["windows"]["value"] is None:
+        return "no slope or no spread in the settled window medians"
     if not r["windows"]["sd"]:
         return "the window medians do not vary"     # mean + 2 SD would be the baseline itself
     if field in ("approach_ratio_min", "head_approach_ratio_min") and r["windows"]["value"] <= 1:
@@ -204,7 +268,10 @@ def snippet(result: dict, window_s: float, segment_s: float, note: str) -> dict:
         w = r["windows"]
         if no_value_reason(field, r) is not None:
             continue
-        if field in STITCH_BOUNDARIES:
+        if field == "seated_head_size_k":
+            text = (f"보정값(tools/calibrate_scene.py): {SEATED_SIZE_METHOD}. 녹화 안 기울기 {r['slope']:.4f}(줄 "
+                    f"{r['slope_rows']}개), 창 {w['n']}개(녹화 {r['recordings_with_windows']}개)")
+        elif field in STITCH_BOUNDARIES:
             text = (f"보정값(tools/calibrate_scene.py): {STITCH_METHOD}. 상자 짝 {w['n']}개(녹화 "
                     f"{r['recordings_with_windows']}개), 평균 {w['mean']:.4f} · SD {w['sd']:.4f}")
         else:
@@ -249,8 +316,12 @@ def main(argv=None) -> int:
             s = r[unit]
             fmt = (lambda v: "-" if v is None else f"{v:.4f}")
             label = "box pairs" if field in STITCH_BOUNDARIES and unit == "windows" else unit
+            if field in SEATED_SIZE and unit != "windows":
+                continue
             print(f"{field:20s} {label:10s} n {s['n']:6d}  mean {fmt(s['mean'])}  sd {fmt(s['sd'])}  "
-                  f"mean+2SD {fmt(s['value'])}")
+                  f"{'value' if field == 'seated_head_size_k' else 'mean+2SD'} {fmt(s['value'])}")
+        if field == "seated_head_size_k":
+            print(f"{field:20s} slope inside recordings {fmt(r['slope'])} over {r['slope_rows']} box rows")
     print("no minimum count is applied: judge whether n is enough. Calibration recordings must not be evaluation takes.")
     snip = snippet(result, window_s, segment_s, a.note)
     if a.out:
