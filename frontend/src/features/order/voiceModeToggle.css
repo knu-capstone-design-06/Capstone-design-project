@@ -47,6 +47,8 @@
   .kiosk .voice-entry { align-self: flex-end; }
   .kiosk .voice-mode-control { margin: 0 calc(-1 * var(--in)); padding: var(--in); }
   .kiosk .voice-answers { grid-template-columns: minmax(0, 1fr); }
+  .kiosk .voice-state { flex-wrap: wrap; }
+  .kiosk .voice-ai-note { white-space: normal; }
 }
 
 /* 듣는 동안(마이크가 열려 있을 때)만 화면 네 가장자리를 따라 돕는 색(--ui-ring)의 옅은 빛이 섭니다. 깊이는 화면 여백(48 px)이라 내용이
@@ -55,4 +57,4 @@
 .kiosk[data-listening='on']::after { content: ''; position: fixed; inset: 0; z-index: 21; pointer-events: none;
   box-shadow: inset 0 0 var(--ambient-depth) var(--ui-ring); animation: ambient-breathe var(--pulse-duration) var(--pulse-ease) infinite; }
 @media (prefers-reduced-motion: reduce) { .kiosk[data-listening='on']::after { animation: none; } }
-.kiosk .voice-ai-note { margin: 0; font-size: var(--fs-s); color: var(--ui-ink); opacity: 0.8; }
+.kiosk .voice-ai-note { margin-left: auto; font-size: var(--fs-s); color: inherit; white-space: nowrap; }

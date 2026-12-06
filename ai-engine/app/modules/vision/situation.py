@@ -26,21 +26,28 @@ Output for one window (sem section 4: dec section 3's output line plus quality, 
   tags          the six scene tags (SCENE_TAGS, 2026-11-22), each judged on its own and never competing with name:
                 seated_height (1-2; window median of the main user's face_cy > seated_face_cy_min; where the face
                 cannot tell (unknown), with the head detector, of the main user's head-box centre >
-                seated_head_cy_min), face_approach
+                seated_head_cy_min, or with seated_head_size_k and seated_head_adj_min the settled user's
+                head-box centre given its size), face_approach
                 (2-1; window median of iod_ratio_user > approach_ratio_min, not counted when the head is pitched
                 down beyond head_down_pitch_min), user_changed (2-2; a new main-user
                 track starts in the window, not the same user found again or stitched back), none_seen (the absence node; no face, body, head box or aid-detector
                 person box on any row),
                 aid_use (1-1; window median of aid_any_score of the main user's person box > aid_use_min; only
-                when the walking-aid detector ran), phone_use (3-2's phone path: the phone at the main user's head in
-                min_events of the window's segment_s segments, or at the main user (head or hand) in min_events
+                when the walking-aid detector ran; with aid_rule head_centre, the kiosk-view detector files,
+                window median of aid_head_score, the aid-class box that holds the centre of the main user's head
+                box, > aid_head_min, which has no value yet; with head_centre_carry the same median, the rows
+                without the head box carrying that box's follow-up, columns.AidCarry),
+                phone_use (3-2's phone path: the phone at the main user's head in min_events of the window's segment_s
+                segments, or at the main user (head or hand) in min_events
                 segments with the main user not facing the screen in the window's last segment; no touch, body
                 still; only with the phone detector).
                 status True | False | "unknown"; unknown_reason a code exactly when "unknown" (no_frames,
-                no_value_for_camera, no_value, no_main_user_face, no_main_user_box, face_near, head_near, no_reference,
+                no_value_for_camera, no_value, no_main_user_face, no_main_user_box, face_near, head_near, head_not_settled,
+                no_reference,
                 too_few_rows (the rows
                 behind a median are fewer than face_visible_min of the window), reacquired_same_place,
-                column:primary_track, column:head_count, column:aid_owner, no_anchor, no_user_box, column:phone_owner,
+                column:primary_track, column:head_count, column:aid_owner, no_anchor, no_user_box,
+                column:aid_head_score, no_value_for_model, column:phone_owner,
                 no_segments, phone_owner_unknown, gaze_unknown, column:tap_count, body_position_missing); evidence points into the
                 window's scene events (events.observe_scene). The five scene-tag boundaries are
                 params.SCENE_BOUNDARIES (bundle values; None = that part is not judged: approach_ratio_min None ->
@@ -76,8 +83,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .events import (Cues, PilotParams, SceneCues, is_number, is_ratio, new_user, observe_scene, observe_window,
-                     user_change)
+from .events import (AID_HEAD_RULES, AID_RULES, OWNER_BOX, Cues, PilotParams, SceneCues, is_number, is_ratio,
+                     new_user, observe_scene, observe_window, user_change)
 
 SOURCE = "rules_v1"
 UNKNOWN, NONE = "unknown", "none"
@@ -235,16 +242,37 @@ def _enough(sc: SceneCues, rows: int, min_share: float | None) -> bool:
 
 
 def seated_height(sc: SceneCues, seated_face_cy_min: float | None, min_share: float | None = None,
-                  seated_head_cy_min: float | None = None) -> tuple:
+                  seated_head_cy_min: float | None = None, seated_head_size_k: float | None = None,
+                  seated_head_adj_min: float | None = None) -> tuple:
     """(status, events, unknown reason): the median face_cy of the main user's face rows (face_height) below the
     camera's boundary seated_face_cy_min (face_cy grows downward). No frames, no value for this camera, no main-user face
     row, every face row left out as near (face_near) or too few rows behind the median: unknown - and then, with the
     head detector and the camera's head value, the median vertical centre of the main user's head box (head_height)
     below seated_head_cy_min decides instead (a seated user whose face is not seen); no main-user box in the window
-    (no_main_user_box), every box row left out as grown by a lean (head_near) or too few box rows: unknown."""
+    (no_main_user_box), every box row left out as grown by a lean (head_near) or too few box rows: unknown.
+    The size-aware head path (both seated_head_size_k and seated_head_adj_min given; it then replaces the
+    seated_head_cy_min path) reads only the rows of a main user who has settled at the kiosk (head_settled; the walk-up
+    is left out) and compares head_cy_median - seated_head_size_k * log_h_median with seated_head_adj_min: the height
+    given the size. At a camera above the eye a seated head is lower and smaller (farther), a head that leans in lower
+    and larger, so k > 0 there forgives the lean and adds the seated user's smaller head; k = 0 (a camera where a larger
+    head does not sit lower) is the head height alone on the settled rows. No settled box row: unknown
+    (head_not_settled), or the reasons above when no box row is left at all."""
     status, events, reason = _seated_by_face(sc, seated_face_cy_min, min_share)
-    if status is not None or reason == "no_frames" or seated_head_cy_min is None or not sc.track_measured:
+    sized = seated_head_size_k is not None and seated_head_adj_min is not None
+    if (status is not None or reason == "no_frames" or not sc.track_measured
+            or (seated_head_cy_min is None and not sized)):
         return status, events, reason
+    if sized:
+        settled = sc.of("head_settled")
+        if not settled:
+            if sc.of("head_height"):
+                return None, [], "head_not_settled"
+            return None, [], "head_near" if sc.head_near_rows else "no_main_user_box"
+        (event,) = settled
+        if not _enough(sc, event["obs"]["rows"], min_share):
+            return None, settled, "too_few_rows"
+        score = event["obs"]["head_cy_median"] - seated_head_size_k * event["obs"]["log_h_median"]
+        return score > seated_head_adj_min, settled, None
     head = sc.of("head_height")
     if not head:
         return None, [], "head_near" if sc.head_near_rows else "no_main_user_box"
@@ -273,14 +301,15 @@ def face_approach(sc: SceneCues, approach_ratio_min: float | None, min_share: fl
                   head_down_pitch_min: float | None = None) -> tuple:
     """(status, events, unknown reason): the median iod_ratio_user of the window (face_size) above the boundary. No
     frames, no value, no main-user face row (the face is lost, as when it is closest) or no reference yet: unknown.
-    True asks no share of face rows: leaning in is what makes the landmarker lose the face, so a share would hide the
-    scene it should show. False does (min_share, as seated_height): a few face rows before the face is lost say
-    nothing about the rest of the window (too_few_rows). The head-down gate: a window whose face grew above the
-    boundary while its median head pitch (head_pitch, + = down) is above head_down_pitch_min (the camera's head-down
-    boundary), on a median of at least min_share of the window's frames (as the boundary was calibrated), is False:
-    bowing to a phone or the counter is not leaning in to read, and the window is judged (the company-video check of
-    the gate counted it so). The gate is read only when the face grew; a window whose face did not grow is decided by
-    its size alone."""
+    True and False ask the same share of the window's frames with a ratio (min_share, as seated_height): a few face
+    rows say nothing about the rest of the window (too_few_rows), also when they read large, as the first face rows
+    of a user turning back after looking away can. What this gives up: a lean so close that the landmarker loses the
+    face in most of the window's frames reads unknown (too_few_rows), not True. The head-down gate: a window whose
+    face grew above the boundary while its median head pitch (head_pitch, + = down) is above head_down_pitch_min (the
+    camera's head-down boundary), on a median of at least min_share of the window's frames (as the boundary was
+    calibrated), is False: bowing to a phone or the counter is not leaning in to read, and the window is judged (the
+    company-video check of the gate counted it so). The gate is read only when the face grew; a window whose face did
+    not grow is decided by its size alone."""
     if not sc.frames:
         return None, [], "no_frames"
     if approach_ratio_min is None:
@@ -289,13 +318,13 @@ def face_approach(sc: SceneCues, approach_ratio_min: float | None, min_share: fl
     if not size:
         return None, [], "no_reference" if sc.face_rows else "no_main_user_face"
     (event,) = size
+    if not _enough(sc, event["obs"]["rows"], min_share):
+        return None, size, "too_few_rows"
     if event["obs"]["iod_ratio_median"] > approach_ratio_min:
         pitch = [e for e in sc.of("head_pitch") if _enough(sc, e["obs"]["rows"], min_share)]
         if head_down_pitch_min is not None and any(e["obs"]["dpitch_median"] > head_down_pitch_min for e in pitch):
             return False, size + pitch, None
         return True, size, None
-    if not _enough(sc, event["obs"]["rows"], min_share):
-        return None, size, "too_few_rows"
     return False, size, None
 
 
@@ -332,10 +361,17 @@ def none_seen(sc: SceneCues) -> tuple:
     return bool(nothing), nothing, None
 
 
-def aid_use(sc: SceneCues, aid_use_min: float | None, min_share: float | None = None) -> tuple:
+def aid_use(sc: SceneCues, aid_use_min: float | None, min_share: float | None = None, aid_rule: str = OWNER_BOX,
+            aid_head_min: float | None = None) -> tuple:
     """(status, events, unknown reason): the median aid_any_score of the main user's person box (aid_score)
     above the boundary. The detector not run, no value, no anchor for the main user, no box around it or too few rows
-    behind the median: unknown."""
+    behind the median: unknown. aid_rule (params.aid_rule) head_centre or head_centre_carry reads the aid_head
+    columns instead (_aid_use_by_head, with aid_head_min; the two readings differ only in the rows' values, which the
+    chain writes); the default owner_box is the rule above."""
+    if aid_rule not in AID_RULES:
+        raise ValueError(f"aid_rule must be one of {AID_RULES}, got {aid_rule!r}")
+    if aid_rule in AID_HEAD_RULES:
+        return _aid_use_by_head(sc, aid_head_min, min_share)
     if not sc.frames:
         return None, [], "no_frames"
     if not sc.aid_measured:
@@ -349,6 +385,29 @@ def aid_use(sc: SceneCues, aid_use_min: float | None, min_share: float | None = 
     if not _enough(sc, event["obs"]["rows"], min_share):
         return None, scores, "too_few_rows"
     return event["obs"]["aid_any_median"] > aid_use_min, scores, None
+
+
+def _aid_use_by_head(sc: SceneCues, aid_head_min: float | None, min_share: float | None) -> tuple:
+    """aid_use under the head_centre reading (the kiosk-view detector files): the median aid_head_score of the
+    window's rows with the main user's head box (aid_head; its aid_class names the class behind the median) above
+    aid_head_min. The same window logic as the rule above. Unknown: no frames, the column missing (the detector not
+    run, or run with the owner_box reading: column:aid_head_score), no cut for this model (no_value_for_model), no
+    main-user head box on any row from the window's newest user on (no_main_user_box), too few rows behind the median
+    (too_few_rows). A head box with no aid-class box around its centre counts as 0.0, not as missing. Under
+    head_centre_carry a carried row is a value too, so a window can be judged on rows without the head box."""
+    if not sc.frames:
+        return None, [], "no_frames"
+    if not sc.aid_head_measured:
+        return None, [], "column:aid_head_score"
+    if aid_head_min is None:
+        return None, [], "no_value_for_model"
+    scores = sc.of("aid_head")
+    if not scores:
+        return None, [], "no_main_user_box"
+    (event,) = scores
+    if not _enough(sc, event["obs"]["rows"], min_share):
+        return None, scores, "too_few_rows"
+    return event["obs"]["aid_head_median"] > aid_head_min, scores, None
 
 
 def _any(*conditions):
@@ -405,18 +464,21 @@ def phone_use(sc: SceneCues, c: Cues | None, min_events: int | None, away: bool 
 
 
 def scene_tags(sc: SceneCues, *, seated_face_cy_min: float | None = None, seated_head_cy_min: float | None = None,
-               head_down_pitch_min: float | None = None,
+               head_down_pitch_min: float | None = None, seated_head_size_k: float | None = None,
+               seated_head_adj_min: float | None = None,
                approach_ratio_min: float | None = None, aid_use_min: float | None = None,
                min_share: float | None = None, cues: Cues | None = None, min_events: int | None = None,
-               away: bool | None = None) -> list:
+               away: bool | None = None, aid_rule: str = OWNER_BOX, aid_head_min: float | None = None) -> list:
     """The `tags` list of one window, in SCENE_TAGS order. min_share = the share of the window's frames a median must
     stand on (assess passes params.face_visible_min); cues / min_events / away = the window's Cues, params.min_events
     and whether the main user is not facing the screen at the segment end (chain.away_from_screen; None = cannot
-    tell) for phone_use."""
-    verdicts = {"seated_height": seated_height(sc, seated_face_cy_min, min_share, seated_head_cy_min),
+    tell) for phone_use; aid_rule / aid_head_min = the aid detector's reading and its head_centre cut (aid_use)."""
+    verdicts = {"seated_height": seated_height(sc, seated_face_cy_min, min_share, seated_head_cy_min,
+                                               seated_head_size_k, seated_head_adj_min),
                 "face_approach": face_approach(sc, approach_ratio_min, min_share, head_down_pitch_min),
                 "user_changed": user_changed(sc), "none_seen": none_seen(sc),
-                "aid_use": aid_use(sc, aid_use_min, min_share), "phone_use": phone_use(sc, cues, min_events, away)}
+                "aid_use": aid_use(sc, aid_use_min, min_share, aid_rule, aid_head_min),
+                "phone_use": phone_use(sc, cues, min_events, away)}
     return [{"name": name, "display_text": SCENE_DISPLAY_TEXT[name],
              "status": UNKNOWN if status is None else status, "evidence": _evidence(events),
              "unknown_reason": reason}
@@ -465,7 +527,8 @@ def assess(rows: list, t_end: float, params: PilotParams, *, landmarker_num_face
            approach_ratio_min: float | None = None, aid_use_min: float | None = None,
            seated_head_cy_min: float | None = None, head_down_pitch_min: float | None = None,
            head_approach_ratio_min: float | None = None, segment_s: float | None = None,
-           away: bool | None = None) -> tuple:
+           away: bool | None = None, aid_rule: str = OWNER_BOX, aid_head_min: float | None = None,
+           seated_head_size_k: float | None = None, seated_head_adj_min: float | None = None) -> tuple:
     """(output, events) for the window [t_end - window_s, t_end] of the observation rows (features.COLUMNS plus the
     optional columns of events.py). Events come from all rows up to t_end and are kept when their time (end) lies in
     the window; the evidence ids point into the returned events. The output passes check_output, or this raises
@@ -476,9 +539,12 @@ def assess(rows: list, t_end: float, params: PilotParams, *, landmarker_num_face
     seated_face_cy_min, approach_ratio_min, aid_use_min, seated_head_cy_min = the scene-tag boundaries of the bundle
     (params.SCENE_BOUNDARIES, AID_BOUNDARIES; None = no value: the tag says unknown, and for seated_head_cy_min the
     face decides alone); head_down_pitch_min, head_approach_ratio_min = the gates of face_approach and of the head-box
-    path (None = not applied). segment_s = the runners' segment (phone_use counts the phone per segment; None = no
+    path (None = not applied); seated_head_size_k, seated_head_adj_min = seated_height's size-aware head path
+    (params.SEATED_SIZE; both None = off). segment_s = the runners' segment (phone_use counts the phone per segment; None = no
     segments); away = the main user not facing the screen at the segment end (chain.away_from_screen; None =
-    cannot tell), read by phone_use's hand path only. The scene tags' evidence points into their own events (output['tags'], not in
+    cannot tell), read by phone_use's hand path only. aid_rule / aid_head_min = the aid detector's reading
+    (params.aid_rule; default owner_box, the rule with aid_use_min) and the cut of its head_centre reading (None = no
+    value: aid_use unknown). The scene tags' evidence points into their own events (output['tags'], not in
     the returned events); the other keys of the output do not depend on them."""
     window = (t_end - params.window_s, t_end)
     cues = observe_window(rows, window, params, landmarker_num_faces=landmarker_num_faces, baseline_s=baseline_s)
@@ -498,10 +564,11 @@ def assess(rows: list, t_end: float, params: PilotParams, *, landmarker_num_face
         "alternatives": [_entry(n, verdicts[n], params) for n in alternatives],
         "source": SOURCE,
         "tags": scene_tags(scene, seated_face_cy_min=seated_face_cy_min, seated_head_cy_min=seated_head_cy_min,
-                           head_down_pitch_min=head_down_pitch_min,
+                           head_down_pitch_min=head_down_pitch_min, seated_head_size_k=seated_head_size_k,
+                           seated_head_adj_min=seated_head_adj_min,
                            approach_ratio_min=approach_ratio_min,
                            aid_use_min=aid_use_min, min_share=params.face_visible_min, cues=cues,
-                           min_events=params.min_events, away=away),
+                           min_events=params.min_events, away=away, aid_rule=aid_rule, aid_head_min=aid_head_min),
     }
     problems = check_output(out, cues.events, params, scene_events=scene.events)
     if problems:

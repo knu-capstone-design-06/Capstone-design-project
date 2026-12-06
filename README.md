@@ -129,9 +129,9 @@ flowchart TD
 | Supabase | PostgreSQL: 세션 · 주문 · 결정 기록 저장(첫 마이그레이션 적용, 서비스 연결 전) |
 | Docker Compose | 시연 · 개발: frontend · backend · ai-engine 세 서비스를 한 PC에서 함께 실행 |
 
-목표 구조에서는 터치 로그와 비전 창 출력으로 Jev가 판단한 뒤 backend가 접근성 기능을 골라 적용 조건을 확인하고 프론트엔드에 전달합니다. 비전 쪽은 비전 값을 제공하고, 비전 값을 넣었을 때 Jev confidence가 적절히 나오는지 확인하며 전체 파이프라인을 시험하고 안정화합니다. 판단 층을 backend에 두는 배치는 2026-11-04에 정했고(`docs/Jev-Integration.md`), 판단 층 뼈대와 그림자 Jev 단계는 PR #77로 병합됐습니다. 지금은 `/features` 창마다 규칙표 v0를 돌려 세션 상태를 갱신하고 Jev 답은 기록만 남깁니다. 화면이 받는 지원은 기본이 `preset: none`이고, backend의 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 판단을 보냅니다(`backend/README.md`). 현재 계약(`contract/backend-ai.openapi.yaml` 0.2.0, `contract/frontend-backend.openapi.yaml` 0.6.0)에서 backend는 ai-engine `/v1/analyze`에서 불편 상태 점수(`states`)를 받고, 지원 방식은 터치 통계와 짝 지은 AI 엔진 창으로 판단합니다. 음성 명령에 따른 주문 변경도 backend가 검증합니다. 프론트엔드는 묻기에 손님이 한 답을 `/support-reactions`로 보내고(#107), 시연 스위치를 켠 backend는 그 답을 다음 판단에 반영합니다.
+목표 구조에서는 터치 로그와 비전 창 출력으로 Jev가 판단한 뒤 backend가 접근성 기능을 골라 적용 조건을 확인하고 프론트엔드에 전달합니다. 비전 쪽은 비전 값을 제공하고, 비전 값을 넣었을 때 Jev confidence가 적절히 나오는지 확인하며 전체 파이프라인을 시험하고 안정화합니다. 판단 층을 backend에 두는 배치는 2026-11-04에 정했고(`docs/Jev-Integration.md`), 판단 층 뼈대와 그림자 Jev 단계는 PR #77로 병합됐습니다. 지금은 `/features` 창마다 규칙표(`rule_table_v3`)를 돌려 세션 상태를 갱신하고 Jev 답은 기록만 남깁니다. 화면이 받는 지원은 기본이 `preset: none`이고, backend의 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 판단을 보냅니다(`backend/README.md`). 현재 계약(`contract/backend-ai.openapi.yaml` 0.2.0, `contract/frontend-backend.openapi.yaml` 0.6.0)에서 backend는 ai-engine `/v1/analyze`에서 불편 상태 점수(`states`)를 받고, 지원 방식은 터치 통계와 짝 지은 AI 엔진 창으로 판단합니다. 음성 명령에 따른 주문 변경도 backend가 검증합니다. 프론트엔드는 묻기에 손님이 한 답을 `/support-reactions`로 보내고(#107), 시연 스위치를 켠 backend는 그 답을 다음 판단에 반영합니다.
 
-실행 위치는 설계안입니다(비전 담당, 2026-10-15; 승용 2026-10-08 "키오스크에서 관측값 계산해서 서버에는 값만 전송"). 비전 값(상황 태그 · 관측 요약)은 ai-engine이 backend로 직접 보내고, 상황 해석에 쓰는 터치 통계는 주문 화면이 같은 키오스크 PC의 ai-engine에 보냅니다(팀 논문 그림 1; 프론트엔드가 비전 값을 `/features` 요청에 싣는 안과 `/v1/analyze` 응답을 확장하는 안은 택하지 않음). 실제 키오스크 PC 브라우저에서 로컬 연결(Local Network Access · CORS)은 아직 검증하지 않았습니다. 터치 통계가 오지 않으면 ai-engine은 '터치 없음'이 필요한 태그를 '모름'으로 남깁니다. 호출 경로와 기존 특징 전송 골격은 계약 그대로입니다: 프론트엔드가 서버로 보내는 요청은 backend로만 가고(frontend-backend 0.6.0; 같은 PC의 ai-engine에 터치 통계를 보내는 것만 예외, AGENTS.md 4장), backend ↔ ai-engine은 backend-ai 0.2.0입니다. 비전 창 출력(상황 태그 · 근거 · '모름' 이유)의 형식은 `contract/ai-backend.openapi.json`, 주문 화면이 ai-engine에 보내는 터치 창의 형식은 `contract/frontend-ai.openapi.json`에 있고, 사용자 반응은 frontend-backend 0.6.0의 `/support-reactions`에 있습니다(#107). Jev 질문과 확률 필드는 아직 계약에 없습니다. 목표 구조에서는 Jev 질문과 지원 결정을 backend에서 만들며, 규칙표 v0를 어느 범위까지 남길지는 별도로 정합니다. backend는 소형 서버(또는 매장 PC)에서 돌고, 시연은 PC 한 대에서 세 서비스를 Docker Compose로 띄웁니다. 운영 배치는 아직 정하지 않았습니다. 이 README의 키오스크 PC 배치안과 [`infra/deployment-architecture.md`](infra/deployment-architecture.md)의 EC2 동거안(ai-engine을 backend와 같은 EC2에 두는 이전 안) 가운데 어느 쪽도 실기기에서 검증하지 않았고, backend와 ai-engine이 다른 기기에 있을 때의 통신 경로(주소 · 인증 · 보안)도 정하지 않았습니다. 현재 Compose 설정(`AI_ENGINE_URL=http://ai-engine:8001`)은 두 서비스가 같은 Docker 네트워크에 있을 때만 동작합니다. 배치와 경로는 다음 팀 회의 안건으로 올립니다.
+실행 위치는 설계안입니다(비전 담당, 2026-10-15; 승용 2026-10-08 "키오스크에서 관측값 계산해서 서버에는 값만 전송"). 비전 값(상황 태그 · 관측 요약)은 ai-engine이 backend로 직접 보내고, 상황 해석에 쓰는 터치 통계는 주문 화면이 같은 키오스크 PC의 ai-engine에 보냅니다(팀 논문 그림 1; 프론트엔드가 비전 값을 `/features` 요청에 싣는 안과 `/v1/analyze` 응답을 확장하는 안은 택하지 않음). 실제 키오스크 PC 브라우저에서 로컬 연결(Local Network Access · CORS)은 아직 검증하지 않았습니다. 터치 통계가 오지 않으면 ai-engine은 '터치 없음'이 필요한 태그를 '모름'으로 남깁니다. 호출 경로와 기존 특징 전송 골격은 계약 그대로입니다: 프론트엔드가 서버로 보내는 요청은 backend로만 가고(frontend-backend 0.6.0; 같은 PC의 ai-engine에 터치 통계를 보내는 것만 예외, AGENTS.md 4장), backend ↔ ai-engine은 backend-ai 0.2.0입니다. 비전 창 출력(상황 태그 · 근거 · '모름' 이유)의 형식은 `contract/ai-backend.openapi.json`, 주문 화면이 ai-engine에 보내는 터치 창의 형식은 `contract/frontend-ai.openapi.json`에 있고, 사용자 반응은 frontend-backend 0.6.0의 `/support-reactions`에 있습니다(#107). Jev 질문과 확률 필드는 아직 계약에 없습니다. 목표 구조에서는 Jev 질문과 지원 결정을 backend에서 만들며, 규칙표를 어느 범위까지 남길지는 별도로 정합니다. backend는 소형 서버(또는 매장 PC)에서 돌고, 시연은 PC 한 대에서 세 서비스를 Docker Compose로 띄웁니다. 운영 배치는 아직 정하지 않았습니다. 이 README의 키오스크 PC 배치안과 [`infra/deployment-architecture.md`](infra/deployment-architecture.md)의 EC2 동거안(ai-engine을 backend와 같은 EC2에 두는 이전 안) 가운데 어느 쪽도 실기기에서 검증하지 않았고, backend와 ai-engine이 다른 기기에 있을 때의 통신 경로(주소 · 인증 · 보안)도 정하지 않았습니다. 현재 Compose 설정(`AI_ENGINE_URL=http://ai-engine:8001`)은 두 서비스가 같은 Docker 네트워크에 있을 때만 동작합니다. 배치와 경로는 다음 팀 회의 안건으로 올립니다.
 
 터치 통계의 계산 위치는 아직 팀 검토 항목입니다. 이 README는 프론트엔드 계산으로 적고, `contract/frontend-backend.openapi.yaml`의 `TouchFeatures`도 프론트엔드 계산입니다(`docs/Touch-Log-Review.md` 5장 T12). 비전 학습 코드의 최종 저장 위치는 팀에서 별도로 정합니다.
 
@@ -139,7 +139,7 @@ flowchart TD
 
 ### 자동 지원
 
-아래 흐름은 목표 구성입니다. backend 판단 층은 PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남깁니다. 3~4단계의 비전 창 출력 전달은 #107·#109로 구현했고 시험 기기 확인 전입니다. 5~7단계에서 화면이 받는 지원은 기본이 `preset: none`이고, backend의 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 판단을 받습니다(위 '시스템 아키텍처').
+아래 흐름은 목표 구성입니다. backend 판단 층은 PR #77로 병합돼 창마다 규칙표(`rule_table_v3`)를 돌리고 Jev 답은 기록만 남깁니다. 3~4단계의 비전 창 출력 전달은 #107·#109로 구현했고 시험 기기 확인 전입니다. 5~7단계에서 화면이 받는 지원은 기본이 `preset: none`이고, backend의 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 판단을 받습니다(위 '시스템 아키텍처').
 
 1. 프론트엔드가 터치 · 화면 이동 · 실행 결과를 기록합니다.
 2. 키오스크 PC의 ai-engine ① 비전 관측 층이 카메라 영상에서 얼굴 · 고개 방향 · 거리 · 주변 사람 · 보조기구 관측값을 뽑습니다. 영상은 PC 밖으로 나가지 않습니다.
@@ -200,7 +200,7 @@ Chrome 음성 인식 → 텍스트·후보·신뢰도
 
 ### Jev
 
-Jev에는 상황 태그와 근거, 터치 통계, 현재 화면과 UI 설정, 이전 지원과 사용자 반응, 허용된 선택지를 전달하고 선택지별 확률을 받습니다. Jev 질문은 backend 판단 층이 만들고 backend 어댑터가 호출합니다(PR #77). 지금 판단 층은 `/features` 창마다 규칙표 v0를 돌려 세션 상태를 갱신하고, Jev 키와 단계가 설정되면 백그라운드에서 Jev에 물어 기록만 남기는 그림자 모드입니다. 화면이 받는 지원은 기본이 자리 표시(`decided_by: rule_placeholder`, `preset: none`)이고, 시연 스위치 `DECISION_SEND_SUPPORT`를 켜면 규칙표의 판단입니다(`backend/README.md`). AI 엔진이 `/vision-windows`로 보낸 창의 `situation`과 `gaze`는 규칙표 입력과 Jev 질문의 `state`(`situation` · `vision`)에 들어갑니다(#107, `jev_questions.py`; 보내는 쪽은 #109). 횟수 · 비율 · 시간 계산과 필수 적용 조건은 코드로 처리합니다. Jev의 판단 적합성은 프로젝트 실험(ablation)으로 검증합니다.
+Jev에는 상황 태그와 근거, 터치 통계, 현재 화면과 UI 설정, 이전 지원과 사용자 반응, 허용된 선택지를 전달하고 선택지별 확률을 받습니다. Jev 질문은 backend 판단 층이 만들고 backend 어댑터가 호출합니다(PR #77). 지금 판단 층은 `/features` 창마다 규칙표(`rule_table_v3`)를 돌려 세션 상태를 갱신하고, Jev 키와 단계가 설정되면 백그라운드에서 Jev에 물어 기록만 남기는 그림자 모드입니다. 화면이 받는 지원은 기본이 자리 표시(`decided_by: rule_placeholder`, `preset: none`)이고, 시연 스위치 `DECISION_SEND_SUPPORT`를 켜면 규칙표의 판단입니다(`backend/README.md`). AI 엔진이 `/vision-windows`로 보낸 창의 `situation`과 `gaze`는 규칙표 입력과 Jev 질문의 `state`(`situation` · `vision`)에 들어갑니다(#107, `jev_questions.py`; 보내는 쪽은 #109). 횟수 · 비율 · 시간 계산과 필수 적용 조건은 코드로 처리합니다. Jev의 판단 적합성은 프로젝트 실험(ablation)으로 검증합니다.
 
 ## 기술 스택
 
@@ -218,7 +218,7 @@ Jev에는 상황 태그와 근거, 터치 통계, 현재 화면과 UI 설정, �
 | STT | Chrome 내장 인식(Web Speech API) | 독립 모듈 구현(PR #42, `frontend/src/features/voice/`), 메뉴 화면 연결(PR #53), 2026-11-16 개발 PC에서 실제 마이크·OpenAI 연동 1건 검증, 시험 기기 검증 대기. 수행계획서의 OpenAI Whisper는 쓰지 않으며 예비 경로도 뺌(PR #36, 멘토·팀 공유 전) |
 | 음성 의도 해석 | OpenAI Chat Completions(구조화 출력) | backend가 호출. 모델은 `OPENAI_MODEL`(기본 `gpt-4o-mini`). 2026-11-16 개발 PC에서 실제 OpenAI 해석 1건(HTTP 200·`cart_updated`) 확인, 시험 기기 재검증 대기 |
 | TTS | OpenAI 음성 합성(`gpt-4o-mini-tts`, backend가 호출)과 브라우저 내장 음성 합성 | 음성 모드에서 키오스크가 읽는 안내는 backend의 `VOICE_SPEECH_ENABLED=true`(기본 꺼짐)와 `OPENAI_API_KEY`가 있으면 서버 음성(`POST .../voice/speech`)으로 읽고, 꺼져 있거나 실패하면 브라우저 음성으로 읽음(PR #116). 수동 화면 읽기는 브라우저 음성(2026-10-25 로컬 구현), 서버 응답 자동 읽기·재청취는 PR #79로 연결. 시험 기기의 한국어 음성·스피커 검증 대기 |
-| 판단 층 | backend 판단 층(Jev 호출, 접근성 기능 선택) | backend에 둠(2026-11-04 결정). PR #77로 병합돼 창마다 규칙표 v0를 돌리고 Jev 답은 기록만 남김(그림자 모드). 서버 지원 응답은 기본이 자리 표시(`decided_by: rule_placeholder`, `preset: none`)이고, 시연 스위치 `DECISION_SEND_SUPPORT`를 켜면 규칙표의 판단(#107). 규칙표만 쓴 조건과 Jev 단계를 더한 조건은 `JEV_STAGES`로 바꿔 ablation으로 비교. Jev 실패 시 규칙표 v0를 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정함 |
+| 판단 층 | backend 판단 층(Jev 호출, 접근성 기능 선택) | backend에 둠(2026-11-04 결정). PR #77로 병합돼 창마다 규칙표(`rule_table_v3`)를 돌리고 Jev 답은 기록만 남김(그림자 모드). 서버 지원 응답은 기본이 자리 표시(`decided_by: rule_placeholder`, `preset: none`)이고, 시연 스위치 `DECISION_SEND_SUPPORT`를 켜면 규칙표의 판단(#107). 규칙표만 쓴 조건과 Jev 단계를 더한 조건은 `JEV_STAGES`로 바꿔 ablation으로 비교. Jev 실패 시 규칙표 v0를 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정함 |
 | 실시간 전달 | SSE 또는 WebSocket | 지원 제안·상태 전달. `docs/Voice-MCP-Implementation.md` 3.4는 SSE를 제안(팀 검토 전) |
 | 컨테이너 | Docker, Docker Compose | 시연 · 개발: 세 서비스를 한 PC에서 함께 실행 |
 | 배포 | AWS EC2, AWS Amplify | 제안 구성 |
@@ -451,7 +451,7 @@ Compose의 frontend는 Nginx의 `/backend/` 프록시로 backend를 호출합니
 
 - Jev: 외부 판단 API(https://docs.typesafe.ai). 백엔드가 호출하며, 연동 전에는 응답의 `decided_by`가 `rule_placeholder`입니다.
 - ai-engine: 키오스크 PC에서 비전 관측값과 상황 태그를 만드는 AI 엔진(목표 구조). 현재 계약(backend-ai 0.2.0)의 `/v1/analyze`는 불편 상태 점수를 돌려줍니다. GPU 서버에서 학습하고 CPU 추론용으로 경량화 · 변환한 모델(ONNX)을 탑재합니다.
-- 판단 층: backend의 `app/modules/decision/`(2026-11-04 결정, PR #77로 병합). 지금은 `/features` 창마다 규칙표 v0를 돌려 세션 상태를 갱신하고 Jev 답은 기록만 남기는 그림자 모드입니다. 목표 구조에서는 터치 로그·비전 창 출력·현재 화면·반응 이력으로 Jev 판단을 요청하고 접근성 기능을 고릅니다. 상황 태그에 들어가는 터치 조건은 ai-engine의 상황 해석이 판정합니다. 규칙표 v0만 쓴 판단은 논문의 rule-only baseline(실험 조건 A)으로 쓰고, Jev 실패 시 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정합니다.
+- 판단 층: backend의 `app/modules/decision/`(2026-11-04 결정, PR #77로 병합). 지금은 `/features` 창마다 규칙표(`rule_table_v3`)를 돌려 세션 상태를 갱신하고 Jev 답은 기록만 남기는 그림자 모드입니다. 목표 구조에서는 터치 로그·비전 창 출력·현재 화면·반응 이력으로 Jev 판단을 요청하고 접근성 기능을 고릅니다. 상황 태그에 들어가는 터치 조건은 ai-engine의 상황 해석이 판정합니다. 규칙표만 쓴 판단은 논문의 rule-only baseline(실험 조건 A)으로 쓰고, Jev 실패 시 fallback으로 쓰는 안은 비전 측 제안이며 회의에서 정합니다.
 - GPU 서버: 비전 모델의 학습 · 평가와 CPU 추론용 경량화 · 변환 전용 서버. 실행 경로에는 없습니다.
 - 상황 태그: 한 시간 창의 관측값이 가리키는 상황의 이름과 그 근거. 상황 태그만으로 지원을 적용하지 않고, 판단 층이 터치 통계와 현재 화면을 함께 보고 지원을 고릅니다.
 - G10: 전시 대상 키오스크 PC(32인치 1080×1920 세로 화면, 카메라 2대). 처리 시간은 아직 재지 않았습니다.
