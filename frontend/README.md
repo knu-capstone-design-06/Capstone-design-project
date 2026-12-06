@@ -4,7 +4,7 @@
 
 PR #70의 키오스크 화면·비모달 지원 안내 바, PR #71의 음성 주문 후 장바구니 재조회, PR #72의 터치 특징 전송, PR #79의 자동 응답 읽기를 반영합니다. 기존 화면에서는 2026-11-16 개발 PC의 실제 마이크·OpenAI·Supabase 주문 시나리오 1건을 검증했습니다([기록](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)). 개편 화면에 자동 읽기를 연결한 상태에서 실제 음성 서비스·시험 기기 재검증과 음성 UI 조작은 남아 있습니다. 담당 과업과 선행 조건은 [프론트 MVP 현황](../docs/Frontend-MVP-Status.md), 기능별 범위는 [주문 기능 기록](src/features/order/README.md)을 참고합니다.
 
-PR #70에서 상품 그림·쪽 넘김·장바구니/옵션/화면 도움 창을 반영했습니다. 주문 확정 버튼은 [주문하기], 완료 제목은 “주문이 끝났어요”로 표시하며, 연결되지 않은 직원 호출은 숨깁니다. 화면과 검증 범위는 [주문 화면 기록](../docs/screenshots/kiosk-redesign-2026-11-16/README.md)을 따릅니다. #72의 집계와 #70의 서버 제안은 같은 전송기를 사용합니다. API 모드의 기본 요청은 기존 통계 5개를 보내고, 공동 파일럿에서만 `VITE_TOUCH_INTERACTION_DRAFT=true`로 `touch.interaction`을 추가합니다. 서버는 확장 필드를 무시할 수 있으므로 HTTP 성공만으로 전달을 확인할 수 없습니다. [전송·제안 연결 정책](src/features/order/README.md#서버-ui-변경-제안-연결-2026-11-17)을 참고합니다.
+PR #70에서 상품 그림·쪽 넘김·장바구니/옵션/화면 도움 창을 반영했습니다. 주문 확정 버튼은 [주문하기], 완료 제목은 “주문이 끝났어요”로 표시합니다. [주문 화면 기록](../docs/screenshots/kiosk-redesign-2026-11-16/README.md)을 참고합니다.
 
 PR #79의 `fb192f2`에서 새 화면의 자동 읽기·중단·다시 듣기·재청취와 큰 글씨에서의 중단 버튼 접근을 확인했습니다. 프론트 단위 검사 158개·TTS/터치 연동 6개와 로컬 FastAPI 연결 흐름을 검증했으며, 인식·합성과 외부 AI 응답에는 모의 객체를 사용했습니다. `bff4b81`에서는 옵션·화면 도움·장바구니 창이 열리는 동안 읽기와 자동 재청취를 보류하는 동작을 확인했습니다. [새 화면 통합 검증](../docs/screenshots/tts-design-integration-2026-11-20/README.md)과 [모달 보류 검증](../docs/screenshots/tts-modal-review-2026-11-20/README.md)을 참고합니다. #87의 추가 정렬·개발 로그 버튼·샘플 주문번호 개선은 별도 Draft PR입니다.
 
@@ -14,7 +14,7 @@ PR #79의 `fb192f2`에서 새 화면의 자동 읽기·중단·다시 듣기·�
 | 주문 요청·오류 처리 | 처리 중 변경 차단, 버전 충돌 처리, 같은 키·본문의 수동 재시도, 완료 응답 검증 구현 |
 | 수동 접근성 | 큰 글씨(200%)·큰 버튼·간편 화면·단계별 안내·낮은 화면·고대비 구현. ‘화면 도움’ 창의 타일로 하나씩 켜고 끄며, 바꿔도 담은 메뉴와 다른 설정을 유지합니다. 낮은 화면에서는 위쪽 빈 곳 전체가 [화면 위로 올리기]입니다 |
 | 설정·세션 | 새 주문·새로고침은 새 서버 세션·빈 장바구니로 시작합니다. 첫 화면이 뜨면 수동 설정·화면 읽기·누름 소리도 초기화됩니다. `VITE_START_SCREEN=false`에서는 수동 화면 설정을 유지합니다. 서버 제안으로 켠 설정은 새 주문·새로고침에서 초기화됩니다 |
-| 로컬 터치 로그 | 원시 기록·현재 세션 요약·JSON 내보내기와 기존 파일럿 통계 5개의 기본 API 전송을 제공합니다. 확장 `touch.interaction`은 공동 파일럿 플래그를 켠 경우만 같은 요청에 포함하고 원시 기록은 보내지 않습니다 |
+| 로컬 터치 로그 | `window.kioskTouchLogDraft`에서 원시 기록·요약·JSON 내보내기를 제공합니다. API 모드는 약 1초 창의 기본 통계를 `/features`로 보내며, `VITE_TOUCH_INTERACTION_DRAFT=true`에서만 `touch.interaction`·`touch.scene_signals`를 함께 보냅니다 |
 | 음성 입력 | 메뉴 화면의 Chrome 인식·backend 요청·상태 조회와 문장·질문·결과·오류 표시를 제공합니다. `VOICE_EXECUTE_TOOLS=true`(기본 꺼짐)에서 backend가 `actions: [cart_updated]`를 보내면 장바구니를 다시 조회합니다(PR #71). 서버 안내는 자동으로 읽고, 끝까지 읽은 확인·추가 질문은 조건에 맞으면 400ms 후 다시 듣습니다(PR #79). 수동 화면 읽기는 별도 기능입니다 |
 | 자동 지원·비전 | 특징 응답의 큰 글씨·큰 버튼·간편 화면·단계별 안내를 주문 바 위 전용 공간의 비모달 안내 바로 제안하고 수락한 설정만 적용합니다. 제안 중에도 메뉴·분류·장바구니를 조작할 수 있습니다. 개발용 응답도 같은 경로를 사용합니다. 현재 서버는 `none`만 반환하며 실제 AI 제안 생성·비전 수집·지원 반응 전송은 후속 작업입니다 |
 
@@ -28,11 +28,11 @@ PR #79의 `fb192f2`에서 새 화면의 자동 읽기·중단·다시 듣기·�
 
 ## API 연결
 
-`src/shared/api/`는 기존 네 API(상태 확인·연결 확인·세션 생성·특징 전송)와 신규 상품·장바구니·모의 주문 6개 API의 타입·호출 함수를 제공합니다. `contract/frontend-backend.openapi.yaml` 0.4.0에서도 이 형식을 유지합니다. 호출 함수가 있다는 것이 서버 구현 완료를 의미하지는 않습니다. 프론트엔드의 서버 요청은 backend로만 보냅니다. 예외는 하나입니다. `VITE_AI_ENGINE_URL`을 주면 주문 화면이 터치 창을 같은 키오스크 PC의 AI 엔진(비전 실시간 실행기의 터치 입구)에도 한 방향으로 보내며, 그 답은 읽지 않습니다([AI 엔진 연결](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)).
+`src/shared/api/`는 상태 확인·연결 확인·세션 생성·특징 전송과 주문 API의 타입·호출 함수를 제공합니다. 계약은 [프론트와 백엔드 간 OpenAPI](../contract/frontend-backend.openapi.yaml)에 있습니다. 기본 요청은 backend로 전송합니다. `VITE_AI_ENGINE_URL`을 주면 주문 화면이 같은 키오스크 PC의 비전 실행기 `/touch-windows`에도 터치 통계를 보냅니다. 화면은 접수·오류 상태만 확인하고, 비전 창은 엔진이 backend로 직접 보냅니다. [AI 엔진 연결](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)을 참고합니다.
 
 ## 주문 API 명세 반영 상태
 
-OpenAPI 0.4.0에 상품 조회, 장바구니 조회·추가·수량 변경·삭제, 모의 주문 확정의 신규 6개 API를 팀 검토용 초안으로 추가했습니다. 요청·응답의 기준 형식은 [OpenAPI](../contract/frontend-backend.openapi.yaml), 설계 이유와 미정 정책은 [주문 API 검토 문서](../docs/Product-Cart-Order-API-Draft.md)를 확인합니다. 신규 operation의 `x-contract-status: draft`는 팀 검토 대기 상태입니다.
+상품 조회, 장바구니 조회·추가·수량 변경·삭제, 모의 주문 확정의 6개 API가 현재 [OpenAPI 0.6.0](../contract/frontend-backend.openapi.yaml)에 있습니다. `x-contract-status: draft`는 팀 검토용 상태를 뜻합니다. 설계 이유와 미정 정책은 [주문 API 검토 문서](../docs/Product-Cart-Order-API-Draft.md)에 있습니다.
 
 주문 operation의 `x-frontend-status: prepared`는 프론트 준비, `x-backend-status: implemented`는 초안 기준 서버 구현 완료를 뜻합니다. 기존 네 연결 API는 백엔드에 구현돼 있으며 상품·장바구니·모의 주문 6개 API는 PR #40에서 초안 기준으로 구현했습니다(메모리 저장). 2026-10-14 실제 백엔드를 연결한 프론트의 주요 주문 흐름·응답 유실 재확인을 검증했습니다. 최종 계약·정책 합의는 별도입니다.
 
@@ -61,7 +61,7 @@ const result = await api.sendFeatureWindow(session.session_id, {
 });
 ```
 
-특징은 화면에서 실제 측정한 1~3초 구간의 통계를 전달해야 합니다. 비전 측정이 없으면 `vision: null`을 사용합니다. `dwell_ms`는 밀리초이며 터치 통계는 0 이상의 정수, 비전 비율·신뢰도와 상태 점수는 0~1입니다.
+위 예시는 계약 형식을 보여 줍니다. 주문 화면의 전송기는 약 1초 간격의 창을 사용하며, 비전 창을 backend로 중계하지 않으므로 `vision: null`을 보냅니다. `dwell_ms`는 밀리초이고 나머지 기본 터치 값은 횟수입니다.
 
 2026-11-17 프론트 담당자 요청으로 기존 파일럿의 반복 800ms/24 CSS px와 현재 방문 전경 체류 누적 `dwell_ms`를 기본 전송에 사용합니다. #70 리뷰를 반영해 화면 상태가 바뀌어도 통계 구간을 이어 가며 `screen_id`는 #72·#77과 같은 `menu` 또는 `review`를 사용합니다. 다섯 값이 모두 산출된 구간만 보냅니다. [터치 로그 검토](../docs/Touch-Log-Review.md)
 

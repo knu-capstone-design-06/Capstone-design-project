@@ -10,7 +10,7 @@ main `b1a92f9`에는 PR #70의 상품 그림·쪽 넘김·옵션/장바구니/�
 
 기존 화면에서는 2026-11-16 개발 PC에서 실제 마이크 → OpenAI(`interpret_v3`, `VOICE_EXECUTE_TOOLS=true`) → Cart → 화면에서 모의 주문 → Supabase 저장 1건과 backend 재시작 후 같은 주문 요청의 성공 응답 재생·주문 1건 유지를 검증했습니다([기록](../../../../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)). 음성 Cart 변경 설정의 기본값은 꺼짐이며, #70 개편 화면·#79 자동 TTS 조합의 개발 PC 실연동 재검증과 시험 기기 검증은 후속 작업입니다.
 
-기본 API 모드에서 기존 터치 통계 5개를 보냅니다. 공동 파일럿에서 `VITE_TOUCH_INTERACTION_DRAFT=true`를 설정하면 같은 요청에 `touch.interaction`을 포함합니다. 원시 기록은 전송하지 않습니다. `window.kioskTouchLogDraft.transmission()`은 HTTP 요청 상태를 표시합니다. [담당자별 요청·판단 용도·전송 조건](../../../../docs/Jev-Touch-Features.md)
+기본 API 모드는 약 1초마다 `/features`로 터치 통계 5개를 보냅니다. 공동 파일럿에서 `VITE_TOUCH_INTERACTION_DRAFT=true`를 설정하면 `touch.interaction`·`touch.scene_signals`도 포함합니다. `VITE_AI_ENGINE_URL`을 설정하면 같은 PC의 `/touch-windows`로 창을 추가 전송합니다. 원시 기록은 로컬에 보관하고, `window.kioskTouchLogDraft.transmission()`은 backend 요청 상태를 표시합니다. [터치 특징과 판단 조건](../../../../docs/Jev-Touch-Features.md)을 참고합니다.
 
 상품 표시·서버 Cart 표시·주문 확인·서버 주문번호 표시는 [프론트와 백엔드 간 OpenAPI](../../../../contract/frontend-backend.openapi.yaml)의 주문 API를 사용합니다. 주문 API 6개는 팀 검토용 초안입니다. 2026-10-14 Docker에서 실제 백엔드를 연결한 터치 주문과 응답 유실 재확인을 검증했습니다. [검증 범위](../../../README.md#실제-백엔드-주문-통합-검증)와 [주문 API 검토 문서](../../../../docs/Product-Cart-Order-API-Draft.md)를 참고합니다.
 
