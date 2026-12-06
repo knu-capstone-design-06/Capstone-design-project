@@ -85,6 +85,9 @@ class DecisionParams:
     no_response_s: float         # an unanswered ask is withdrawn after this
     delay_notice_on: bool        # evaluation switch: 3-1 offers the encouragement line (delay_responsibility_notice) instead
     defer_option_on: bool        # evaluation switch: 3-1 may defer the big-button question
+    # demonstration switch JEV_CHOICE_APPLY as DecisionService makes it effective: 3-1 offers the notice, the
+    # encouragement line and the gated defer as one choice, and Jev's answer is applied (rule_table.choose)
+    jev_choice_on: bool = False
 
 
 # The same values as ai-engine/app/modules/vision/params.py, source by source (that file quotes each):
@@ -207,6 +210,8 @@ class Decision:
     reason: str = ""
     session_signal: dict | None = None     # {name: hold_timer} on an opened or kept 3-2 wait
     execution: dict = field(default_factory=dict)   # steps_left · target_id · message_id (JP 2-5)
+    # contract SupportDecision.decided_by: "jev" for a 3-1 support Jev chose (JEV_CHOICE_APPLY, rule_table.choose)
+    decided_by: str = "rule_placeholder"
 
     def form(self) -> tuple[str, bool]:
         """(preset, requires_confirmation) of contract SupportDecision for this decision."""
@@ -236,7 +241,9 @@ class Held:
     rank: int
     scope: tuple
     withdraw_on: str | None
-    status: str          # 'shown'
+    # 'shown', or 'awaiting_jev' while a 3-1 choice is held for Jev and not on the screen yet (JEV_CHOICE_APPLY,
+    # DecisionService): a window that is not measurable keeps a shown decision only (rule_table.decide)
+    status: str
     shown_t: float
     decision: Decision   # the applied decision with its id (held keeps the whole decision)
 
@@ -354,6 +361,10 @@ class SessionState:
 # - the input line's four span sums (fixes_recent, zoom_attempt, misses_recent, backs_recent) are None, in both modes,
 #   while a window missing from the session's windows lies in the span (a start that is not the previous window's
 #   end, or a window recorded only), instead of counting it as zero (service.recent_signals).
+# v3 unchanged by JEV_CHOICE_APPLY (2026-12-03): the 3-1 options with params.jev_choice_on, the chosen defer that keeps
+# 3-1 shut in its tag scope, a decision shown from this very window kept against rows not ranked ahead (_transition)
+# and choose() act only while the switch acts; every record made then carries WindowRecord.jev_choice_apply true, and
+# with the switch off the table is v3's as above.
 RULES_VERSION = "rule_table_v3"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
@@ -364,7 +375,15 @@ RULES_VERSION = "rule_table_v3"
 # window's own counts).
 # v4 unchanged (2026-12-03): support_choice is not built when none of its candidates has a WHAT line; before, a question
 # whose only choice was `none`.
-QUESTIONS_VERSION = "jev_questions_v4"
+# v4 unchanged by JEV_CHOICE_APPLY (2026-12-03): while the switch acts the 3-1 question is the choice (queue_support)
+# with the encouragement option (CHOICE_CRITERIA[DELAY]) also where it is the fit question without the switch (no 4-1
+# gate; it stays the fit question where only the notice is free in the tag scope), and support_choice offers the same
+# 3-1 candidates; those records carry WindowRecord.jev_choice_apply true, and with the switch off the questions are
+# v4's.
+# v5 (2026-12-04): the choice criterion of the encouragement line (CHOICE_CRITERIA[DELAY]) no longer names the
+# look-back at the people waiting, which opens 3-1; that sentence is asked only while JEV_CHOICE_APPLY acts, so with
+# the switch off the questions are v4's word for word.
+QUESTIONS_VERSION = "jev_questions_v5"
 
 
 @dataclass(frozen=True)
@@ -541,3 +560,7 @@ class WindowRecord:
     # The /features body's window_start (the order screen's clock, like window_end): the window's length is
     # window_end - window_start, and a window whose start lies after the previous record's window_end shows a gap.
     window_start: datetime | None = None
+    # Whether the decision service that made the record applies Jev's 3-1 choice (DecisionService._choice_apply:
+    # JEV_CHOICE_APPLY under DECISION_SEND_SUPPORT, with a Jev client and the state_scores stage), so the records of
+    # the two ways 3-1 is decided can be told apart. None: a record built without the service (tests).
+    jev_choice_apply: bool | None = None

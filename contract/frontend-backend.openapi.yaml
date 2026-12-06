@@ -1027,7 +1027,7 @@ components:
             true면 사용자 확인 후 적용합니다. 지금 주문 화면은 안내 바의 프리셋을 이 값과 관계없이 먼저 묻고,
             시연 스위치 응답 가운데 화면이 묻지 않고 실행하는 결정(강조, 남은 단계 안내, 기다림)은 이 값이 false일 때만 묻지 않고 실행합니다.
             그 결정이 true로 오면 실행하지 않고, 프리셋이 있으면 안내 바가 그 프리셋으로 묻습니다(남은 단계 안내의 step_guide).
-        decided_by: { type: string, enum: [rule_placeholder, jev], description: "Jev 답을 화면 결정에 쓰기 전(그림자 단계)에는 rule_placeholder입니다. 지금 backend는 Jev를 그림자 단계로만 부르므로 시연 스위치를 켜도 rule_placeholder입니다." }
+        decided_by: { type: string, enum: [rule_placeholder, jev], description: "Jev 답을 화면 결정에 쓰기 전(그림자 단계)에는 rule_placeholder입니다. 시연 스위치 DECISION_SEND_SUPPORT를 켜도 rule_placeholder이고, JEV_CHOICE_APPLY도 켠 3-1에서 Jev가 고른 지원만 jev입니다." }
         name:
           type: string
           description: |

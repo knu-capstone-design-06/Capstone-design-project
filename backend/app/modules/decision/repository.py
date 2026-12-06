@@ -31,6 +31,9 @@ class DecisionRepository:
         # the latest `after` (the bound add_vision prunes by) and the latest `until`.
         self._vision_after: dict[str, tuple[int, datetime, datetime]] = {}
         self._vision_last: dict[str, datetime] = {}    # the end of the engine window received last (kept when pruned)
+        # The 3-1 choice held for Jev per session (JEV_CHOICE_APPLY, DecisionService): kept here so it expires with the
+        # session's other records, also when the session's next window never comes.
+        self._choices: dict[str, dict] = {}
         self._touched: dict[str, datetime] = {}
         # Each session's next decision number, kept past the retention: a session's state made again after it expired
         # goes on from it, so a decision id is never issued twice in one session (the order screen acts on an id once).
@@ -46,7 +49,7 @@ class DecisionRepository:
         cutoff = now - self._retention
         for stale in [s for s, at in self._touched.items() if at < cutoff]:
             for store in (self._touched, self._states, self._records, self._windows, self._vision,
-                          self._vision_after, self._vision_last):
+                          self._vision_after, self._vision_last, self._choices):
                 store.pop(stale, None)
         return now
 
@@ -71,6 +74,25 @@ class DecisionRepository:
             self._touch(session_id)
             self._states[session_id] = state
             self._next_ids[session_id] = max(self._next_ids.get(session_id, 1), state.next_id)
+
+    def hold_choice(self, session_id: str, held: dict) -> None:
+        """Keep the session's 3-1 choice held for Jev (DecisionService, JEV_CHOICE_APPLY) until the service drops it or
+        the session expires."""
+        with self._lock:
+            self._touch(session_id)
+            self._choices[session_id] = held
+
+    def held_choice(self, session_id: str) -> dict | None:
+        """The session's 3-1 choice held for Jev (the entry itself, which the service fills in), None when none is held
+        or the session expired. Not a use of the session: a Jev answer arriving after it expired finds nothing."""
+        with self._lock:
+            self._expire()
+            return self._choices.get(session_id)
+
+    def drop_choice(self, session_id: str) -> None:
+        with self._lock:
+            self._expire()
+            self._choices.pop(session_id, None)
 
     def add_record(self, record: JevRecord, window: WindowRecord | None = None) -> bool:
         """Keep a shadow call's record. With the window it answered, only while that window is still kept: an

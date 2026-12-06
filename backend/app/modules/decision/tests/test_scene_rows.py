@@ -955,7 +955,7 @@ class ScreenModeTests(unittest.TestCase):
 
 class JevQuestionRowTests(unittest.TestCase):
     """Every row that can ask Jev builds its question and the stage state from a decision of today's table (JEV_STAGES
-    state_scores): the five state questions, the row's own question, the 2-1
+    state_scores, and the 3-1 choice of JEV_CHOICE_APPLY): the five state questions, the row's own question, the 2-1
     keys in the state for the 2-1 rows, and a state and questions that serialize."""
 
     def asked(self, inp, state=SessionState(), params=P):
@@ -976,6 +976,7 @@ class JevQuestionRowTests(unittest.TestCase):
         ring_state, _ = tick(ring_state, lapse, P)
         cases = (   # (row, input, state, params, question name, criteria)
             ("3-1 notice", queue(line(10, tags={})), SessionState(), P, "proposal_fits", FIT_CRITERIA["remaining_steps_notice"]),
+            ("3-1 choice", queue(line(10, tags={})), SessionState(), replace(P, jev_choice_on=True), "queue_support", None),
             ("4-1 facing", line(10, tags={}, **FACING_TREMOR), SessionState(), P, "proposal_fits", FIT_CRITERIA[BIG]),
             ("4-2", line(10, tags={}, backs_recent=P.lost_back_min), SessionState(), P, "proposal_fits", FIT_CRITERIA[HIGHLIGHT]),
             ("2-1 zoom", line(10, tags={}, zoom_attempt=True), SessionState(), P, "proposal_fits", FIT_CRITERIA[LARGE_TEXT]),
@@ -1300,6 +1301,16 @@ class RemainingStepsCartTests(unittest.TestCase):
             state, decision = apply(state, decide(inp, state, params))
             transitions.append((decision.transition, decision.support))
         self.assertEqual(transitions, [("open", DELAY), ("withdraw", DELAY)])
+
+    def test_both_variants_stay_shut_after_the_withdrawal_with_the_choice_switch(self):
+        params = replace(P, jev_choice_on=True)
+        state, transitions = SessionState(), []
+        for inp in (queue_line(10, 1), queue_line(11, 2), queue_line(12, 2), queue_line(13, 3)):
+            state, _ = tick(state, inp.t, params)
+            state, decision = apply(state, decide(inp, state, params))
+            transitions.append((decision.transition, decision.support))
+        self.assertEqual(transitions, [("open", NOTICE), ("withdraw", NOTICE), ("none", None), ("none", None)])
+        self.assertEqual([w["support"] for w in state.withdrawn], [NOTICE, DELAY])
 
     def test_a_screen_forward_still_withdraws_it_and_a_growing_cart_does_not_withdraw_4_2(self):
         _, decisions = play(SessionState(), queue_line(10, 1), queue_line(11, 1, progress_segment=True))

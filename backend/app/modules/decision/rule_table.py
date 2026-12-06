@@ -57,6 +57,8 @@ Thresholds come from DecisionParams only; this file holds none.
   3-1    remaining_steps_notice  apply    3     tag looking_back_with_people_behind, steps left/unknown  fit, or choice
          (delay_responsibility_notice with the switch on:                                               with DEFER
           an encouragement line since the vision table's change of 2026-11-17, the code name kept)
+         (with JEV_CHOICE_APPLY, params.jev_choice_on: notice, encouragement and the gated DEFER are the choice;    choice
+          DecisionService holds the decision one window for Jev's answer and opens it with choose())
   4-1    large_button            propose  4     near misses fixed at once >= tremor_miss_min (facing),  fit (facing)
                                                 >= tremor_miss_min_no_gaze (gaze unknown); steps left;
                                                 크게 보기 free (below)
@@ -160,6 +162,8 @@ CHOICE_CRITERIA = {   # the 3-1 choice
             "them",
     DEFER: "Show nothing now and do not ask about bigger buttons while people wait behind the user; fits when near "
            "misses on the same button are few and the user keeps looking back at the people waiting",
+    DELAY: "Encourage the user with one line that there is no need to hurry, without a popup; fits when the user presses "
+           "quickly or misses while hurrying, so calming the pace helps more than counting the steps left",
 }
 
 # Execution fields (JP 2-5 decision_meta): notices carry the progress line and a text id; the 4-2 highlight targets
@@ -326,15 +330,21 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     gated = tremor is not None and inp.gaze is True   # a 4-1 row without the gaze gate is no defer premise
 
     group_held = state.held is not None and state.held.support in (NOTICE, DELAY)
-    if tag == QUEUE and steps_open and not group_held:                               # 3-1
+    # A chosen defer (choose()) keeps 3-1 shut in its tag scope as it keeps 4-1 shut there.
+    if tag == QUEUE and steps_open and not group_held and not deferred:              # 3-1
         if p.delay_notice_on:
             options = (DELAY,) if free(DELAY, tag_scope) else ()
+        elif p.jev_choice_on:
+            # JEV_CHOICE_APPLY: the notice (the default), the encouragement line, and the defer under today's gate
+            options = tuple(o for o in (NOTICE, DELAY) if free(o, tag_scope))
+            if options and p.defer_option_on and gated and free(DEFER, tag_scope):
+                options += (DEFER,)
         else:
             options = (NOTICE,) if free(NOTICE, tag_scope) else ()
             if options and p.defer_option_on and gated and free(DEFER, tag_scope):
                 options += (DEFER,)
         if options:
-            kind = "choice" if len(options) == 2 else ("fit" if options[0] == NOTICE else None)
+            kind = "choice" if len(options) >= 2 else ("fit" if options[0] == NOTICE else None)
             # cart_items: the session's cart quantity in the opening window, which cart_progress compares (_withdraw_met)
             rows.append(Row(options[0], "3-1", "apply", 3, True, "cart_progress", kind is not None, kind,
                             "wait" if kind == "fit" else None, options,
@@ -467,10 +477,19 @@ def _window_scopes(inp: WindowInput, state: SessionState) -> tuple[bool, str | N
     return known, name, ("tag", tag, tag_since), ("screen", inp.screen, screen_since), meta
 
 
-def _transition(held: Held | None, row: Row) -> str:
-    """open | replace | keep for the best row against the held decision (JP 0-3 ④⑤⑥)."""
+def _transition(held: Held | None, row: Row, t: float) -> str:
+    """open | replace | keep for the best row against the held decision (JP 0-3 ④⑤⑥) in the window ending at t.
+
+    A decision shown from this very window stays in it against a row that does not rank ahead of it: the 3-1 choice
+    that choose() opened here (JEV_CHOICE_APPLY) answers the window that opens it, and an ask ranked after it (4-1, 2-1)
+    replaces it from the next window on, as it replaces the notice one window after it opened without the switch. A
+    row ranked ahead (2-2, 1-1, 1-2, the 3-2 wait) replaces it in that window as it replaces any shown notice. Every
+    other decision was shown in an earlier window (apply() shows it after the window's decision), so this changes
+    nothing for them."""
     if held is None:
         return "open"
+    if held.status == "shown" and held.shown_t == t and row.rank >= held.rank:
+        return "keep"
     if held.action == "propose":                                                    # an open ask stays
         return "replace" if (row.action == "wait" and row.rank < held.rank) else "keep"
     quiet_shown = held.status == "shown" and held.action == "apply" and held.support in QUIET_APPLY
@@ -481,9 +500,10 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
     """One decision for one window (JP 0-3 order, after a held mode ask or help ring whose gate another screen mode
     now shuts is withdrawn, measurable or not: not measurable -> keep / none, except that the phone path may open or
     keep the 3-2 wait there; withdraw; no row -> keep / none;
-    nothing held -> open; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks
-    ahead or a shown quiet notice meets an ask; else keep). Where a measurable window would keep a 4-2 highlight whose
-    target changed, it withdraws it instead (_keep_unless_target_changed)."""
+    nothing held -> open; a decision shown from this window (the 3-1 choice opened here) stays unless the row ranks
+    ahead; a held ask stays unless a 3-2 wait ranked ahead comes; otherwise replace when the row ranks ahead or a shown
+    quiet notice meets an ask; else keep). Where a measurable window would keep a 4-2 highlight whose target changed,
+    it withdraws it instead (_keep_unless_target_changed)."""
     known, name, tag_scope, screen_scope, meta = _window_scopes(inp, state)
     if inp.taps_segment:                                    # a press, measurable or not
         meta["pressed"] = True
@@ -533,7 +553,7 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
             return _keep_unless_target_changed(held, inp, meta, "no candidate row") if held is not None else Decision(
                 "none", meta, reason="no candidate row")
     row = min(rows, key=lambda r: r.rank)
-    transition = _transition(held, row)
+    transition = _transition(held, row, inp.t)
     if transition == "keep":
         return _keep_unless_target_changed(held, inp, meta, f"held {held.support} stays; row {row.support} waits")
     scope = row.scope if row.scope is not None else (tag_scope if row.from_tag else screen_scope)
@@ -550,9 +570,9 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
 
     The same scopes, filter and transition as decide(): nothing when the window is not measurable or the held
     decision is being withdrawn. Each candidate row is checked with the same transition rule decide() applies
-    (_transition(held, row)); a row the table would answer with keep is left out, so a row that cannot displace
+    (_transition(held, row, inp.t)); a row the table would answer with keep is left out, so a row that cannot displace
     the held decision (e.g. 4-2 against an open ask) is never offered. Nothing when no row is left. The 3-1 row's
-    options (notice, defer) are listed as separate choices.
+    options (the notice, the encouragement line under JEV_CHOICE_APPLY, the defer) are listed as separate choices.
     """
     if not inp.measurable:
         return []
@@ -561,7 +581,7 @@ def allowed_supports(inp: WindowInput, state: SessionState, params: DecisionPara
     if held is not None and (_withdraw_met(held, inp) or _mode_shut(held, inp, state)):
         return []
     rows = candidate_rows(inp, state, params, name if name in TAGS else None, tag_scope, screen_scope)
-    rows = [row for row in rows if _transition(held, row) != "keep"]
+    rows = [row for row in rows if _transition(held, row, inp.t) != "keep"]
     if not rows:
         return []
     supports: list[str] = []
@@ -695,4 +715,24 @@ def react(state: SessionState, reaction: str, decision_id: str | None = None, su
             record(held.support)
     elif reaction != "answered" and support is not None:
         record(support)
+    return s
+
+
+def choose(state: SessionState, decision_id: str, support: str, inp: WindowInput, decided_by: str) -> SessionState:
+    """The 3-1 choice held one window for Jev (JEV_CHOICE_APPLY; DecisionService) opens as `support`, in the window
+    `inp` (a measurable one). The notice or the encouragement line: the held decision becomes that support, shown from
+    this window on (status shown; decided_by: jev when Jev chose it). The defer shows nothing: the decision ends and
+    the defer is recorded as withdrawn in its tag scope (reason defer), which keeps 4-1 and 3-1 shut there
+    (candidate_rows). A decision no longer held changes nothing."""
+    held = state.held
+    if held is None or held.decision_id != decision_id:
+        return state
+    s = copy.deepcopy(state)
+    if support == DEFER:
+        s.withdrawn.append({"support": DEFER, "scope": held.scope, "reason": "defer", "replaced_by": None})
+        _end(s, decision_id)
+        s.held = None
+        return s
+    decision = replace(held.decision, support=support, execution=execution(support, inp), decided_by=decided_by)
+    s.held = replace(held, support=support, status="shown", shown_t=inp.t, decision=decision)
     return s

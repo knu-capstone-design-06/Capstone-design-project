@@ -38,6 +38,9 @@ services:
       JEV_STAGES: ${JEV_STAGES:-}
       # Demonstration switch: true = the /features answer carries the rule table's decision. Empty = off.
       DECISION_SEND_SUPPORT: ${DECISION_SEND_SUPPORT:-}
+      # Demonstration switch: true = Jev chooses the 3-1 support (with DECISION_SEND_SUPPORT, JEV_API_KEY and the
+      # state_scores stage in JEV_STAGES). Empty = off.
+      JEV_CHOICE_APPLY: ${JEV_CHOICE_APPLY:-}
     depends_on:
       ai-engine:
         condition: service_healthy

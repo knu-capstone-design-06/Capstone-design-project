@@ -78,8 +78,7 @@ test('시연 스위치를 끈 응답·잘못된 응답에서는 결정을 읽지
     assert.equal(readSupportDecision(value, 'session'), null);
   }
   // 모르는 이름·문구 ID와 실행할 값이 없는 결정은 이름만 읽고 아무것도 실행하지 않습니다.
-  for (const support of [{ name: 'delay_responsibility_notice', message_id: 'delay_responsibility_notice', steps_left: 2 },
-    { name: 'large_button', preset: 'large_button', requires_confirmation: true }, { name: 'some_new_support' },
+  for (const support of [{ name: 'large_button', preset: 'large_button', requires_confirmation: true }, { name: 'some_new_support' },
     { name: 'highlight_next_action' }, { name: 'highlight_next_action', target_id: '' }]) {
     const read = readSupportDecision(switched({ ...support, decision_id: 'd0009' }), 'session');
     assert.equal(read.name, support.name);
@@ -624,6 +623,44 @@ test('응답이 끊겨 내린 3-1 안내는 같은 결정 ID를 다시 실은 �
   assert.equal(held(notice('d0004', 2)).decisionId, 'd0004');
   read.pauseNotice(); read.endNotice();
   assert.equal(held(notice('d0004', 2)), null);
+});
+
+// backend JEV_CHOICE_APPLY: Jev가 고른 3-1 격려 한 줄(delay_responsibility_notice)과 큰 버튼 질문 미룸(defer_big_button_question)
+const encourage = switched({ preset: 'step_guide', decided_by: 'jev', name: 'delay_responsibility_notice', decision_id: 'd0001', steps_left: 2,
+  target_id: 'cart_progress', message_id: 'delay_responsibility_notice' });
+
+test('3-1 격려 한 줄은 묻지 않고 남은 단계 안내와 같은 한 알림으로 뜬다', () => {
+  assert.deepEqual(readSupportDecision(encourage, 'session'), { name: 'delay_responsibility_notice', decisionId: 'd0001', action: { kind: 'steps_left', stepsLeft: 2 } });
+  assert.equal(readOfferedSupport(encourage, 'session', initialSettings), null, 'step_guide 묻기("주문 순서를 안내해 드릴까요?")로 가지 않음');
+  assert.equal(offeredCard(encourage, { sessionId: 'session', settings: initialSettings, voiceOrder: false, context: 'c', gate: true }, () => false), null);
+  const read = createDecisionReader();
+  assert.deepEqual(read(encourage, 'session').notice, { sessionId: 'session', decisionId: 'd0001', stepsLeft: 2 });
+  assert.equal(queueNoticeCopy(read(encourage, 'session').notice.stepsLeft), '앞으로 2단계 남았어요. 천천히 하셔도 괜찮아요.', '남은 단계 안내와 같은 문구');
+  // 고객 확인이 필요한 응답이면 실행하지 않습니다(남은 단계 안내와 같음).
+  assert.equal(readSupportDecision(switched({ ...encourage.support, requires_confirmation: true }), 'session').action, null);
+});
+
+test('3-1 격려 한 줄은 같은 결정 ID를 실은 응답 동안 남고, 미룸·결정 없는 응답·끝내기에 끝난다', () => {
+  const read = createDecisionReader();
+  const held = response => read(response, 'session').notice;
+  const shown = held(encourage);
+  assert.equal(held(encourage), shown, '유지(keep)되어 반복된 응답에도 그대로 남음');
+  read.pauseNotice(); // 전송 멈춤
+  assert.deepEqual(held(encourage), shown, '같은 결정 ID로 되살아남');
+  // 미룸은 화면에 띄우는 것이 없고, 붙잡은 안내를 끝냅니다.
+  const defer = switched({ decided_by: 'jev', name: 'defer_big_button_question', decision_id: 'd0002' });
+  assert.deepEqual(readSupportDecision(defer, 'session'), { name: 'defer_big_button_question', decisionId: 'd0002', action: null });
+  assert.equal(readOfferedSupport(defer, 'session', initialSettings), null);
+  const after = read(defer, 'session');
+  assert.deepEqual([after.notice, after.highlight, after.action, after.restart], [null, null, null, null]);
+  assert.equal(held(encourage), null, '끝난 결정 ID로는 다시 띄우지 않음');
+  // 결정 없는 응답(backend가 Jev를 기다리는 창, 미룸 뒤의 창)도 붙잡은 안내를 끝냅니다.
+  const next = switched({ ...encourage.support, decision_id: 'd0003' });
+  assert.equal(held(next).decisionId, 'd0003');
+  assert.equal(held(switched({ preset: 'none' })), null);
+  // 남은 단계 안내에서 격려 한 줄로 바뀌는 새 결정은 새 안내입니다.
+  assert.deepEqual(held(switched({ ...stepsNotice.support, decision_id: 'd0004' })), { sessionId: 'session', decisionId: 'd0004', stepsLeft: 2 });
+  assert.deepEqual(held(switched({ ...encourage.support, decision_id: 'd0005' })), { sessionId: 'session', decisionId: 'd0005', stepsLeft: 2 });
 });
 
 test('4-2 강조는 같은 결정을 실은 응답 동안 남고, 기다림·안내·결정 없는 응답으로 바뀌면 내린다', () => {

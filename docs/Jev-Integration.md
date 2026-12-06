@@ -73,7 +73,7 @@
 | `questions` (`choice`) | `queue_support`: `type: choice`, `instructions` 문자열, `criteria{선택지: 설명}` (규칙표 행의 `options`, 예: `remaining_steps_notice`·`defer_big_button_question`) | `choice`, `criteria` 필수 1~255개 | 맞음 |
 | 언어 | 질문·설명 영어, 값은 코드 이름 | 제한 없음 | 테스트(`test_vision_chain.py`)가 한글 없음을 확인함 |
 
-답의 소비처는 `Decision.policy`입니다. `kind`(`fit`/`choice`), `lowered_action`, `default_choice`, `choice_actions`, `jev_deadline: next_segment`, 그리고 지금은 모두 `None`인 `T_LOWER`·`T_AID`·`T_CHOICE`. 임계값이 `None`이면 "기준 없음"이라 답을 받아도 결정을 바꾸지 않습니다(그림자 모드). `fit`의 답은 `answers.proposal_fits.noul`(0~1), `choice`의 답은 `answers.queue_support.choice`와 `probabilities`입니다.
+답의 소비처는 `Decision.policy`입니다. `kind`(`fit`/`choice`), `lowered_action`, `default_choice`, `choice_actions`, `jev_deadline: next_segment`, 그리고 지금은 모두 `None`인 `T_LOWER`·`T_AID`·`T_CHOICE`. 임계값이 `None`이면 "기준 없음"이라 답을 받아도 결정을 바꾸지 않습니다(그림자 모드). 예외: 시연 스위치 `JEV_CHOICE_APPLY`를 켠 3-1은 임계값 없이 유효한 choice를 그대로 적용합니다. `fit`의 답은 `answers.proposal_fits.noul`(0~1), `choice`의 답은 `answers.queue_support.choice`와 `probabilities`입니다.
 
 ## 5. backend 구현 항목
 
@@ -93,11 +93,11 @@
 
 | 단계 | 하는 것 | 화면 | 필요한 것 |
 |---|---|---|---|
-| 0. 그림자 | Jev를 부르고 답을 기록만 함 | 규칙표 결과 그대로, `decided_by: rule_placeholder` | 5장 1~6번, 키(10장의 구현은 `extension` 계약 없이 `/features` 창만으로 돕니다. 비전 값은 ai-engine이 backend의 `/vision-windows`로 직접 보내는 창으로 들어옵니다. 받는 쪽은 #107, 보내는 쪽은 #109입니다) |
+| 0. 그림자 | Jev를 부르고 답을 기록만 함 | 규칙표 결과 그대로, `decided_by: rule_placeholder`(예외: 시연 스위치 `JEV_CHOICE_APPLY`를 켠 3-1은 임계값 없이 Jev가 고른 지원을 다음 측정 가능 창에 `decided_by: jev`로 띄움, 4장) | 5장 1~6번, 키(10장의 구현은 `extension` 계약 없이 `/features` 창만으로 돕니다. 비전 값은 ai-engine이 backend의 `/vision-windows`로 직접 보내는 창으로 들어옵니다. 받는 쪽은 #107, 보내는 쪽은 #109입니다) |
 | 1. 비교 실험 | 같은 창 입력에서 규칙표 결정과 Jev 답을 나란히 기록하고, 출처 있는 기준으로 둔 임계값의 결과를 촬영본으로 확인함 | 그대로 | 0단계 기록, 파일럿 촬영 데이터, 기록 분석 스크립트 |
 | 2. 적용 | 합의된 `T_LOWER`·`T_AID`·`T_CHOICE`로 결정을 바꿈 | `decided_by: jev`인 창이 생김 | 5장 7번, 임계값 합의, 프론트의 확인 UI(`requires_confirmation`)가 이미 동작하는지 확인 |
 
-0단계를 먼저 병합하고 `JEV_STAGES`를 켜 두면 촬영 기간 동안 Jev 답이 쌓입니다. 다만 기록은 지금 프로세스 메모리에만 있어(세션 유휴 1시간이나 재시작에 사라짐) 내보내거나 DB로 옮기기 전에는 남지 않고, 프론트가 `/features`를 보내기 시작해야 창이 들어옵니다. 임계값은 출처(표준·관행·문헌)가 있는 기준을 찾아 두고, 그 기록(촬영본)으로는 결과를 확인합니다(7.1). 2단계 전까지는 Jev가 화면을 바꾸는 일이 없습니다.
+0단계를 먼저 병합하고 `JEV_STAGES`를 켜 두면 촬영 기간 동안 Jev 답이 쌓입니다. 다만 기록은 지금 프로세스 메모리에만 있어(세션 유휴 1시간이나 재시작에 사라짐) 내보내거나 DB로 옮기기 전에는 남지 않고, 프론트가 `/features`를 보내기 시작해야 창이 들어옵니다. 임계값은 출처(표준·관행·문헌)가 있는 기준을 찾아 두고, 그 기록(촬영본)으로는 결과를 확인합니다(7.1). 2단계 전까지는 Jev가 화면을 바꾸는 일이 없습니다(예외: 위 표 0단계의 시연 스위치 `JEV_CHOICE_APPLY`).
 
 ## 7. 기록과 실험
 
@@ -243,7 +243,7 @@ backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과�
 | `rule_table.py` | 규칙표 `rule_table_v3`(`schemas.py`의 `RULES_VERSION`). 비전 `judgment/rule_table_v0.py`의 장면 3-1·3-2·4-1·4-2 행을 옮기고(화면 진행을 구하는 두 가지는 backend의 `service.py`에서 더했습니다: 직전 화면은 측정 가능했던 마지막 창에서 가져오되 그 사이 측정 불가 창의 화면까지 보고 한 번이라도 다음 화면으로 넘어갔으면 진행, 화면을 건너뛴 경우도 진행. 비전은 구간 로그의 화면 전환을 하나씩 봅니다), 비전 규칙표 초안(2026-11-22)의 장면 행 1-1·1-2·2-1·2-2를 더했습니다. 4-2는 시연 스위치를 켜면 다음에 누를 버튼을 가리키고, 측정 가능한 창에서 그 버튼이 처음 열었을 때와 달라지면 유지하는 대신 거둡니다. 장면 행은 시연 스위치 `DECISION_SEND_SUPPORT`를 켰을 때만 장면 태그·세션 장바구니·시험 블록을 읽어 열립니다. 순서, 전이(open·replace·keep·withdraw), 거두는 조건, 무응답 거두기(`tick`: 서비스가 창마다 판단 앞에서 부름), 반응(`react`: 스위치를 켜면 주문 화면이 `POST /api/v1/sessions/{session_id}/support-reactions`로 보낸 묻기의 답을 받음). 규칙표의 Jev 질문(`proposal_fits`·`queue_support`)과 `state`(비전과 같은 칸 이름)도 여기서 만듭니다 |
 | `jev_questions.py` | 9장의 상태 점수 질문 5개(`noul`, 계약 `StateScores`와 이름이 같음)와 그림자 호출의 `state`(규칙표 state + 계약의 터치 5개). Jev 호출은 **단계(`JevStage`) 목록**으로 쌓습니다. 단계마다 `build(ctx)`가 자기 `state`와 질문을 만들고, `ctx.previous`로 앞 단계들의 답을 받아 `state.jev`에 넣습니다(9.5의 ①→② 연쇄). 클래스의 기본 단계는 `ScoreStage` 하나지만 앱은 `JEV_STAGES`로 단계를 정하고 그 기본값은 `off`(단계 없음)이며, 단계를 더하는 데 서비스 코드는 바뀌지 않습니다 |
 | `repository.py` | 세션별 상태, 창 기록(세션 전체), Jev 기록을 메모리에 보관. 1시간 지난 세션은 읽기·쓰기마다 먼저 정리(음성 맥락과 같은 기간). 만료된 세션의 이전 창·이력은 읽지 않고, 만료 뒤 도착한 Jev 답은 기록하지 않음 |
-| `service.py` | `/features` 창마다 규칙표를 돌려 상태를 갱신하고(`judge`), 키가 있고 `JEV_STAGES`에 단계가 있으면 **백그라운드에서** 단계들을 차례로 Jev에 묻고 기록만 남김(`observe` → `ask_shadow`). 응답은 Jev를 기다리지 않고(`jev_deadline: next_segment`), 세션당 진행 중 호출은 하나만 둡니다(답이 오기 전에 들어온 창은 `skipped_in_flight`로 기록). 창마다 `WindowRecord`를 남기고(`off` 조건 포함) 단계 결과가 오는 대로 붙입니다 |
+| `service.py` | `/features` 창마다 규칙표를 돌려 상태를 갱신하고(`judge`), 키가 있고 `JEV_STAGES`에 단계가 있으면 **백그라운드에서** 단계들을 차례로 Jev에 묻고 기록만 남김(`observe` → `ask_shadow`). 응답은 Jev를 기다리지 않고(`jev_deadline: next_segment`), 세션당 진행 중 호출은 하나만 둡니다(답이 오기 전에 들어온 창은 `skipped_in_flight`로 기록). 창마다 `WindowRecord`를 남기고(`off` 조건 포함) 단계 결과가 오는 대로 붙입니다(예외: `JEV_CHOICE_APPLY`를 켠 3-1의 선택은 다음 창에 적용, 4장) |
 
 연결: `sessions/service.analyze`가 ai-engine 답을 받은 뒤 `DecisionService.observe()`를 부릅니다. 어느 단계를 돌릴지는 `JEV_STAGES`(7.1의 조건)로 정하고, `off`면 키가 있어도 Jev를 부르지 않습니다. `support_choice` 단계는 규칙표가 그 창에 열 수 있는 후보(`allowed_supports`)와 `none` 중 하나를 고르게 하므로 규칙이 막은 지원은 선택지에 오르지 않습니다. 판단 층의 어떤 오류도 응답을 바꾸지 않습니다. `main.py`는 키가 있을 때만 Jev 클라이언트를 만들고, 없어도 규칙표는 돕니다.
 
@@ -257,7 +257,7 @@ backend입니다. 터치 통계는 프론트 → backend로, 비전 창 결과�
 
 회의 항목(비전 리뷰, #77): (1) 터치 단서를 세는 구간. 비전 재생과 backend 모두 최근 `touch_span_s`(5초, 파일럿 값) 동안 셉니다. backend는 끝 시각이 그 구간에 드는 `/features` 창들의 횟수를 창 단위로 더하고(`decision/service.py`의 `recent_signals`, 1초 창이면 이 창과 앞 창 네 개), 빗나간 누름과 되돌아감은 시연 스위치와 관계없이 그렇게 셉니다. 그 구간에 빠진 창(받지 못했거나 기록만 한 창)이 있으면 0으로 채우지 않고 네 합을 모두 None으로 둡니다(`docs/Touch-Interaction-Contract-Proposal.md` 6절). 그래서 Jev state의 `touch`에서 `misses_recent`는 그 합이고 `miss_tap_count`는 이 창 하나의 수라 두 값이 다릅니다. 1초 창은 합의안 D05의 선택지 (나)이고, #107의 승인 리뷰로 확인해 부분 채택합니다(`docs/Touch-Interaction-Contract-Proposal.md` 6절과 9절의 D05 줄). (2) 비전 `situation`의 키 모양(`name`·`evidence` vs 제안된 `tag`·`evidence_ids`)은 입구가 정해질 때 `WindowInput.situation`이 읽는 키와 함께 맞춥니다. (3) 3-1을 남은 화면 수를 알고 1 이상일 때만 열도록 고치는 비전 제안.
 
-통합(#107, 2026-11-25~12-04): backend는 AI 엔진의 창(상황 태그·시선·얼굴·장면 태그)을 `POST /api/v1/sessions/{session_id}/vision-windows`로 받아 `/features` 창과 짝 짓고, 짝 지은 창의 `situation`과 `gaze`를 두 모드 모두 규칙표 입력으로 씁니다. 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 결정이 `/features` 응답의 `support`에 실리고, 시험 블록 `touch.interaction`·`touch.scene_signals`, 장면 태그, 세션 장바구니를 읽어 장면 행 1-1·1-2·2-1·2-2를 엽니다. 주문 화면은 묻기의 답을 `POST /api/v1/sessions/{session_id}/support-reactions`(`sessions/router.py`의 `support_reactions`)로 보내고, 스위치를 켰을 때만 `SessionService.react`가 `rule_table.react`에 넘깁니다. 스위치를 끈 기본 모드도 `misses_recent`·`backs_recent`를 최근 `touch_span_s` 창의 합으로 세고, 그 구간에 빠진 창이 있으면 None으로 둡니다. 창 기록에는 그 창을 판단한 서비스의 스위치 값(`send_support`)과 창 시작 시각(`window_start`)이 남습니다. 규칙표 버전은 `rule_table_v3`, 질문 버전은 `jev_questions_v4`입니다(`decision/schemas.py`의 버전 주석). 자세한 것은 backend README의 'AI 엔진 창 입구'·'시연 스위치'·'장면 행'·'알려진 한계' 절에 있습니다.
+통합(#107, 2026-11-25~12-04): backend는 AI 엔진의 창(상황 태그·시선·얼굴·장면 태그)을 `POST /api/v1/sessions/{session_id}/vision-windows`로 받아 `/features` 창과 짝 짓고, 짝 지은 창의 `situation`과 `gaze`를 두 모드 모두 규칙표 입력으로 씁니다. 시연 스위치 `DECISION_SEND_SUPPORT`(기본 꺼짐)를 켜면 규칙표의 결정이 `/features` 응답의 `support`에 실리고, 시험 블록 `touch.interaction`·`touch.scene_signals`, 장면 태그, 세션 장바구니를 읽어 장면 행 1-1·1-2·2-1·2-2를 엽니다. 주문 화면은 묻기의 답을 `POST /api/v1/sessions/{session_id}/support-reactions`(`sessions/router.py`의 `support_reactions`)로 보내고, 스위치를 켰을 때만 `SessionService.react`가 `rule_table.react`에 넘깁니다. 스위치를 끈 기본 모드도 `misses_recent`·`backs_recent`를 최근 `touch_span_s` 창의 합으로 세고, 그 구간에 빠진 창이 있으면 None으로 둡니다. 창 기록에는 그 창을 판단한 서비스의 스위치 값(`send_support`)과 창 시작 시각(`window_start`)이 남습니다. 규칙표 버전은 `rule_table_v3`, 질문 버전은 `jev_questions_v5`입니다(`decision/schemas.py`의 버전 주석). 자세한 것은 backend README의 'AI 엔진 창 입구'·'시연 스위치'·'장면 행'·'알려진 한계' 절에 있습니다.
 
 실제 키 확인(2026-11-04, 시연 PC 아님): 9장 예시 state로 상태 점수 5개를 물었을 때 응답 0.2~0.5초, 입력 약 900토큰. 비전 단서(`looking_around`)가 있을 때 `hesitation` 0.51, 없을 때 0.76으로, 같은 멈춤을 "찾는 중"으로 읽어 주었습니다.
 
