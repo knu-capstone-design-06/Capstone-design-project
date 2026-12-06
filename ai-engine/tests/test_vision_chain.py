@@ -4947,7 +4947,7 @@ class AidConfirmTests(unittest.TestCase):
     def test_a_user_held_window_sends_the_agreed_class_and_leaves_an_engine_unknown(self):
         """Review of 2026-12-02 and 2026-12-03 on #114: a held window whose engine answer is false (no class) or true
         with another class answers true and sends aid_class wheelchair in the form the backend reads (an aid_head@<the
-        window's last frame> item with obs aid_class; the backend with #107, PairedVision.scene_tag_states), so it
+        window's last frame> item with obs aid_class; the backend's PairedVision.scene_tag_states), so it
         reads as a wheelchair (1-2, never 1-1) also when the first agreed window never reached the backend. A window
         the engine answers unknown (too few rows, no value for the model) stays unknown with its reason and evidence.
         The engine's own status, class, unknown reason and evidence ids stay in the record in every case."""

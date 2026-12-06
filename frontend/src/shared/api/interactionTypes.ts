@@ -32,6 +32,11 @@ export interface InteractionFeatures {
   voice_busy_ms?: number | null;
   since_last_input_excluding_system_busy_ms?: number | null;
   voice_auto_off: 'silence' | 'idle' | null;
+  /**
+   * Optional additive pilot context: one id per utterance the order screen handled itself in this session (not sent to the
+   * voice API: to the review screen, confirm, back to the menu). The list only grows; absent or empty when there are none.
+   */
+  voice_command_ids?: string[];
   ui_settings: {
     large_text: boolean; large_button: boolean; simple_screen: boolean;
     step_guide: boolean; low_screen: boolean; high_contrast: boolean;

@@ -53,7 +53,7 @@ export function createVoiceApi(baseUrl = '/backend', fetcher: typeof fetch = fet
   }
 
   return {
-    /** 발화 하나에 키 하나. 응답을 못 받았을 때만 같은 키로 다시 보냅니다. */
+    /** 발화 하나에 키 하나. 서버가 받았는지 알 수 없을 때만(답이 없음, 5xx, 계약의 거절이 아닌 4xx, 접수 응답이 아닌 2xx, 따라가지 않은 3xx) 같은 키로 다시 보냅니다(VoiceController의 follow). */
     submit(sessionId: string, body: VoiceRequestCreate, key: string, signal?: AbortSignal): Promise<VoiceRequestAccepted> {
       if (!key.trim()) throw new Error('중복 방지 키가 필요합니다.');
       return request(path(sessionId), {

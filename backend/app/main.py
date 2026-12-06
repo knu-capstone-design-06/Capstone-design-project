@@ -50,8 +50,22 @@ def _database_voice_menu(repository: PostgresOrderingRepository):
         return []
 
 
+def show_decision_lines() -> None:
+    """Let the demonstration's per-window decision line (sessions/service, INFO) reach the console: uvicorn
+    configures only its own loggers, so an INFO line of an app logger would otherwise be dropped."""
+    decision_log = logging.getLogger(SessionService.__module__)
+    decision_log.setLevel(logging.INFO)
+    if not any(getattr(handler, "decision_lines", False) for handler in decision_log.handlers):
+        handler = logging.StreamHandler()
+        handler.decision_lines = True
+        handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+        decision_log.addHandler(handler)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings if settings is not None else get_settings()
+    if settings.decision_send_support:
+        show_decision_lines()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -90,8 +104,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.decision_repository, PILOT_PARAMS, app.state.jev_client,
                 stages=build_stages(settings.jev_stages),
             )
+            # The voice requests are kept for the voice service, and the session service counts a session's requests
+            # as voice inputs for 2-2 with when each was accepted and the cart it was accepted on
+            # (VoiceRepository.request_acceptances, read under the switch only).
+            voice_repository = VoiceRepository()
+            # DECISION_SEND_SUPPORT (demonstration, off by default): the rule table's decision goes into the answer.
             app.state.session_service = SessionService(
-                session_repository, app.state.ordering_repository, decision=app.state.decision_service
+                session_repository, app.state.ordering_repository, decision=app.state.decision_service,
+                send_support=settings.decision_send_support, voice_acceptances=voice_repository.request_acceptances,
             )
             openai = None
             if settings.openai_api_key is not None:
@@ -110,7 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # Voice changes the cart through the same service as touch ordering.
                 executor = OrderingCartExecutor(ordering_service, app.state.ordering_repository)
             app.state.voice_service = VoiceService(
-                session_repository.exists, VoiceRepository(),
+                session_repository.exists, voice_repository,
                 # A server that changes carts by voice or stores orders is not a development run:
                 # without a key it answers with the outage reply instead of the development sentence.
                 build_voice_interpreter(openai, development=not settings.voice_execute_tools and settings.database_url is None),

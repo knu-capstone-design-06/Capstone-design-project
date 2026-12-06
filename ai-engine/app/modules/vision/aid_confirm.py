@@ -150,7 +150,7 @@ STICK_P = 0.5
 
 def _class_evidence(rows: list, t_end: float, cls: str) -> list:
     """One aid_class item naming cls, in the form the backend reads (event_id aid_head@<frame>, obs aid_class; the
-    backend's decision schemas with #107, PairedVision.scene_tag_states): the frame and time of the window's last row
+    backend's decision schemas, PairedVision.scene_tag_states): the frame and time of the window's last row
     up to t_end (no frame and t_end without one)."""
     inside = [r for r in rows if float(r["t_s"]) <= t_end]
     last = inside[-1] if inside else None

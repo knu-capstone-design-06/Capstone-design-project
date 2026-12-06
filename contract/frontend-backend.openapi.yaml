@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Frontend ↔ Backend API
-  version: 0.5.0
+  version: 0.6.0
   x-order-api-status: draft
   description: |
     React 키오스크(frontend)와 FastAPI backend 사이의 API 명세입니다.
-    frontend는 backend와만 통신합니다. (AGENTS.md 4장)
+    frontend는 터치 통계를 backend(/features)에 보내고, VITE_AI_ENGINE_URL을 설정하면 같은 PC의 AI 엔진 터치 입구(frontend-ai.openapi.json)에도 보냅니다. 그 밖의 API는 backend와만 통신합니다.
+    AI 엔진은 창마다 상황 태그를 backend로 보내고(ai-backend.openapi.json), backend가 판단합니다. (팀 논문 그림 1)
     0.1.0의 상태·연결·세션·특징 API 형식을 유지하고 상품·서버 장바구니·모의 주문 API를 추가합니다.
     첫 시연 정책 A·B·C(고정 17개 상품·현재 가격·옵션·항목별 최대 20개,
     실제 결제·재고 차감 없는 모의 주문, 한 세션당 주문 1건과 새 주문 시 새 세션)는
@@ -87,9 +88,11 @@ paths:
     post:
       summary: 시간 구간 특징 전송 → 불편 상태와 지원 방식 응답
       description: |
-        frontend가 1~3초 구간마다 터치 통계와 비전 특징을 보냅니다.
-        backend는 ai-engine으로 불편 상태를 판단하고, 지원 방식을 결정해 돌려줍니다.
+        frontend가 1~3초 구간마다 터치 통계를 보냅니다. VITE_AI_ENGINE_URL을 설정하면 같은 창을 같은 PC의 AI 엔진에도 보냅니다(frontend-ai.openapi.json).
+        비전 값은 AI 엔진이 창마다 backend로 직접 보냅니다(ai-backend.openapi.json). vision 필드는 계약에 그대로 있고 주문 화면은 null로 보냅니다.
+        backend는 터치 통계와 짝 지은 AI 엔진 창으로 지원 방식을 판단하고, 불편 상태 점수(states)는 ai-engine의 /v1/analyze에서 받습니다. 판단 결과는 아래 시연 스위치를 켰을 때만 support에 실립니다.
         ai-engine 호출이 실패하면 ai_available=false, states=null, model_version=null, preset=none으로 응답합니다.
+        다만 backend의 시연 스위치 DECISION_SEND_SUPPORT를 켜면 support는 ai-engine 호출 결과와 관계없이 판단 층의 결정을 싣습니다(SupportDecision). ai_available·states·model_version은 그대로 ai-engine 분석의 결과입니다.
         주문 완료 세션의 새 요청은 ai-engine 호출 전에 410 session_expired로 거절합니다.
         처리 중 주문이 완료되면 늦게 도착한 AI 결과도 410으로 버립니다.
         프론트는 주문 완료 뒤 주기 전송을 멈추고 이미 보낸 요청의 늦은 결과를 화면에 적용하지 않습니다.
@@ -157,6 +160,53 @@ paths:
                   - loc: [body, touch, interaction, schema_version]
                     msg: "Input should be 'touch-interaction-pilot-v1'"
                     type: literal_error
+
+  /api/v1/sessions/{session_id}/support-reactions:
+    post:
+      summary: 묻기에 손님이 한 답 전송
+      description: |
+        주문 화면은 backend가 support로 보낸 묻기(name이 voice_order, lower_screen, large_text, large_button, continue_or_new_order인 결정)에 손님이 답하면 이 요청을 보냅니다.
+        예 쪽 버튼은 accept, [이대로 두기](1-1 말로 주문 카드에서는 [아니요])는 refuse, 키오스크가 켠 설정을 되돌리면 revert(support는 그 설정을 켠 묻기의 이름), 2-2 창의 두 버튼은 answered입니다. 답 없이 닫힌 묻기는 보내지 않습니다.
+        주문 화면은 응답을 기다리지 않고, 요청이 실패해도 화면을 바꾸지 않습니다.
+        backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 이 답을 판단 층 규칙표(rule_table.react)에 넘기고, 꺼져 있으면 세션도 확인하지 않고 204만 답합니다.
+        accept·refuse는 붙잡은 묻기를 바로 끝내고 그 지원을 세션 동안 켜짐이나 거절로 기억합니다. revert는 그 지원을 켜짐에서 빼고 거절로 기억하며, answered는 그 묻기를 범위 안에서 거둡니다.
+        이미 붙잡지 않은 결정의 늦은 답이나 같은 답의 재전송도 204이며, accept·refuse·revert는 그대로 기억합니다. 다만 refuse나 revert로 거절한 지원은 그 세션에서 끝난 것이라, 그 뒤에 온 accept로 다시 켜지지 않습니다.
+        continue_or_new_order에는 answered만 받습니다. accept·refuse·revert는 422이고 아무것도 기억하지 않습니다(스위치와 관계없는 형식 오류).
+        decision_id가 지금 붙잡은 결정을 가리키면 support는 그 결정의 지원 이름이어야 합니다. 다르면 422이고 아무것도 기억하지 않습니다(스위치를 켰을 때).
+      operationId: sendSupportReaction
+      x-frontend-status: client-only
+      x-backend-status: implemented
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupportReactionRequest"
+            example: { decision_id: d0001, support: lower_screen, reaction: accept }
+      responses:
+        "204":
+          description: 받음(본문 없음). 시연 스위치가 꺼져 있어도 같습니다.
+        "404":
+          description: 없는 세션(시연 스위치를 켰을 때)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { detail: session not found }
+        "410":
+          description: 주문을 완료한 세션(시연 스위치를 켰을 때)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { detail: session_expired }
+        "422":
+          description: 요청 형식 오류, continue_or_new_order에 answered가 아닌 답, 붙잡은 결정과 다른 support(시연 스위치를 켰을 때)
 
   "/api/v1/products":
     "get":
@@ -812,6 +862,11 @@ components:
           oneOf:
             - $ref: "#/components/schemas/TouchInteraction"
             - type: "null"
+        scene_signals:
+          $ref: "#/components/schemas/TouchSceneSignals"
+          description: |
+            선택 필드인 시험 블록입니다. 주문 화면은 VITE_TOUCH_INTERACTION_DRAFT를 켰을 때만 보냅니다.
+            backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 읽고, 꺼져 있으면 받기만 합니다. 형식이 맞지 않아도 요청을 거절하지 않고 읽지 않으며, ai-engine으로는 보내지 않습니다.
 
     TouchInteraction:
       type: object
@@ -859,6 +914,7 @@ components:
         since_last_input_excluding_system_busy_ms: {"type":["integer","null"],"minimum":0,"description":"현재 방문 마지막 누름 이후 주문 loading/saving 및 음성 processing/speaking 시간의 합집합을 뺀 ms. 누름 없음/이력 누락/대상 기간 숨김·중단은 null. 수동 화면 읽기는 제외되지 않음. 음성 listening(이용자 발화) 시간도 제외하지 않음. pause_s 연결은 보류하며 후속 연결 시 listening 또는 마이크 활성 중 None 보호 조건을 제안."}
         voice_auto_off: {"type":["string","null"],"enum":["silence","idle",null],"description":"음성 모드 자동 종료 사유 silence/idle. null은 자동 종료가 아니거나 사유 미관측이며 둘을 구별하지 않음."}
         ui_settings: { $ref: "#/components/schemas/TouchUiSettings" }
+        voice_command_ids: {"type":["array","null"],"items":{"type":"string","minLength":1},"description":"이 세션에서 주문 화면이 음성 API 없이 스스로 처리한 말의 ID 목록(세션 안에서 늘기만 함). 생략 또는 null은 없음. backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 2-2 판단에 읽습니다."}
 
     TouchUiSettings:
       type: object
@@ -905,6 +961,36 @@ components:
             - $ref: "#/components/schemas/VisionFeatures"
             - type: "null"
 
+    TouchSceneSignals:
+      type: object
+      description: |
+        한 구간의 장면 신호입니다(시험 블록). 두 횟수는 4-1과 2-1의 규칙표 입력이 되고, can_offer는 1-1과 1-2의 입력이 됩니다.
+        backend는 같은 세션에서 끝 시각이 최근 touch_span_s(5초, 파일럿 값) 안에 드는 구간들의 횟수를 더합니다. 구간 단위로 셉니다.
+        그 구간 가운데 하나라도 블록이 없거나 값이 null이면 합은 모름입니다. schema_version이 다르거나 형식이 맞지 않는 블록은 읽지 않습니다.
+      required: [schema_version, near_miss_fix_count, zoom_attempt_count, can_offer]
+      properties:
+        schema_version: { type: string, enum: [touch-scene-signals-pilot-v1] }
+        near_miss_fix_count:
+          type: [integer, "null"]
+          minimum: 0
+          description: |
+            이 구간에서 바로 앞 누름의 빗나감을 고친 누름 수입니다(4-1). 빗나감은 대상이 없는 누름이고, 같은 세션의 다음 누름이 그 빗나감의 가장 가까운 후보 가운데 하나를 누르면 바로 고친 것으로 봅니다.
+            시간과 거리의 한계는 두지 않습니다(ai-engine 비전 모듈 touch.py의 정의를 팀에 제안한 것). 대상 정보가 없는 누름이 구간에 있으면 null입니다.
+            backend는 그 합을 fixes_recent로 씁니다.
+        zoom_attempt_count:
+          type: [integer, "null"]
+          minimum: 0
+          description: |
+            이 구간의 확대 시도 수입니다(2-1). 대상이 없는 누름 두 번이 이어지고, 두 번째 누름이 주문 화면의 기존 두 번 누름 간격과 같은 자리 거리 안에 들면 한 번으로 셉니다(글자 두 번 누르기).
+            두 손가락 벌리기는 세지 않습니다. 셀 수 없는 구간은 null입니다. backend는 합이 1 이상이면 zoom_attempt를 true로 봅니다.
+        can_offer:
+          type: [boolean, "null"]
+          description: |
+            주문 화면이 이 구간을 만든 때 묻기(안내 바의 제안 카드)를 띄울 수 있었는지입니다. 화면 자신의 조건(옵션·화면 도움·장바구니·처음으로 창과 크게 보기 미리보기
+            카드가 닫혀 있고, 말로 주문이 꺼져 있고, 안내 메시지가 없고, 주문을 바꿀 수 있음)을 그대로 씁니다. 알 수 없으면 null입니다.
+            backend는 false인 구간에서 1-1 말로 주문과 1-2 화면 내리기 묻기를 열지 않습니다. 다른 행은 읽지 않습니다.
+      example: { schema_version: touch-scene-signals-pilot-v1, near_miss_fix_count: 1, zoom_attempt_count: 0, can_offer: true }
+
     StateScores:
       type: object
       description: 5가지 불편 상태 점수(0~1). 여러 상태가 동시에 높을 수 있음
@@ -927,11 +1013,47 @@ components:
 
     SupportDecision:
       type: object
+      description: |
+        기본 응답은 preset none, requires_confirmation false, decided_by rule_placeholder입니다.
+        backend의 시연 스위치 DECISION_SEND_SUPPORT를 켜면 판단 층 규칙표의 결정을 싣습니다.
+        preset·requires_confirmation은 그 결정의 계약 형식이고, 지원이 화면에 떠 있는 동안 아래 선택 필드 5개가 더해집니다.
+        선택 필드는 값이 없으면 응답에서 빠집니다.
       required: [preset, requires_confirmation, decided_by]
       properties:
         preset: { $ref: "#/components/schemas/UIPreset" }
-        requires_confirmation: { type: boolean, description: true면 사용자 확인 후 적용 }
-        decided_by: { type: string, enum: [rule_placeholder, jev], description: Jev 연동 전에는 rule_placeholder }
+        requires_confirmation:
+          type: boolean
+          description: |
+            true면 사용자 확인 후 적용합니다. 지금 주문 화면은 안내 바의 프리셋을 이 값과 관계없이 먼저 묻고,
+            시연 스위치 응답 가운데 화면이 묻지 않고 실행하는 결정(강조, 남은 단계 안내, 기다림)은 이 값이 false일 때만 묻지 않고 실행합니다.
+            그 결정이 true로 오면 실행하지 않고, 프리셋이 있으면 안내 바가 그 프리셋으로 묻습니다(남은 단계 안내의 step_guide).
+        decided_by: { type: string, enum: [rule_placeholder, jev], description: "Jev 답을 화면 결정에 쓰기 전(그림자 단계)에는 rule_placeholder입니다. 지금 backend는 Jev를 그림자 단계로만 부르므로 시연 스위치를 켜도 rule_placeholder입니다." }
+        name:
+          type: string
+          description: |
+            규칙표의 지원 이름(backend/app/modules/decision/rule_table.py). 시연 스위치를 켰을 때만 옵니다.
+            wait_hold_timer(3-2 기다림), remaining_steps_notice·delay_responsibility_notice(3-1 안내),
+            large_button(4-1 크게 보기 묻기), highlight_next_action(4-2 다음 동작 강조),
+            lower_screen(1-2 화면 내리기 묻기), voice_order(1-1 말로 주문하기 묻기), continue_or_new_order(2-2 처음부터 주문할지 묻기),
+            large_text(2-1 크게 보기 묻기), highlight_large_view_help(2-1 화면 도움 입구 강조)
+            크게 보기는 글자와 버튼을 함께 키우는 지원 하나입니다. large_text와 large_button은 그 지원을 묻는 두 행(2-1, 4-1)의 이름이고, preset도 각각 그 값입니다.
+            lower_screen·voice_order·continue_or_new_order에 맞는 프리셋은 없어서, 이 셋은 preset none, requires_confirmation true와 이 이름으로 묻습니다.
+          examples: [highlight_next_action, lower_screen]
+        decision_id:
+          type: string
+          description: |
+            규칙표 결정의 ID. 같은 결정이 유지되는 동안에는 매 응답에 같은 값이 오고, 새로 열거나 바꾼 결정에는 새 값이 옵니다.
+            시연 스위치를 켰을 때만 옵니다.
+          examples: [d0001]
+        steps_left: { type: integer, minimum: 0, description: 주문이 끝나기 전까지 남은 화면 수, examples: [2] }
+        target_id:
+          type: string
+          description: 지원이 가리키는 대상. cart-add(메뉴 화면에서 옵션 창이 열려 있을 때 담기 버튼), review-open(메뉴 화면에서 옵션 창이 닫혀 있고 장바구니에 메뉴가 있을 때 주문 확인 버튼), order-submit(주문 확인 화면의 주문하기 버튼), cart_progress(안내의 진행 줄), support-toggle(화면 도움 입구)
+          examples: [review-open]
+        message_id:
+          type: string
+          description: 안내 문구 ID. steps_left_notice, delay_responsibility_notice
+          examples: [steps_left_notice]
 
     FeatureWindowResponse:
       type: object
@@ -973,3 +1095,20 @@ components:
       required: [detail]
       properties:
         detail: { type: string }
+
+    SupportReactionRequest:
+      type: object
+      description: 손님이 묻기에 한 답입니다. backend는 시연 스위치 DECISION_SEND_SUPPORT를 켰을 때만 읽습니다.
+      required: [support, reaction]
+      properties:
+        decision_id:
+          type: [string, "null"]
+          description: 답한 묻기의 결정 ID(SupportDecision.decision_id). 없으면 null이고, 빠지면 null로 봅니다.
+        support:
+          type: string
+          enum: [voice_order, lower_screen, large_text, large_button, continue_or_new_order]
+          description: 묻기의 지원 이름(SupportDecision.name). revert는 그 설정을 켠 묻기의 이름입니다. decision_id가 지금 붙잡은 결정을 가리키면 그 결정의 이름과 같아야 합니다.
+        reaction:
+          type: string
+          enum: [accept, refuse, revert, answered]
+          description: accept(예 쪽 버튼), refuse(이대로 두기, 1-1 말로 주문 카드에서는 아니요), revert(키오스크가 켠 설정을 되돌림), answered(2-2 창의 두 버튼). continue_or_new_order에는 answered만 씁니다.

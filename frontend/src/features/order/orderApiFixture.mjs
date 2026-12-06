@@ -37,7 +37,7 @@ export const mutation = (session, suffix, body, options = {}) => ({
 });
 
 export async function installOrderResponses(page, steps) {
-  const queue = [...steps], requests = [], featureRequests = [], speechRequests = [], errors = [];
+  const queue = [...steps], requests = [], featureRequests = [], reactions = [], speechRequests = [], errors = [];
   await page.route('**/backend/**', async route => {
     const request = route.request();
     const parsed = new URL(request.url());
@@ -52,12 +52,17 @@ export async function installOrderResponses(page, steps) {
         support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' },
       }) });
     }
-    // Server speech is asked before each spoken reply. The fixture answers "off", so the browser voice reads.
+    // 손님의 대답(support-reactions)은 화면이 기다리지 않는 알림이라 순서 있는 응답 흐름과 따로 모으고 204로 답합니다.
+    if (actual.method === 'POST' && /^\/api\/v1\/sessions\/[^/]+\/support-reactions$/.test(actual.path)) {
+      reactions.push(actual);
+      return await route.fulfill({ status: 204, body: '' });
+    }
+    // 서버 음성(voice/speech)은 화면이 안내를 읽을 때마다 보내는 요청이라 순서 있는 응답 흐름과 따로 모읍니다. 기본 설정의 backend처럼
+    // 꺼져 있다고(503 speech_disabled) 답하므로 화면은 지금처럼 브라우저 음성으로 읽습니다(voice/serverReplySpeech.ts).
     if (actual.method === 'POST' && /^\/api\/v1\/sessions\/[^/]+\/voice\/speech$/.test(actual.path)) {
       speechRequests.push(actual);
-      return await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({
-        code: 'speech_disabled', detail: '서버 음성 안내가 꺼져 있습니다.',
-      }) });
+      return await route.fulfill({ status: 503, contentType: 'application/json',
+        body: JSON.stringify({ code: 'speech_disabled', detail: '서버 음성 안내가 꺼져 있습니다.' }) });
     }
     requests.push(actual);
     try {
@@ -73,5 +78,5 @@ export async function installOrderResponses(page, steps) {
       await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ detail: '테스트 응답 불일치' }) });
     }
   });
-  return { requests, featureRequests, speechRequests, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
+  return { requests, featureRequests, reactions, speechRequests, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
 }

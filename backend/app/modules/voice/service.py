@@ -953,6 +953,8 @@ class VoiceService:
             record, created = self._repository.accept(
                 session_id, key, fingerprint,
                 is_completed=lambda: completed,
+                # The cart as this request finds it, under the same guard (the judgment layer's 2-2 row reads it).
+                cart_items=lambda: self._ordering.state(session_id).cart.total_quantity,
             )
         accepted = VoiceRequestAccepted(
             request_id=record.request_id, accepted_at=record.accepted_at
