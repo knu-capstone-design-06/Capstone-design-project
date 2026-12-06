@@ -9,10 +9,13 @@ of iod_ratio_start / dyaw_start_deg / dpitch_start_deg) -> the face values blank
 is someone else's (columns.FACE_VALUE_COLUMNS, face_in_primary False) -> shoulders, mouth_motion (its face run starts
 again on a row that starts a new user, events.starts_new_user) -> the main user's
 face size against the running reference (iod_ratio_user, columns.FaceSizeRef; it starts again with a new main-user
-track and a new touch-log session) -> the main user's head pitch against that user's first face after the same
+track and a new touch-log session, a later main user of the session from its own press, and a walk-up found by a size
+reference starts every reference of the user again) -> the main user's head pitch against that user's first face
+after the same
 anchors (dpitch_user_deg, columns.PitchRef; the gate of face_approach reads it) -> touch counts since the previous row (touch.py). Each part that is not
 available (no ONNX model, blendshapes off, no touch log) leaves its columns blank or absent, so the events layer treats
-the cue as missing ('모름'), never as 'absent'.
+the cue as missing ('모름'), never as 'absent' (except --aid-start-only: a switched-off stretch answers aid_use false
+with a pointer to its start judgment, aid_confirm.py).
 
 Per window (WindowJudge.evaluate, one every params.segment_s; the runners add one shorter window for the input's last
 stretch, marked 'partial'): situation.assess over [t - window_s, t] with the reasons of an 'unknown' (unknown_reasons),
@@ -66,7 +69,7 @@ class FrameChain:
     timing (ms_heads, ms_head_dir, ms_chain = wall time of this whole step, cpu_ms_chain = process CPU time)."""
 
     def __init__(self, models, params, heads=None, direction=None, timeline=None, blendshapes: bool = False,
-                 source_kind: str = "", aids=None, phones=None):
+                 source_kind: str = "", aids=None, phones=None, aid_confirm=None):
         from .features import Observer          # OpenCV; imported here so the window part loads without it
         self.capture = _Capture(models)
         self.observer = Observer(self.capture)
@@ -74,6 +77,7 @@ class FrameChain:
         self.heads, self.direction, self.timeline = heads, direction, timeline
         self.aids = aids                        # walking-aid detector (app/inference/aid.py) or None: columns absent
         self.phones = phones                    # phone detector (app/inference/phone.py) or None: columns absent
+        self.aid_confirm = aid_confirm          # wheelchair confirm step (aid_confirm.py) or None: off
         self.phone_k = 0                        # processed frames since the start: the detector runs every
                                                 # params.phone_every-th of them
         self.blendshapes = bool(blendshapes)
@@ -107,6 +111,10 @@ class FrameChain:
                 self.pitch_ref.reset()
                 self.change.reset()
                 self.aid_carry.reset()
+                if self.aid_confirm is not None:   # its hold starts only on rows from here on (aid_confirm.py)
+                    self.aid_confirm.reset = (t, session)
+            if self.aid_confirm is not None and session is not None and session != self.session:
+                self.aid_confirm.new_start(t, session)   # --aid-start-only: the session's judgment starts again
             if session is not None:
                 self.session = session
         row, _ = self.observer.process(frame, source_kind=self.source_kind)
@@ -136,11 +144,18 @@ class FrameChain:
                     if col in row:
                         row[col] = None
             row.update(self.change.update(row))
+            if self.aid_confirm is not None:     # --aid-start-only: a counted change of main user starts it again
+                self.aid_confirm.row_change(row, self.session)
             if starts_new_user(row):            # a new user's mouth baseline is its own: the face run starts again
                 self.mouth.reset()
             row["ms_heads"] = sum(heads.ms.values())
         row.update(C.shoulder_columns(inf.pose if inf is not None else None))
-        if self.aids is not None:
+        if self.aids is not None and self.aid_confirm is not None and self.aid_confirm.start_skip():
+            # --aid-start-only: the stretch was judged without an aid; the detector does not run (blank columns)
+            row.update(dict.fromkeys(C.AID_COLUMNS + C.AID_HEAD_COLUMNS
+                                     + (C.AID_CARRY_COLUMNS if self.p.aid_rule == HEAD_CENTRE_CARRY else ())))
+            row["ms_aids"] = None
+        elif self.aids is not None:
             aids = self.aids(frame.image)
             row.update(C.aid_columns(aids, inf.pose if inf is not None else None, row.get("primary_box"),
                                      self.heads is not None, self.p.aid_person_min))
@@ -149,6 +164,8 @@ class FrameChain:
             elif self.p.aid_rule == HEAD_CENTRE_CARRY:   # the same, followed through the rows without the head box
                 # while the main user's head box or any body is seen (features.Observer writes body_state on every row)
                 row.update(self.aid_carry.update(t, aids, row.get("primary_box"), row.get("body_state") == SEEN))
+            if self.aid_confirm is not None:    # the confirm reader's input image of the main user (no reading)
+                self.aid_confirm.add_row(row, frame.image, aids)
             row["ms_aids"] = sum(aids.ms.values())
         if self.phones is not None:             # the main user's phone: the head box and the pose's hands
             if self.phone_k % self.p.phone_every == 0:
@@ -163,10 +180,21 @@ class FrameChain:
         face_seen = row.get("face_state") == SEEN and row.get("face_in_primary") is not False
         scores = inf.blendshapes if (self.blendshapes and face_seen and inf is not None) else None
         row["mouth_motion"] = self.mouth.update(t, scores)
-        row["iod_ratio_user"] = self.size_ref.update(row, self._pressed(t), self.timeline is not None)
-        row["dpitch_user_deg"] = self.pitch_ref.update(row, self._pressed(t))
+        logged = self.timeline is not None                  # a touch log: the press anchors the references
+        pressed, press_t = self._pressed(t)
+        # Both size references are asked before the pitch is read, so that a walk-up found by either one (a new user,
+        # columns.FaceSizeRef) starts every reference of the user again before the row's three values are written.
+        row["iod_ratio_user"] = self.size_ref.update(row, pressed, logged, press_t)
+        if self.size_ref.walked_up:
+            self.head_ref.new_user(row)
+            self.pitch_ref.new_user(row)
         if self.heads is not None:
-            row["head_ratio_user"] = self.head_ref.update(row, self._pressed(t), self.timeline is not None)
+            row["head_ratio_user"] = self.head_ref.update(row, pressed, logged, press_t)
+            if self.head_ref.walked_up:                     # found by the head box after the face size was read
+                self.size_ref.new_user(row)                 # against the earlier user: read again as the new user's
+                self.pitch_ref.new_user(row)
+                row["iod_ratio_user"] = self.size_ref.update(row, pressed, logged, press_t)
+        row["dpitch_user_deg"] = self.pitch_ref.update(row, pressed, logged, press_t)
         if self.timeline is not None:
             counts = self.timeline.counts(self.prev_t, t)
             row["tap_count"] = None if counts is None else counts["tap_count"]
@@ -176,13 +204,15 @@ class FrameChain:
         row["cpu_ms_chain"] = (time.process_time() - cpu0) * 1000.0
         return row
 
-    def _pressed(self, t: float) -> bool:
-        """Whether the face-size reference collects at t: always without a touch log; with one, once the touch-log
-        session at t has had a press (its first press anchors the reference, so walking up is left out)."""
+    def _pressed(self, t: float) -> tuple:
+        """(whether the user references collect at t, the latest press at t). Without a touch log (True, None); with
+        one, they collect once the touch-log session at t has had a press (its first press anchors the reference, so
+        walking up is left out), and the press time lets a later main user of the session wait for its own press
+        (columns._UserAnchor)."""
         if self.timeline is None:
-            return True
+            return True, None
         press, since = self.timeline.last_press(t), self.timeline.session_since(t)
-        return press is not None and (since is None or press >= since)
+        return press is not None and (since is None or press >= since), press
 
 
 # --- why a window is 'unknown' (mirrors the rules of situation.py; tests check it against assess) ------------------
@@ -350,8 +380,9 @@ class WindowJudge:
     """Per-window evaluation with the session state of the rule table carried from window to window; a new sessionId
     in the touch log starts the state again and limits the rows to that session (tree section 4 ①)."""
 
-    def __init__(self, bundle, timeline=None, session_id: str = "replay", jev=None):
+    def __init__(self, bundle, timeline=None, session_id: str = "replay", jev=None, aid_confirm=None):
         self.b = bundle
+        self.aid_confirm = aid_confirm        # wheelchair confirm step (aid_confirm.py) or None: off
         self.timeline = timeline
         self.session_id = session_id          # the contract view's session_id
         self.state = R.SessionState()
@@ -382,9 +413,13 @@ class WindowJudge:
         return seg, recent, {"name": screen, "steps_left": steps_left, "pause_s": pause,
                              "options_open": tl.options_open_at(t_end)}, progress, flags
 
-    def evaluate(self, rows: list, t_end: float, segment_s: float | None = None) -> dict:
+    def evaluate(self, rows: list, t_end: float, segment_s: float | None = None, confirm_images=None,
+                 confirm_session: str | None = None) -> dict:
         """One window record. segment_s = the length of this window's segment (rows and touch counts); default the
-        bundle's segment_s. A shorter one (the input's last stretch) is recorded as record['partial']."""
+        bundle's segment_s. A shorter one (the input's last stretch) is recorded as record['partial'].
+        confirm_images = AidConfirm.snapshot of the rows (the wheelchair confirm step read later on live.py's release
+        worker); None = the step's kept images now. confirm_session = the session id the window's release names
+        (live.py, where this judge has no touch log): the confirm step's hold ends at a new one (aid_confirm.py)."""
         w0 = time.perf_counter()
         p, sp = self.b.chain, self.b.situation
         seg_len = p.segment_s if segment_s is None else segment_s
@@ -402,6 +437,7 @@ class WindowJudge:
             rows = [r for r in rows if float(r["t_s"]) >= session_start]
         seg_rows = [r for r in rows if t_end - seg_len < float(r["t_s"]) <= t_end]
         turns = None                                   # head turns of the window (observation only)
+        confirm = None                                 # the wheelchair confirm step's result (aid_confirm.py)
         gaze = facing(seg_rows, sp)                    # the rule table's gaze gate
         away = away_from_screen(seg_rows, sp)          # phone_use's hand path
         if sp is None:
@@ -412,8 +448,15 @@ class WindowJudge:
                                  approach_ratio_min=p.approach_ratio_min, aid_use_min=p.aid_use_min,
                                  seated_head_cy_min=p.seated_head_cy_min, head_down_pitch_min=p.head_down_pitch_min,
                                  head_approach_ratio_min=p.head_approach_ratio_min, segment_s=p.segment_s,
-                                 away=away, aid_rule=p.aid_rule, aid_head_min=p.aid_head_min)
+                                 away=away, aid_rule=p.aid_rule, aid_head_min=p.aid_head_min,
+                                 seated_head_size_k=p.seated_head_size_k, seated_head_adj_min=p.seated_head_adj_min)
             reasons = unknown_reasons(rows, t_end, sp) if out["name"] == UNKNOWN else []
+            if self.aid_confirm is not None and self.aid_confirm.start_only:   # the window's session: aid_confirm.py
+                confirm = self.aid_confirm.check_start(out, rows, t_end, sp, p, confirm_images,
+                                                       log_session if confirm_session is None else confirm_session)
+            elif self.aid_confirm is not None:   # before the rule table reads the tags
+                confirm = self.aid_confirm.check(out, rows, t_end, sp, p, confirm_images, session_reset,
+                                                 confirm_session)
             turns = [{"event_id": e["event_id"], "kind": e["kind"], "t_start": e["t_start"], "t_end": e["t_end"],
                       "obs": e["obs"]} for e in events if e["kind"] in TURN_KINDS]
         situation = situation_view(out, reasons)
@@ -455,6 +498,8 @@ class WindowJudge:
         }
         if seg_len != p.segment_s:
             record["partial"] = {"segment_s": round(seg_len, 4)}
+        if self.aid_confirm is not None:
+            record["aid_confirm"] = confirm
         record["contract"] = to_contract(record, self.session_id)
         record["ms_window"] = (time.perf_counter() - w0) * 1000.0
         return record

@@ -813,6 +813,188 @@ class ColumnsTests(unittest.TestCase):
         self.assertIsNone(ref.update(row(80.0)))
         self.assertEqual(ref.update(row(80.0)), 1.0)
 
+    def test_a_new_main_user_waits_for_its_own_press(self):
+        """One user per reference: the reference belongs to one user and starts at that user's press. A (track 1)
+        pressed at 0.5 s; B (track 2, a new main user) walks up inside the same pressed session: its rows are neither
+        compared nor collected until
+        a press at or after its start (7.0 s), then it has its own reference. A press of A's that comes before B's start
+        does not open B's reference. The session's first track keeps the session's press (a press before the track
+        started counts, as before); without a touch log (no press anchor) B is compared from its own track start, as
+        before. The head-box reference and the pitch reference follow the same anchor."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def row(t, track, iod, **kw):
+            return {"t_s": t, "face_state": SEEN, "iod_px": iod, "primary_track": track, "pitch_deg": iod - 40.0,
+                    "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 200.0), **kw}
+        a = [row(1.0 + 0.1 * k, 1, 40.0) for k in range(20)]                 # track 1 starts after the press at 0.5 s
+        walk = [row(4.5 + 0.1 * k, 2, 20.0 + 2.0 * k) for k in range(16)]     # B: 20 .. 50 px
+        b = [row(7.0 + 0.1 * k, 2, 50.0) for k in range(5)]
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in a]
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)               # the session's first user: as before
+            self.assertEqual([ref.update(r, True, True, 0.5) for r in walk], [None] * 16, cls.__name__)
+            self.assertEqual((ref.n, ref.since), (0, 4.5), cls.__name__)       # the walk-up is not collected
+            self.assertEqual([ref.update(r, True, True, 7.0) for r in b], [None, 1.0, 1.0, 1.0, 1.0], cls.__name__)
+            old = cls(near_min=1.2)                                            # no touch log: from the track start
+            for r in a + walk:
+                last = old.update(r)
+            self.assertGreater(last, 1.2, cls.__name__)
+        pitch = PitchRef()
+        [pitch.update(r, True, True, 0.5) for r in a]
+        self.assertEqual([pitch.update(r, True, True, 0.5) for r in walk[:3]], [None] * 3)
+        self.assertEqual([pitch.update(r, True, True, 7.0) for r in b[:2]], [0.0, 0.0])   # B's level at its press
+
+    def test_the_base_is_the_size_at_which_the_user_stands(self):
+        """The settle gate: the press comes while the user is still coming in (eyes 60 to 90 px, main_user_settled
+        False); those rows are neither compared nor collected, and the base is the size at which the user stands
+        (90 px from the first settled row). 62fd991 / aca10213 took the walk-in size after the press as the base and
+        read the user standing at the kiosk as an approach (90 / 60). The head-box reference and the pitch reference
+        take the same rows. A row without main_user_settled (no head detector) is read as before."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def row(t, iod, settled, pitch=0.0):
+            return {"t_s": t, "face_state": SEEN, "iod_px": iod, "primary_track": 1, "main_user_settled": settled,
+                    "pitch_deg": pitch, "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 300.0)}
+        walk = [row(1.0 + 0.1 * k, 60.0 + 2.0 * k, False, 10.0) for k in range(15)]   # 60 .. 88 px, looking up
+        stand = [row(2.5 + 0.1 * k, 90.0, True) for k in range(10)]
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.08)
+            self.assertEqual([ref.update(r, True, True, 0.9) for r in walk], [None] * 15, cls.__name__)
+            self.assertEqual(ref.n, 0, cls.__name__)
+            got = [ref.update(r, True, True, 0.9) for r in stand]
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)               # standing reads 1, not 1.5
+            self.assertAlmostEqual(ref.update(row(3.5, 100.0, "True"), True, True, 0.9), 100.0 / 90.0,
+                                   msg=cls.__name__)                           # rows.csv text; a lean still reads
+        pitch = PitchRef()
+        self.assertEqual([pitch.update(r, True, True, 0.9) for r in walk], [None] * 15)
+        self.assertEqual(pitch.update(stand[0], True, True, 0.9), 0.0)        # the level standing, not looking up
+        self.assertEqual(pitch.update(row(2.6, 90.0, True, 25.0), True, True, 0.9), 25.0)
+        plain = FaceSizeRef(near_min=1.08)                                     # no column: the gate cannot apply
+        got = [plain.update({k: v for k, v in r.items() if k != "main_user_settled"}, True, True, 0.9) for r in walk]
+        self.assertEqual(got[:2], [None, 1.0 + 1 / 30])
+
+    def test_the_bin_that_settled_the_user_seeds_the_reference(self):
+        """The settle gate with real settling (MainUserChange's Settle on the head-box height, 1-s bins), not supplied
+        flags: the head box grows over 0-1 s and 1-2 s and stops in 2-3 s, so the user stands from 3.0 s, where
+        main_user_settle_from_s says 2.0. On that first settled row the size references first take the rows of the
+        bin 2-3 s (eyes 50 and 56 px, 12 % apart: kept out of each other row by row, not as one batch), not the
+        walk-up rows before it (30 to 49 px); the user leans in on exactly that row (eyes 67.2 px, head box 1.25
+        times), and it reads as a lean against the bin (kept out of the reference) instead of becoming the base. The
+        same with the cells as rows.csv gives them back (text, blank cells)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange
+
+        def height(k):                                     # head-box height, 10 rows per second
+            if k < 10:
+                return 0.20 + 0.01 * k                     # 0-1 s: walking up (median 0.245)
+            if k < 20:
+                return min(0.30 + 0.01 * (k - 10), 0.35)   # 1-2 s: still growing (median 0.345)
+            return 0.34 if k < 30 else 0.425               # 2-3 s: not above 0.345, settled at 3.0 s; then a lean
+
+        def iod(k):
+            return 30.0 + k if k < 20 else (50.0 if k % 2 == 0 else 56.0) if k < 30 else 67.2   # 67.2 = 1.2 x 56
+        change, rows = MainUserChange(segment_s=1.0), []
+        for k in range(40):
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "iod_px": iod(k),
+                   "primary_track": 1, "primary_box": (0.4, 0.2, 0.6, 0.2 + height(k)), "body_state": SEEN,
+                   "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        self.assertEqual([r["main_user_settled"] for r in rows].index(True), 30)
+        self.assertEqual([r["main_user_settle_from_s"] for r in rows[::10]], [0.0, 1.0, 2.0, 2.0])
+
+        def cell(v):
+            return "" if v is None else str(v)
+        text = [dict(r, t_s=cell(r["t_s"]), main_user_settled=cell(r["main_user_settled"]),
+                     main_user_settle_from_s=cell(r["main_user_settle_from_s"]),
+                     primary_box=";".join(str(x) for x in r["primary_box"])) for r in rows]
+        for given in (rows, text):
+            face, head = FaceSizeRef(near_min=1.08), HeadSizeRef(near_min=1.08)
+            got = [(face.update(r, True, True, 0.5), head.update(r, True, True, 0.5)) for r in given]
+            self.assertEqual(got[:30], [(None, None)] * 30)
+            # eyes against 56 px (the upper half of the bin alone) and the head box against 0.34
+            self.assertEqual([tuple(None if v is None else round(v, 6) for v in q) for q in got[30:]],
+                             [(1.2, 1.25)] * 10)
+
+    def test_the_pitch_level_is_the_median_of_the_settling_bin(self):
+        """The pitch level is the median pitch of the user's eligible rows of the bin that settled the user: the head box
+        stays the same (the bin 1-2 s settles the user at 2.0 s), the press is at 0.5 s, the head looks up 10 deg while
+        coming in and moves within the bin (5, -3, 9, 1, 7, 2, 8, 3, 6, 4 deg: median 4.5, unlike its first 5, last 4,
+        smallest -3 and largest 9), then holds 10 deg. The level is 4.5 and the later rows read 5.5."""
+        from app.modules.vision.columns import MainUserChange, PitchRef
+        in_bin = (5.0, -3.0, 9.0, 1.0, 7.0, 2.0, 8.0, 3.0, 6.0, 4.0)
+        change, level, got = MainUserChange(segment_s=1.0), PitchRef(), []
+        for k in range(40):
+            pitch = -10.0 if k < 10 else in_bin[k - 10] if k < 20 else 10.0
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "pitch_deg": pitch, "primary_track": 1,
+                   "primary_box": (0.4, 0.2, 0.6, 0.54), "body_state": SEEN, "head_boxes": []}
+            row.update(change.update(row))
+            got.append(level.update(row, True, True, 0.5))
+        self.assertEqual(got[:20], [None] * 20)            # not standing yet
+        self.assertEqual(level.ref, 4.5)
+        self.assertEqual(got[20:], [5.5] * 20)
+
+    def test_the_settling_bin_forms_the_reference_as_one_batch(self):
+        """No row of the bin that settled the user is kept out against an earlier row of the same bin: the head box
+        stays 0.34 high except one 0.28 box at 1.0 s, and the eyes are 40 px except one 30 px row at 1.0 s (the user
+        turning), so the bin 1-2 s settles the user at 2.0 s. Taken as one batch, the bin gives the references 40 px
+        and 0.34, and the user standing still reads 1.0; taken row by row with the keep-out, the first small row would
+        be the reference and every later row would stay out (40 / 30 = 1.33 and 0.34 / 0.28 = 1.21, above 1.2)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange
+        change, rows = MainUserChange(segment_s=1.0), []
+        for k in range(40):
+            iod, h = (30.0, 0.28) if k == 10 else (40.0, 0.34)
+            row = {"t_s": round(0.1 * k, 4), "face_state": SEEN, "iod_px": iod, "primary_track": 1,
+                   "primary_box": (0.4, 0.2, 0.6, 0.2 + h), "body_state": SEEN, "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        self.assertEqual(([r["main_user_settled"] for r in rows].index(True), rows[20]["main_user_settle_from_s"]),
+                         (20, 1.0))
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in rows]
+            self.assertEqual([None if q is None else round(q, 6) for q in got[20:]], [1.0] * 20, cls.__name__)
+
+    def test_a_smaller_face_that_grows_after_a_loss_is_a_new_user(self):
+        """The walk-up rule: the reference is kept (the same track goes on, or a reacquisition in the same place)
+        while A leaves and B walks up. B's face comes back after the main user's face was lost for longer than
+        max_gap_s, smaller than the reference beyond 1 / near_min, and grows past near_min before any press: that row starts the
+        reference again as for a new user (walked_up), and B waits for its own press. The same user who comes back
+        smaller (a turn) and presses before leaning in keeps the reference and its lean."""
+        from app.modules.vision.columns import FaceSizeRef
+
+        def row(t, iod, track=1, **kw):
+            return {"t_s": round(t, 4), "face_state": SEEN if iod else NOT_SEEN, "iod_px": iod,
+                    "primary_track": track, **kw}
+        a = [row(0.1 * k, 40.0) for k in range(30)]
+        gone = [row(3.0 + 0.1 * k, None) for k in range(15)]                  # 1.5 s without the main user's face
+        for keep in ({}, {"main_user_reacquired": True}):                     # the track goes on; a reacquisition
+            ref = FaceSizeRef(near_min=1.2, max_gap_s=1.0)
+            [ref.update(r, True, True, 0.5) for r in a + gone]
+            track = 2 if keep else 1
+            walk = [row(4.5, 24.0, track, **keep)] + [row(4.5 + 0.1 * k, 24.0 + 2.0 * k, track) for k in range(1, 14)]
+            got = [ref.update(walk[0], True, True, 0.5)]
+            self.assertAlmostEqual(got[0], 0.6, msg=keep)                     # smaller than 1 / 1.2: marked
+            self.assertEqual(ref.small_t, 4.5)
+            got += [ref.update(r, True, True, 0.5) for r in walk[1:]]
+            k = next(i for i, r in enumerate(walk) if r["iod_px"] / 40.0 > 1.2)
+            self.assertTrue(all(q is not None and q <= 1.2 for q in got[:k]), keep)
+            self.assertEqual(got[k:], [None] * (len(walk) - k), keep)        # grown past 1.2: a new user, waiting
+            self.assertEqual(ref.since, walk[k]["t_s"])
+            self.assertEqual([ref.update(row(7.0 + 0.1 * j, 50.0, track), True, True, 7.0) for j in range(3)],
+                             [None, 1.0, 1.0])
+        same = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                       # the same user, back smaller, presses
+        [same.update(r, True, True, 0.5) for r in a + gone]
+        self.assertAlmostEqual(same.update(row(4.5, 30.0), True, True, 0.5), 0.75)
+        self.assertAlmostEqual(same.update(row(4.6, 40.0), True, True, 4.6), 1.0)   # the press ends the mark
+        self.assertAlmostEqual(same.update(row(5.0, 52.0), True, True, 4.6), 1.3)   # then a lean is a lean
+        short = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                      # a loss of 0.5 s is no loss
+        [short.update(r, True, True, 0.5) for r in a + gone[:5]]
+        self.assertAlmostEqual(short.update(row(3.5, 24.0), True, True, 0.5), 0.6)
+        self.assertIsNone(short.small_t)
+        nolog = FaceSizeRef(near_min=1.2, max_gap_s=1.0)                      # no touch log: no walk-up rule
+        [nolog.update(r) for r in a + gone]
+        self.assertIsNotNone([nolog.update(r) for r in [row(4.5, 24.0)] + [row(4.6 + 0.1 * j, 52.0) for j in range(3)]][-1])
+        self.assertIsNone(nolog.small_t)
+
     def test_head_pitch_reference_is_the_main_users_own_first_face(self):
         """dpitch_user_deg: pitch against the same main user's first face after the anchor. User A walks in looking up
         (-15 deg); user B, a new main-user track in the same session, operates level (+10 deg) and reads 0, not 25.
@@ -901,6 +1083,27 @@ class ColumnsTests(unittest.TestCase):
         standing = walking[:10] + [0.20] * 30                      # grows, then stays
         self.assertIs(run(walking)["main_user_prev_settled"], False)
         self.assertIs(run(standing)["main_user_prev_settled"], True)
+
+    def test_main_user_settled_marks_the_rows_after_the_user_stood_at_the_kiosk(self):
+        """main_user_settled on every row of a main-user track: False while the head box grows bin over bin (and on
+        the bin that settles it), True from the first row after it; a new main user starts again at False, a
+        reacquisition in place keeps True; no track, no value."""
+        from app.modules.vision.columns import MainUserChange
+        ch = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0)
+        heights = [0.10 + 0.01 * i for i in range(10)] + [0.20] * 30      # grows in the first bin, then stays
+        out = [ch.update({"t_s": round(0.1 * i, 6), "primary_track": 1, "primary_box": (0.4, 0.1, 0.6, 0.1 + h),
+                          "body_state": SEEN, "head_boxes": []}) for i, h in enumerate(heights)]
+        flags = [o["main_user_settled"] for o in out]
+        self.assertFalse(any(flags[:30]))              # bins 1-2 grow over the bin before, bin 3 (not above) settles
+        self.assertTrue(all(flags[30:]))
+        same = ch.update({"t_s": 4.2, "primary_track": 2, "primary_box": (0.4, 0.1, 0.6, 0.3), "body_state": SEEN,
+                          "head_boxes": []})
+        self.assertEqual((same["main_user_reacquired"], same["main_user_settled"]), (True, True))
+        new = ch.update({"t_s": 6.0, "primary_track": 3, "primary_box": (0.0, 0.5, 0.2, 0.8),
+                         "body_state": NOT_SEEN, "head_boxes": []})
+        self.assertIs(new["main_user_settled"], False)
+        self.assertIsNone(ch.update({"t_s": 6.1, "primary_track": None, "body_state": NOT_SEEN,
+                                     "head_boxes": []})["main_user_settled"])
 
     def test_a_reacquisition_needs_the_body_kept_through_the_gap(self):
         """Same place after the head track ended: the same person when the body stayed in view, a new customer when
@@ -1014,6 +1217,108 @@ class ColumnsTests(unittest.TestCase):
         self.assertIsNone(ref.update({**row, "primary_track": 2, "iod_px": 44.0, "main_user_stitched": True}))
         self.assertAlmostEqual(ref.update({**row, "primary_track": 3, "iod_px": 48.4, "main_user_reacquired": True}),
                                1.1)                                # the reference 44 px of track 2 is kept
+
+    def test_a_stitch_keeps_the_press_the_same_customer_made(self):
+        """With a touch log: a stitched break is the same customer (main_user_stitched), so the size references start
+        their values again on the new track but keep the press that customer already made; the customer is compared
+        again without a second press and a later lean reads. This holds for the session's first user (since None, the
+        session's press) and for a later user who pressed after its own start. Any other new track that is not
+        reacquired waits for its own press, a swap before the earlier user settled (main_user_prev_settled False)
+        included: that swap is no counted change, but no evidence of the same customer either. The pitch reference
+        keeps its level through the stitch."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, PitchRef
+
+        def r6(values):
+            return [None if q is None else round(q, 6) for q in values]
+
+        def row(t, track, iod, pitch=0.0, **kw):
+            return {"t_s": round(t, 4), "face_state": SEEN, "iod_px": iod, "primary_track": track, "pitch_deg": pitch,
+                    "primary_box": (0.4, 0.2, 0.6, 0.2 + iod / 200.0), **kw}
+        change = {"main_user_prev_track": 1, "main_user_reacquired": False, "main_user_prev_settled": True,
+                  "main_user_stitched": False}
+        a = [row(1.0 + 0.1 * k, 1, 40.0) for k in range(20)]           # the press at 0.5 s anchors track 1
+        for cls in (FaceSizeRef, HeadSizeRef):
+            for marks in ({"main_user_stitched": True}, {"main_user_stitched": "True"}):
+                ref = cls(near_min=1.2)
+                [ref.update(r, True, True, 0.5) for r in a]
+                after = [row(3.0, 2, 44.0, **{**change, **marks})] + [row(3.0 + 0.1 * k, 2, 44.0) for k in range(1, 10)]
+                got = r6(ref.update(r, True, True, 0.5) for r in after)
+                self.assertEqual(got[:2], [None, 1.0], (cls.__name__, marks))   # starts again, no second press
+                self.assertIsNone(ref.since)
+                self.assertAlmostEqual(ref.update(row(4.0, 2, 57.2), True, True, 0.5), 1.3, msg=(cls.__name__, marks))
+            for marks in ({}, {"main_user_prev_settled": False}, {"main_user_prev_settled": "False"}):
+                new = cls(near_min=1.2)                                 # a new customer: waits for its own press
+                [new.update(r, True, True, 0.5) for r in a]
+                got = [new.update(row(3.0 + 0.1 * k, 2, 44.0, **({**change, **marks} if k == 0 else {})), True, True,
+                                  0.5) for k in range(10)]
+                self.assertEqual((got, new.since), ([None] * 10, 3.0), (cls.__name__, marks))
+            later = cls(near_min=1.2)                                   # B started at 3.0 s and pressed at 5.0 s
+            [later.update(r, True, True, 0.5) for r in a]
+            [later.update(row(3.0 + 0.1 * k, 2, 44.0, **(change if k == 0 else {})), True, True, 0.5) for k in range(20)]
+            got = r6(later.update(row(5.0 + 0.1 * k, 2, 44.0), True, True, 5.0) for k in range(5))
+            self.assertEqual(got[:2], [None, 1.0], cls.__name__)
+            stitched = {**change, "main_user_prev_track": 2, "main_user_stitched": True}
+            got = r6(later.update(row(6.0 + 0.1 * k, 3, 44.0, **(stitched if k == 0 else {})), True, True, 5.0)
+                     for k in range(3))
+            self.assertEqual((got, later.since), ([None, 1.0, 1.0], 3.0), cls.__name__)   # B's press still holds
+        for marks, want in (({"main_user_stitched": True}, [5.0, 9.0]), ({"main_user_prev_settled": False}, [None] * 2)):
+            pitch = PitchRef()
+            [pitch.update(r, True, True, 0.5) for r in a]
+            got = [pitch.update(row(3.0, 2, 44.0, 5.0, **{**change, **marks}), True, True, 0.5),
+                   pitch.update(row(3.1, 2, 44.0, 9.0), True, True, 0.5)]
+            self.assertEqual(got, want, marks)                          # the level kept, or a new user waiting
+
+    def test_an_early_swap_to_another_customer_waits_for_that_customers_press(self):
+        """Real change marks (MainUserChange): A appears at 0.0 s, presses at 0.4 s and is gone after 0.5 s, before A
+        settled; B starts a track elsewhere at 1.6 s (main_user_prev_settled False, neither reacquired nor stitched)
+        and stands without pressing. The swap is no counted change, but B is another customer: B's three references
+        stay unknown, waiting for a press at or after 1.6 s."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange, PitchRef
+        here, there = (0.40, 0.20, 0.60, 0.50), (0.05, 0.25, 0.25, 0.55)
+        change = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0, shift_max=1.0, size_max=0.3)
+        rows = []
+        for k in range(46):
+            t = round(0.1 * k, 4)
+            track, box = (1, here) if t <= 0.5 else (None, None) if t < 1.6 else (2, there)
+            seen = SEEN if track else NOT_SEEN
+            row = {"t_s": t, "face_state": seen, "iod_px": 40.0 if track else None, "pitch_deg": 0.0 if track else None,
+                   "primary_track": track, "primary_box": box, "body_state": seen, "head_boxes": []}
+            rows.append({**row, **change.update(row)})
+        (swap,) = [r for r in rows if r["main_user_prev_track"] is not None]
+        self.assertEqual((swap["t_s"], swap["main_user_prev_settled"], swap["main_user_reacquired"],
+                          swap["main_user_stitched"]), (1.6, False, False, False))
+        self.assertIs(rows[-1]["main_user_settled"], True)             # B stands from 3.6 s
+        refs = (FaceSizeRef(near_min=1.2), HeadSizeRef(near_min=1.2), PitchRef())
+        got = [[ref.update(r, True, True, 0.4) for ref in refs] for r in rows]
+        self.assertEqual(got[16:], [[None] * 3] * 30)
+
+    def test_held_rows_of_an_earlier_customer_never_seed_a_reacquired_track(self):
+        """A (head box 0.30 high, eyes 40 px) presses at 0.5 s and is gone after 1.1 s, before A settled; a body stays
+        in view. B appears at 2.2 s in an overlapping box 0.40 high (IoU 0.75: reacquired) with eyes 52 px. Closing
+        A's open bin settles the track on B's first row, but A's held rows of that bin (1.0-1.1 s) are dropped at the
+        new track: B's reference comes from B's own rows (B reads 1.0, not 52 / 40 = 1.3 kept out for good), and B's
+        pitch level is B's own first face row (A looked 10 deg down, B looks level)."""
+        from app.modules.vision.columns import FaceSizeRef, HeadSizeRef, MainUserChange, PitchRef
+        a_box, b_box = (0.40, 0.20, 0.60, 0.50), (0.40, 0.20, 0.60, 0.60)
+        change = MainUserChange(iou_min=0.3, max_gap_s=1.0, window_s=2.0, segment_s=1.0)
+        rows = []
+        for k in range(35):
+            t = round(0.1 * k, 4)
+            track, box, iod = (1, a_box, 40.0) if t <= 1.1 else (None, None, None) if t < 2.2 else (2, b_box, 52.0)
+            row = {"t_s": t, "face_state": SEEN if iod else NOT_SEEN, "iod_px": iod, "primary_track": track,
+                   "primary_box": box, "body_state": SEEN, "body_unseen_s": 0.0, "head_boxes": [],
+                   "pitch_deg": None if iod is None else 10.0 if track == 1 else 0.0}
+            rows.append({**row, **change.update(row)})
+        b = next(i for i, r in enumerate(rows) if r["primary_track"] == 2)
+        self.assertEqual((rows[b]["main_user_reacquired"], rows[b]["main_user_settled"],
+                          rows[b]["main_user_settle_from_s"]), (True, True, 1.0))
+        for cls in (FaceSizeRef, HeadSizeRef):
+            ref = cls(near_min=1.2)
+            got = [ref.update(r, True, True, 0.5) for r in rows]
+            self.assertEqual([None if q is None else round(q, 6) for q in got[b:]], [None] + [1.0] * (len(rows) - b - 1),
+                             cls.__name__)
+        level = PitchRef()
+        self.assertEqual([level.update(r, True, True, 0.5) for r in rows][b:], [0.0] * (len(rows) - b))
 
     def test_a_reacquisition_allows_body_dropouts_up_to_the_track_gap(self):
         """The place stood empty only when nothing of the user (head box or body) was seen for longer than
@@ -1447,27 +1752,32 @@ class ColumnsTests(unittest.TestCase):
         from app.modules.vision.tools.companion_eval import fill_scene_columns
         old = [{"t_s": t, "face_state": SEEN, "iod_px": 40.0, "primary_track": k, "primary_box": box,
                 "body_state": SEEN, "pitch_deg": p}
-               for t, k, box, p in ((0.0, "1", (0, 0, 1, 1), 5.0), (0.1, "1", (0, 0, 1, 1), 8.0),
-                                    (0.2, "2", (0.8, 0, 1, 1), 9.0))]             # elsewhere: a new user
+               for t, k, box, p in ((0.0, "1", (0, 0, 1, 1), 5.0), (1.0, "1", (0, 0, 1, 1), 5.0),
+                                    (2.0, "1", (0, 0, 1, 1), 5.0), (2.1, "1", (0, 0, 1, 1), 8.0),
+                                    (2.2, "2", (0.8, 0, 1, 1), 9.0))]             # elsewhere: a new user
         fill_scene_columns(old)
-        self.assertEqual([r["iod_ratio_user"] for r in old], [None, 1.0, None])   # the new track starts again
-        self.assertEqual([r["head_ratio_user"] for r in old], [None, 1.0, None])
-        self.assertEqual([r["dpitch_user_deg"] for r in old], [0.0, 3.0, 0.0])
-        self.assertEqual(old[2]["main_user_prev_track"], 1)
+        self.assertEqual([r["main_user_settled"] for r in old], [False, False, True, True, False])
+        self.assertEqual([r["main_user_settle_from_s"] for r in old], [0.0, 1.0, 1.0, 1.0, 2.2])
+        # the first settled row (2.0 s) is compared against the row of the bin that settled the user (1.0 s);
+        # the new track starts again
+        self.assertEqual([r["iod_ratio_user"] for r in old], [None, None, 1.0, 1.0, None])
+        self.assertEqual([r["head_ratio_user"] for r in old], [None, None, 1.0, 1.0, None])
+        self.assertEqual([r["dpitch_user_deg"] for r in old], [None, None, 0.0, 3.0, None])
+        self.assertEqual(old[4]["main_user_prev_track"], 1)
         strict = [{k: v for k, v in r.items() if k not in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg")
                    and not k.startswith("main_user_")} for r in old]
         fill_scene_columns(strict, PilotParams(track_iou_min=0.1))       # the bundle's chain values are used
-        self.assertIs(strict[2]["main_user_reacquired"], True)            # IoU 0.2 passes 0.1
+        self.assertIs(strict[4]["main_user_reacquired"], True)            # IoU 0.2 passes 0.1
         stitch_columns = ("main_user_new_start_s", "main_user_start_shift", "main_user_start_size",
                           "main_user_stitched", "main_user_body_gap_s")
         stale = [{k: v for k, v in r.items() if k not in stitch_columns} for r in old]   # rows.csv before them
         fill_scene_columns(stale, PilotParams(stitch_shift_max=0.1, stitch_size_max=0.1))
-        self.assertIs(stale[2]["main_user_stitched"], False)              # written again: 0.4 box widths away
+        self.assertIs(stale[4]["main_user_stitched"], False)              # written again: 0.4 box widths away
         new = [dict(r, iod_ratio_user=1.7, head_ratio_user=1.6, dpitch_user_deg=30.0, main_user_prev_track=None)
                for r in old]
         fill_scene_columns(new)
         self.assertEqual([(r["iod_ratio_user"], r["head_ratio_user"], r["dpitch_user_deg"]) for r in new],
-                         [(1.7, 1.6, 30.0)] * 3)                                   # recorded values stay
+                         [(1.7, 1.6, 30.0)] * 5)                                   # recorded values stay
         self.assertTrue(all(r["main_user_prev_track"] is None for r in new))
 
     def test_calibration_tool_takes_mean_plus_two_sd_of_window_medians(self):
@@ -1659,6 +1969,80 @@ class ColumnsTests(unittest.TestCase):
         self.assertEqual(given["head_approach_used"], 10.0)
         self.assertAlmostEqual(given["seated_head_cy_min"]["windows"]["mean"], statistics.fmean(mixed))
 
+    def test_calibration_of_the_size_aware_seated_values(self):
+        """seated_size(): the slope of the box centre on ln(height) inside the recordings decides whether the size
+        counts. Where a larger head sits lower (a camera above the eye) k = SD of the window centre medians / SD of
+        the window ln-height medians and the boundary is mean + 2 SD of centre - k ln(height); where it does not, k = 0
+        and the boundary is that of the height alone. Only settled rows count; no value without spread."""
+        import math
+        import statistics
+        from app.modules.vision.tools.calibrate_scene import calibrate, no_value_reason, seated_size, within_slope
+
+        def recording(k, sign):
+            rows = []
+            for i in range(40):
+                h = 0.10 + 0.002 * ((i * 7 + k) % 11)               # the head size wobbles inside a recording
+                cy = 0.40 + 0.05 * k + sign * 0.5 * (h - 0.11)       # and its centre moves with it (sign)
+                rows.append({"frame_idx": i, "t_s": round(i * DT, 6), "body_state": SEEN, "face_state": NOT_SEEN,
+                             "primary_track": "1", "primary_box": (0.4, cy - h / 2, 0.6, cy + h / 2),
+                             "main_user_settled": i >= 10})
+            return rows
+        down = [recording(k, +1) for k in range(3)]
+        up = [recording(k, -1) for k in range(3)]
+        self.assertGreater(within_slope(down)[0], 0)
+        self.assertLess(within_slope(up)[0], 0)
+        r = seated_size(down, 1.0, 1.0, 0.5)
+        k = r["seated_head_size_k"]["windows"]["value"]
+        pairs = []
+        from app.modules.vision.events import observe_scene
+        from app.modules.vision.tools.calibrate_scene import window_ends
+        for rows in down:
+            for t in window_ends(rows, 1.0):
+                part = [x for x in rows if t - 1.0 <= float(x["t_s"]) <= t]
+                cues = observe_scene(part, (t - 1.0, t))
+                pairs += [(e["obs"]["head_cy_median"], e["obs"]["log_h_median"]) for e in cues.of("head_settled")
+                          if e["obs"]["rows"] >= 0.5 * cues.frames]
+        self.assertEqual(r["seated_head_size_k"]["windows"]["n"], len(pairs))
+        self.assertAlmostEqual(k, statistics.stdev(p[0] for p in pairs) / statistics.stdev(p[1] for p in pairs))
+        scores = [cy - k * lh for cy, lh in pairs]
+        self.assertAlmostEqual(r["seated_head_adj_min"]["windows"]["value"],
+                               statistics.fmean(scores) + 2 * statistics.stdev(scores))
+        flat = seated_size(up, 1.0, 1.0, 0.5)
+        self.assertEqual(flat["seated_head_size_k"]["windows"]["value"], 0.0)   # the height alone
+        self.assertIsNone(no_value_reason("seated_head_size_k", flat["seated_head_size_k"]))
+        walk = [[{**x, "main_user_settled": False} for x in rows] for rows in down]
+        none = seated_size(walk, 1.0, 1.0, 0.5)
+        self.assertIsNotNone(no_value_reason("seated_head_size_k", none["seated_head_size_k"]))
+        self.assertIsNone(none["seated_head_size_k"]["windows"]["value"])
+        lone = {**r["seated_head_size_k"], "windows": {**r["seated_head_size_k"]["windows"], "value": None}}
+        self.assertIn("no slope", no_value_reason("seated_head_size_k", lone))
+        self.assertIn("seated_head_adj_min", calibrate(down, 1.0, 1.0, min_share=0.5))
+        self.assertTrue(math.isfinite(calibrate(down, 1.0, 1.0, min_share=0.5)["seated_head_adj_min"]["windows"]["value"]))
+
+    def test_the_size_aware_seated_values_load_from_a_bundle_and_reach_the_tag(self):
+        """seated_head_size_k (0 or more) and seated_head_adj_min (any finite number) load from a bundle; a negative
+        k is refused; the chain passes both to seated_height (a settled low small head reads seated)."""
+        from app.modules.vision.params import PilotParams
+        self.assertIsNone(PilotParams().seated_head_size_k)
+        PilotParams(seated_head_size_k=0.0, seated_head_adj_min=-0.2)
+        with self.assertRaises(ValueError):
+            PilotParams(seated_head_size_k=-0.1)
+        with self.assertRaises(ValueError):
+            PilotParams(seated_head_adj_min=float("nan"))
+        from app.modules.vision.chain import WindowJudge
+
+        def seated(rows, **chain):
+            out = WindowJudge(bundle(**chain)).evaluate(rows, 0.9)["situation"]["tags"]
+            return {t["name"]: (t["status"], t["unknown_reason"]) for t in out}["seated_height"]
+        low = rows_of([(10, {"face_state": NOT_SEEN})], extra={**FULL, "primary_track": 1, "head_count": 1,
+                                                                "primary_box": "0.45;0.70;0.55;0.80",
+                                                                "main_user_settled": True})
+        self.assertEqual(seated(low, seated_face_cy_min=0.6, seated_head_size_k=0.1, seated_head_adj_min=0.9),
+                         (True, None))                                 # 0.75 - 0.1 ln 0.1 = 0.98 > 0.9
+        self.assertEqual(seated(low, seated_face_cy_min=0.6, seated_head_size_k=0.1, seated_head_adj_min=1.0),
+                         (False, None))
+        self.assertEqual(seated(low, seated_face_cy_min=0.6), ("unknown", "no_main_user_face"))   # off by default
+
     def test_read_rows_fills_the_head_and_pitch_columns(self):
         """calibrate_scene.read_rows fills head_ratio_user and dpitch_user_deg on rows.csv that lack them, and writes
         the change columns again on a rows.csv that has main_user_prev_track but not the stitch columns."""
@@ -1669,11 +2053,13 @@ class ColumnsTests(unittest.TestCase):
             w = csv.writer(f)
             w.writerow(["frame_idx", "t_s", "face_state", "body_state", "pitch_deg", "primary_track", "primary_box",
                         "main_user_prev_track"])
-            for i, pitch in enumerate((4.0, 4.0, 9.0)):
-                w.writerow([i, round(i * DT, 6), SEEN, SEEN, pitch, 1, "0.40;0.30;0.60;0.50", ""])
+            for i, (t, pitch) in enumerate(((0.0, 4.0), (1.0, 4.0), (2.0, 4.0), (2.1, 4.0), (2.2, 9.0))):
+                w.writerow([i, t, SEEN, SEEN, pitch, 1, "0.40;0.30;0.60;0.50", ""])
         rows = read_rows(path)
-        self.assertEqual([r["head_ratio_user"] for r in rows], [None, 1.0, 1.0])
-        self.assertEqual([r["dpitch_user_deg"] for r in rows], [0.0, 0.0, 5.0])
+        self.assertEqual([r["main_user_settled"] for r in rows], [False, False, True, True, True])   # 2 segments
+        self.assertEqual([r["head_ratio_user"] for r in rows], [None, None, 1.0, 1.0, 1.0])     # from standing on,
+                                                                                    # with the bin that settled it
+        self.assertEqual([r["dpitch_user_deg"] for r in rows], [None, None, 0.0, 0.0, 5.0])
         self.assertTrue(all("main_user_stitched" in r for r in rows))   # the change columns written again
 
     def test_add_face_size_ratio_fills_recorded_rows_in_time_order(self):
@@ -2761,22 +3147,28 @@ class FrameChainTests(unittest.TestCase):
         folder = tempfile.mkdtemp()
         video = os.path.join(folder, "take.mp4")
         tl = load_timeline(touch_log(folder, MENU_EVENTS, video), video)   # first press at 0.5 s
-        with_log = FrameChain(FakeModels([fake_inference() for _ in range(8)]), PilotParams(), FakeHeads(), None, tl)
-        got = [with_log.process(f)["iod_ratio_user"] for f in frames(8)]
+        with_log = FrameChain(FakeModels([fake_inference() for _ in range(23)]), PilotParams(), FakeHeads(), None, tl)
+        rows = [with_log.process(f) for f in frames(23)]
+        got = [r["iod_ratio_user"] for r in rows]
         self.assertEqual(got[:6], [None] * 6)        # walking up (before the press), then the press row: no reference
-        self.assertAlmostEqual(got[6], 1.0)
-        without = FrameChain(FakeModels([fake_inference() for _ in range(3)]), PilotParams(), FakeHeads())
-        rows = [without.process(f) for f in frames(3)]
-        self.assertIsNone(rows[0]["iod_ratio_user"])  # no touch log: from the main-user track's first face row
-        self.assertAlmostEqual(rows[1]["iod_ratio_user"], 1.0)
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])   # two segment_s bins
+        self.assertEqual(got[6:20], [None] * 14)     # after the press, until the user stands (settled at 2.0 s)
+        self.assertAlmostEqual(got[20], 1.0)         # the first settled row, against the bin that settled it (1-2 s)
+        self.assertAlmostEqual(got[21], 1.0)
+        without = FrameChain(FakeModels([fake_inference() for _ in range(23)]), PilotParams(), FakeHeads())
+        rows = [without.process(f) for f in frames(23)]
+        self.assertEqual([r["iod_ratio_user"] for r in rows[:20]], [None] * 20)   # no touch log: from the first
+        self.assertAlmostEqual(rows[20]["iod_ratio_user"], 1.0)                    # row the user stands at, against
+        self.assertAlmostEqual(rows[21]["iod_ratio_user"], 1.0)                    # the bin that settled it
         self.assertTrue(all(r["main_user_prev_track"] is None for r in rows))   # one main-user track: no change
         no_heads = FrameChain(FakeModels([fake_inference()]), PilotParams()).process(frames(1)[0])
         self.assertNotIn("main_user_prev_track", no_heads)                      # no head detector: column absent
 
     def test_the_head_pitch_reference_follows_the_main_user_and_the_press(self):
-        """dpitch_user_deg in the chain: with a touch log None before the session's first press, then pitch against
-        the first main-user face after it (the walk-up rows look 10 deg up); a new touch-log session without a press
-        yet is None again. Without a touch log (live.py) it is written from the main-user track's first face."""
+        """dpitch_user_deg in the chain: with a touch log None before the session's first press and until the user
+        stands (main_user_settled, 2.0 s here), then pitch against the first main-user face from there (the walk-up
+        rows look 10 deg up); a new touch-log session without a press yet is None again. Without a touch log (live.py)
+        it is written from the first face of the main user standing at the kiosk."""
         from app.modules.vision.chain import FrameChain
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -2792,14 +3184,15 @@ class FrameChainTests(unittest.TestCase):
         schedule = [pitched(-10.0 if k < 5 else 0.0 if k < 82 else 7.0) for k in range(86)]
         chain = FrameChain(FakeModels(schedule), PilotParams(), FakeHeads(), None, tl)
         got = [chain.process(f)["dpitch_user_deg"] for f in frames(86)]
-        self.assertEqual(got[:5], [None] * 5)                                  # walking up, before the press
-        self.assertAlmostEqual(got[5], 0.0)
+        self.assertEqual(got[:20], [None] * 20)                                # walking up, the press, settling
+        self.assertAlmostEqual(got[20], 0.0)
         self.assertAlmostEqual(got[80], 0.0)
         self.assertEqual(got[81:], [None] * 5)                                 # s2 from 8.1 s: waits for its press
-        live = FrameChain(FakeModels([pitched(-10.0), pitched(0.0)]), PilotParams(), FakeHeads())
-        got = [live.process(f)["dpitch_user_deg"] for f in frames(2)]
-        self.assertAlmostEqual(got[0], 0.0)
-        self.assertAlmostEqual(got[1], 10.0)
+        live = FrameChain(FakeModels([pitched(-10.0)] * 21 + [pitched(0.0)]), PilotParams(), FakeHeads())
+        got = [live.process(f)["dpitch_user_deg"] for f in frames(22)]
+        self.assertEqual(got[:20], [None] * 20)                                # not standing yet
+        self.assertAlmostEqual(got[20], 0.0)
+        self.assertAlmostEqual(got[21], 10.0)
         press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
         events = [(-1000, "session_start", "menu", None), (500, "pointer_start", "menu", press),
                   (2900, "session_end", "menu", {"reason": "server_session_change"}),
@@ -2813,8 +3206,9 @@ class FrameChainTests(unittest.TestCase):
         self.assertAlmostEqual(got[35], 0.0)                 # the next session's user against its own first face
 
     def test_the_head_size_reference_in_the_chain(self):
-        """head_ratio_user as FrameChain writes it with a touch log: from the session's first press, a lean of the head
-        box kept out of the reference (head_approach_ratio_min), and a new touch-log session starts it again."""
+        """head_ratio_user as FrameChain writes it with a touch log: from the session's first press once the user
+        stands (main_user_settled, 2.0 s here), a lean of the head box kept out of the reference
+        (head_approach_ratio_min), and a new touch-log session starts it again (its user stands from 7.0 s)."""
         from app.modules.vision.chain import FrameChain
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -2827,15 +3221,109 @@ class FrameChainTests(unittest.TestCase):
                   (5000, "screen_enter", "menu", None, "s2"), (5200, "pointer_start", "menu", press, "s2")]
         tl = load_timeline(touch_log(folder, events, video), video)
         normal, tall = [0.38, 0.22, 0.62, 0.58], [0.38, 0.22, 0.62, 0.72]      # heights 0.36 and 0.50
-        boxes = [normal] * 15 + [tall] * 20 + [normal] * 15 + [tall] * 10        # s2 from frame 50: a taller head
-        chain = FrameChain(FakeModels([fake_inference() for _ in range(60)]), PilotParams(head_approach_ratio_min=1.2),
+        boxes = [normal] * 30 + [tall] * 50                       # a lean from 3.0 s; s2 from frame 50: a taller head
+        chain = FrameChain(FakeModels([fake_inference() for _ in range(80)]), PilotParams(head_approach_ratio_min=1.2),
                            ScheduledHeads(boxes), None, tl)
-        got = [chain.process(f)["head_ratio_user"] for f in frames(60)]
-        self.assertEqual(got[:6], [None] * 6)                     # before the press, and the press row itself
-        self.assertAlmostEqual(got[14], 1.0)
-        self.assertAlmostEqual(got[34], 0.50 / 0.36)              # twenty lean rows later: kept out of the reference
-        self.assertIsNone(got[52])                                # s2's first press starts it again
-        self.assertAlmostEqual(got[59], 1.0)
+        got = [chain.process(f)["head_ratio_user"] for f in frames(80)]
+        self.assertEqual(got[:20], [None] * 20)                   # before the press, then until the user stands
+        self.assertAlmostEqual(got[20], 1.0)                      # against the bin that settled the user (1-2 s)
+        self.assertAlmostEqual(got[25], 1.0)
+        self.assertAlmostEqual(got[49], 0.50 / 0.36)              # twenty lean rows later: kept out of the reference
+        self.assertEqual(got[50:70], [None] * 20)                 # s2 starts it again: its user stands from 7.0 s
+        self.assertAlmostEqual(got[70], 1.0)
+        self.assertAlmostEqual(got[71], 1.0)
+
+    def test_a_second_customer_in_a_pressed_session_waits_for_its_own_press(self):
+        """One user per reference in the chain (scene 2-2: one touch-log session, two customers). Customer A presses
+        at 0.5 s and stands at 38 px; A leaves (no head box, no face for 1.5 s, so A's track ends); customer B's head box starts a new
+        main-user track at 4.5 s while B walks up (19 to 48 px in 1.2 s, then stands) and presses at 7.0 s. B's walk-up
+        rows give no iod_ratio_user and no head_ratio_user (62fd991 compared them from B's first row, the walk-up
+        reading above 1.2), and B's reference starts at B's press (B stands from 6.5 s). Without the touch log B is
+        compared from where B stands (main_user_settled), without a press."""
+        from app.modules.vision.chain import FrameChain
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+
+        def sized(scale, face=True):
+            inf = fake_inference(face=face)
+            if face:
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * scale, 0.4)            # iod = 0.12 * scale * 160 px
+            return inf
+        a_box, b_box = [0.38, 0.22, 0.62, 0.58], [0.45, 0.33, 0.55, 0.47]   # IoU 0.16: not the same place
+        schedule = ([sized(2.0)] * 30 + [sized(1.0, face=False)] * 15 + [sized(1.0 + 0.125 * k) for k in range(13)]
+                    + [sized(2.5)] * 17)
+        boxes = [[a_box]] * 30 + [[]] * 15 + [[b_box]] * 30
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
+        tl = load_timeline(touch_log(folder, [(-1000, "session_start", "menu", None), (500, "pointer_start", "menu", press),
+                                              (7000, "pointer_start", "menu", press)], video), video)
+        params = PilotParams(approach_ratio_min=1.2, head_approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads(boxes), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual(rows[45]["primary_track"], 2)
+        self.assertIs(rows[45]["main_user_reacquired"], False)          # a new main user, not A found again
+        self.assertAlmostEqual(rows[25]["iod_ratio_user"], 1.0)          # A, from the session's first press
+        self.assertEqual([r["iod_ratio_user"] for r in rows[45:70]], [None] * 25)   # B walks up, no press yet
+        self.assertEqual([r["head_ratio_user"] for r in rows[45:70]], [None] * 25)
+        self.assertIsNone(rows[70]["iod_ratio_user"])                   # B's press row: its reference starts
+        self.assertAlmostEqual(rows[71]["iod_ratio_user"], 1.0)
+        old = FrameChain(FakeModels(schedule), params, ScheduledHeads(boxes))   # no touch log: no press to wait for
+        got = [old.process(f)["iod_ratio_user"] for f in frames(75)]
+        self.assertEqual(got[45:65], [None] * 20)                       # B comes in; stands from 6.5 s, compared
+        self.assertAlmostEqual(got[65], 1.0)                            # against the bin that settled B (5.5-6.5 s)
+        self.assertTrue(all(q is not None for q in got[66:75]))
+        # The walk-up rule in the chain: the head detector keeps one track (the same box all along) while A's face is
+        # gone for 1.5 s and B's face comes back at half A's size and grows: when it passes 1.2 the face reference starts again for
+        # a new user, and the head-box and pitch references with it; all three wait for B's press at 7.0 s
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads([[a_box]]), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual({r["primary_track"] for r in rows}, {1})
+        self.assertAlmostEqual(rows[45]["iod_ratio_user"], 0.5)        # smaller than 1 / 1.2 after the loss
+        self.assertAlmostEqual(rows[56]["iod_ratio_user"], 2.375 / 2.0)
+        for col in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg"):
+            self.assertIsNotNone(rows[56][col], col)
+            self.assertEqual([r[col] for r in rows[57:70]], [None] * 13, col)   # 2.5 / 2.0 > 1.2: a new user
+        self.assertAlmostEqual(rows[71]["iod_ratio_user"], 1.0)
+
+    def test_a_walk_up_found_by_the_head_box_leaves_no_earlier_value_on_its_row(self):
+        """The walk-up rule found by the head-box reference alone: one head track all along; A's face (and A's box,
+        0.36 of the frame) stands, then the face is gone for 1.5 s while the box shrinks to 0.18, and B's face comes
+        back at A's face size (iod_ratio_user 1.0, so the face reference finds nothing) while B's box grows. The row
+        where the box passes head_approach_ratio_min starts every reference again for B, who waits for a press: that
+        row has no iod_ratio_user and no dpitch_user_deg either (before, they were read against A on that row), like
+        the rows after it."""
+        from app.modules.vision.chain import FrameChain
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+
+        def sized(scale, face=True):
+            inf = fake_inference(face=face)
+            if face:
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * scale, 0.4)
+            return inf
+
+        def box(h):                                       # centred on the face, the width 2/3 of the height
+            return [[0.5 - h / 3, 0.4 - h / 2, 0.5 + h / 3, 0.4 + h / 2]]
+        heights = [0.36] * 30 + [0.36 - 0.012 * (k + 1) for k in range(15)] + [0.18 + 0.012 * (k + 1) for k in range(30)]
+        schedule = [sized(2.0)] * 30 + [sized(2.0, face=False)] * 15 + [sized(2.0)] * 30
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        press = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
+        tl = load_timeline(touch_log(folder, [(-1000, "session_start", "menu", None),
+                                              (500, "pointer_start", "menu", press)], video), video)
+        params = PilotParams(approach_ratio_min=1.2, head_approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels(schedule), params, ScheduledHeads([box(h) for h in heights]), None, tl)
+        rows = [chain.process(f) for f in frames(75)]
+        self.assertEqual({r["primary_track"] for r in rows}, {1})
+        k = next(i for i in range(45, 75) if rows[i]["head_ratio_user"] is None)   # the walk-up row
+        self.assertLessEqual(rows[k - 1]["head_ratio_user"], 1.2)
+        self.assertAlmostEqual(rows[k - 1]["iod_ratio_user"], 1.0)                 # B's face at A's size
+        self.assertEqual((chain.head_ref.since, chain.size_ref.since, chain.pitch_ref.since), (rows[k]["t_s"],) * 3)
+        for col in ("iod_ratio_user", "head_ratio_user", "dpitch_user_deg"):
+            self.assertEqual([r[col] for r in rows[k:]], [None] * (75 - k), col)
 
     def test_aid_use_with_the_default_value_reads_the_main_users_box(self):
         """The chain's default aid_use_min (0.350): a crutch user's box scored 0.7 is 'uses an aid'; a pedestrian's box
@@ -3236,9 +3724,9 @@ class FrameChainTests(unittest.TestCase):
         self.assertEqual({k: no_heads[k] for k in AID_HEAD_COLUMNS}, dict.fromkeys(AID_HEAD_COLUMNS))
 
     def test_a_sustained_lean_stays_face_approach_and_never_becomes_seated_height(self):
-        """With a touch log (the reference starts at the first press): 1 s at the normal size, then the face 1.5 times
-        larger and lower in the frame for 7 s. Every later window keeps face_approach True, and seated_height never
-        turns True from the leaning rows (they are left out: face_near)."""
+        """With a touch log (the reference starts at the first press, once the user stands: 2.0 s here): 3 s at the
+        normal size, then the face 1.5 times larger and lower in the frame for 5.5 s. Every later window keeps
+        face_approach True, and seated_height never turns True from the leaning rows (they are left out: face_near)."""
         from app.modules.vision.chain import FrameChain, WindowJudge
         from app.modules.vision.params import PilotParams
         from app.modules.vision.touch import load_timeline
@@ -3248,7 +3736,7 @@ class FrameChainTests(unittest.TestCase):
 
         def lean(k):
             inf = fake_inference()
-            if k >= 15:                                   # from 1.5 s: eyes 1.5 times apart, the face lower
+            if k >= 30:                                   # from 3.0 s: eyes 1.5 times apart, the face lower
                 inf.face_points[:, 1] = 0.55                # (still inside the head box, so it stays the user's)
                 inf.face_points[[33, 133]] = [(0.38, 0.55), (0.44, 0.55)]
                 inf.face_points[[362, 263]] = [(0.56, 0.55), (0.62, 0.55)]
@@ -3258,9 +3746,112 @@ class FrameChainTests(unittest.TestCase):
         rows = [chain.process(f) for f in frames(85)]
         judge = WindowJudge(bundle(approach_ratio_min=1.2, seated_face_cy_min=0.5), tl)
         tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
-                for t_end in (3.0, 5.0, 8.0)]
+                for t_end in (6.5, 7.5, 8.4)]
         self.assertEqual([t["face_approach"] for t in tags], [True, True, True])
         self.assertTrue(all(t["seated_height"] is not True for t in tags))
+
+    def test_a_brief_head_tilt_before_settling_does_not_become_the_pitch_level(self):
+        """The pitch level is the median pitch of the bin that settled the user: the head box stays the same (the
+        user stands from 2.0 s), the press is at 0.5 s, the head tilts +30 deg on one row at 1.0 s (inside the bin
+        that settles the user) and is level again, so the level is 0; from 3.0 s the customer bows to the counter
+        (+30 deg, eyes 1.3 times apart). The bow reads +30 deg against the level 0, so the head-down gate keeps
+        face_approach False; a level taken from the tilted row would read the bow as 0 deg and the bow as an
+        approach."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def frame(k):
+            inf = fake_inference()
+            deg = 30.0 if k == 10 or k >= 30 else 0.0
+            a = math.radians(deg)
+            inf.face_matrix[:3, :3] = [[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]]
+            if k >= 30:                                   # bowing: the eyes 1.3 times apart
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * 1.3, 0.4)
+            return inf
+        p = PilotParams(approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels([frame(k) for k in range(70)]), p, FakeHeads(), None, tl)
+        rows = [chain.process(f) for f in frames(70)]
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+        self.assertAlmostEqual(chain.pitch_ref.ref, 0.0, places=6)
+        self.assertEqual([round(r["dpitch_user_deg"], 6) for r in rows[20:30]], [0.0] * 10)
+        self.assertEqual({round(r["dpitch_user_deg"], 6) for r in rows[30:]}, {30.0})
+        self.assertEqual({round(r["iod_ratio_user"], 6) for r in rows[30:]}, {1.3})
+        judge = WindowJudge(bundle(approach_ratio_min=1.2, head_down_pitch_min=PITCH_TEST), tl)
+        tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                for t_end in (5.5, 6.9)]
+        self.assertEqual([t["face_approach"] for t in tags], [False, False])
+
+    def test_a_bow_on_the_first_settled_row_is_held_back_by_the_head_down_gate(self):
+        """Both anchors come from the bin that settled the user (1-2 s): the head box stays the same, the face is at
+        its normal size and level until 1.9 s, the press is at 0.5 s; from 2.0 s, the first settled row, the eyes
+        are 1.3 times apart. A customer who also bows 30 deg there reads iod_ratio_user 1.3 and dpitch_user_deg 30
+        against the bin (level 0), so the head-down gate keeps face_approach False; the same lean without the bow
+        reads True. A level taken from the first settled row would read the bow as 0 deg, and the bow as an
+        approach."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def frame(k, bow):
+            inf = fake_inference()
+            if k >= 20:                                   # from 2.0 s: the eyes 1.3 times apart
+                for i, x in ((33, -0.08), (133, -0.04), (362, 0.04), (263, 0.08)):
+                    inf.face_points[i] = (0.5 + x * 1.3, 0.4)
+                if bow:                                   # and 30 deg down
+                    a = math.radians(30.0)
+                    inf.face_matrix[:3, :3] = [[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]]
+            return inf
+        for bow, want in ((True, False), (False, True)):
+            chain = FrameChain(FakeModels([frame(k, bow) for k in range(70)]), PilotParams(approach_ratio_min=1.2),
+                               FakeHeads(), None, tl)
+            rows = [chain.process(f) for f in frames(70)]
+            self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+            self.assertEqual({round(r["iod_ratio_user"], 6) for r in rows[20:]}, {1.3}, bow)
+            self.assertEqual({round(r["dpitch_user_deg"], 6) for r in rows[20:]}, {30.0 if bow else 0.0}, bow)
+            judge = WindowJudge(bundle(approach_ratio_min=1.2, head_down_pitch_min=PITCH_TEST), tl)
+            tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                    for t_end in (5.5, 6.9)]                       # windows with enough rows
+            self.assertEqual([t["face_approach"] for t in tags], [want] * 2, bow)
+
+    def test_a_lean_that_starts_on_the_first_settled_row_reads_as_face_approach(self):
+        """The lean begins exactly where the gate opens: the head box stays the same from the start, so the user stands
+        from 2.0 s (the bin 1-2 s is not above the bin before it), and from 2.0 s the face is 1.5 times larger. The
+        reference takes the rows of the bin 1-2 s first (the normal size, after the press at 0.5 s), so the lean
+        reads 1.5 on every later row and every later window has face_approach True; a reference taken from the first
+        settled row would be the lean itself (1.0 on every row, never an approach)."""
+        from app.modules.vision.chain import FrameChain, WindowJudge
+        from app.modules.vision.params import PilotParams
+        from app.modules.vision.touch import load_timeline
+        folder = tempfile.mkdtemp()
+        video = os.path.join(folder, "take.mp4")
+        tl = load_timeline(touch_log(folder, MENU_EVENTS[:3], video), video)   # the first press at 0.5 s
+
+        def lean(k):
+            inf = fake_inference()
+            if k >= 20:                                   # from 2.0 s: eyes 1.5 times apart, the face lower
+                inf.face_points[:, 1] = 0.55
+                inf.face_points[[33, 133]] = [(0.38, 0.55), (0.44, 0.55)]
+                inf.face_points[[362, 263]] = [(0.56, 0.55), (0.62, 0.55)]
+            return inf
+        p = PilotParams(approach_ratio_min=1.2)
+        chain = FrameChain(FakeModels([lean(k) for k in range(85)]), p, FakeHeads(), None, tl)
+        rows = [chain.process(f) for f in frames(85)]
+        self.assertEqual([r["main_user_settled"] for r in rows[19:21]], [False, True])
+        self.assertEqual(rows[20]["main_user_settle_from_s"], 1.0)
+        self.assertEqual([None if r["iod_ratio_user"] is None else round(r["iod_ratio_user"], 6) for r in rows[20:]],
+                         [1.5] * 65)
+        judge = WindowJudge(bundle(approach_ratio_min=1.2), tl)
+        tags = [{t["name"]: t["status"] for t in judge.evaluate(rows, t_end)["situation"]["tags"]}
+                for t_end in (5.5, 6.5, 7.5, 8.4)]
+        self.assertEqual([t["face_approach"] for t in tags], [True] * 4)
 
     def test_without_a_touch_log_the_walk_up_does_not_read_as_face_approach(self):
         """No touch log: the reference starts with the main-user track while the person still walks up (eyes 20 to 40
@@ -3911,6 +4502,43 @@ class LiveTests(unittest.TestCase):
         with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
             self.assertEqual(sum(1 for _ in f), meta["windows"])
 
+    def test_the_window_draws_a_side_panel_from_the_latest_record(self):
+        """_draw with a view: the picture keeps its size and a panel of PANEL_W pixels is added on its right with the
+        window's situation, its true tags (aid_use with its class), the start stage and the rule table's support;
+        without a view the picture is drawn as before (scene_runner's snapshots)."""
+        import numpy as np
+        from types import SimpleNamespace
+        from app.modules.vision.live import PANEL_W, _draw, panel_lines, start_view
+        img = np.zeros((240, 320, 3), np.uint8)
+        row = {"primary_box": (0.2, 0.2, 0.4, 0.5), "companion_box": (0.6, 0.2, 0.8, 0.5)}
+        rec = {"t": 3.0, "situation": {"name": "looking_around", "display_text": "무언가를 찾는 듯함", "tags": [
+            {"name": "seated_height", "display_text": "앉은 높이", "status": True, "evidence": []},
+            {"name": "aid_use", "display_text": "보조기구 사용 중", "status": True,
+             "evidence": [{"obs": "aid_class", "value": "wheelchair"}]},
+            {"name": "face_approach", "display_text": "얼굴 접근", "status": "unknown", "evidence": []}]},
+            "decision": {"support": "large_text", "intervention": "ask"}}
+        confirm = SimpleNamespace(start_only=True, off=(1, "s1", 0.0), stretch=1, stick=[object()], stick_key={1: 0},
+                                  stick_reads=40, stick_times=[1.0, 1.1], stick_counts={0: 2}, stick_min=8,
+                                  stick_answered=set())
+        start = start_view(confirm)
+        self.assertEqual(start, {"detector_on": False, "stick_reads": 40, "stick_frames": 2, "stick_user": 2,
+                                 "stick_min": 8, "stick_answered": False})
+        self.assertIsNone(start_view(None))
+        view = {"fps": 9.5, "rec": rec, "start": start, "aids": True, "local": True}
+        text = [t for t, _ in panel_lines(view)]
+        self.assertIn("situation: looking_around", text)
+        self.assertIn("  aid_use (wheelchair)", text)
+        self.assertIn("  seated_height", text)
+        self.assertNotIn("  face_approach", text)                  # unknown is not shown as true
+        self.assertIn("  aid detector: OFF for this customer", text)
+        self.assertIn("  large_text (ask)", text)
+        out = _draw(img, row, "t=3.0s", view)
+        self.assertEqual(out.shape, (240, 320 + PANEL_W, 3))
+        self.assertGreater(int((out[60:, 320:] > 60).sum()), 0)    # the record part of the panel has text
+        self.assertTrue((out[:, :320][120, 0] == 0).all())          # the picture itself stays as it was
+        self.assertEqual(_draw(img, row, "t=3.0s").shape, img.shape)
+        self.assertIn(("window: none yet", "head"), panel_lines({"rec": None, "aids": False}))
+
     def test_the_aid_reading_options_override_the_bundle_and_say_so(self):
         """--aid-rule / --aid-head-min next to --aid-model (both runners): unset, the bundle as it is (the owner_box
         reading, no cut); given, they override it with origin 'option'. Without --aid-model, or with a value the chain
@@ -4037,6 +4665,2389 @@ class ReplaySmokeTests(unittest.TestCase):
         self.assertTrue(set(meta["models"]) >= {"h1_head_yolox_nano_416.onnx", "p1_head_direction_resnet18_56.onnx"})
         self.assertFalse(meta["settings"]["blendshapes"])         # off unless --blendshapes (decision list §16)
         self.assertIn("blendshapes off", meta["settings"]["face_landmarker"])
+
+
+@unittest.skipUnless(HAS_CV2, SKIP)
+class AidConfirmTests(unittest.TestCase):
+    """The wheelchair confirm step (aid_confirm.py, app/inference/aid_confirm.py) with stand-in readers: the reader's
+    crop, the mean of several files, and in a replay a wheelchair window kept or withdrawn by the reader."""
+
+    CLASSES = ("pedestrian", "crutch", "cane", "walker", "wheelchair")
+    PERSON = [0.28, 0.12, 0.72, 0.97]
+
+    class Session:
+        """A stand-in ONNX session: input 'input' (1, 3, 8, 8) and fixed logits."""
+
+        def __init__(self, logits):
+            self.logits = logits
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input", shape=[1, 3, 8, 8])]
+
+        def run(self, _names, feed):
+            import numpy as np
+            assert feed["input"].shape == (1, 3, 8, 8) and feed["input"].dtype == np.float32
+            return [np.array([self.logits], np.float32)]
+
+    class Reader:
+        """A stand-in reader: P(wheelchair) = p for every crop; counts its reads."""
+
+        def __init__(self, p):
+            import numpy as np
+            self.p = np.array([1.0 - p, 0.0, 0.0, 0.0, p])
+            self.ms = []
+
+        def crop(self, bgr, box_px):
+            import numpy as np
+            return np.zeros((8, 8, 3), np.uint8)
+
+        def probs(self, image):
+            self.ms.append(0.0)
+            return self.p
+
+    def aids(self, img):
+        import numpy as np
+        from app.inference.aid import Aids
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        return Aids(np.array([self.PERSON]), np.array([0.6]), np.array([[0.1, 0, 0, 0, 0.6]]), self.CLASSES,
+                    (img.shape[1], img.shape[0]), {"infer": 0.0},
+                    {"crutch": empty, "cane": empty, "walker": empty,
+                     "wheelchair": (np.array([self.PERSON]), np.array([0.6]))})
+
+    def replay(self, confirm=None):
+        from app.modules.vision.replay import run_replay
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        meta = run_replay(frames(30), out, b, models=FakeModels([fake_inference() for _ in range(30)]),
+                          detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 5 + [[]] * 25), aids=self.aids,
+                          session_id="t", **({} if confirm is None else {"aid_confirm": confirm}))
+        with open(os.path.join(out, "windows.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(line) for line in f]
+        return b, recs, meta
+
+    @staticmethod
+    def aid(rec):
+        tag = {t["name"]: t for t in rec["situation"]["tags"]}["aid_use"]
+        return tag["status"], tag["unknown_reason"]
+
+    class MetaSession(Session):
+        """A stand-in session with export metadata; keeps the last input it was given."""
+
+        def __init__(self, logits, meta):
+            super().__init__(logits)
+            self.meta, self.seen = meta, None
+
+        def get_modelmeta(self):
+            return SimpleNamespace(custom_metadata_map=self.meta)
+
+        def run(self, names, feed):
+            self.seen = feed["input"]
+            return super().run(names, feed)
+
+    def test_reader_takes_mean_and_std_from_the_file_metadata_and_falls_back_to_imagenet(self):
+        """A file whose metadata names mean / std (as a PE-Core export would: 0.5, 0.5) gets (x / 255 - 0.5) / 0.5; a
+        file without metadata gets the measured ResNet-18 reader's ImageNet values; wrong classes are refused."""
+        import numpy as np
+        from app.inference.aid_confirm import CLASSES, MEAN, STD, AidConfirmReader
+        img = np.full((8, 8, 3), 255, np.uint8)
+        img[:, :, 1] = 0
+        pe = self.MetaSession([0.0] * 5, {"mean": "[0.5, 0.5, 0.5]", "std": "[0.5, 0.5, 0.5]",
+                                          "classes": json.dumps(list(CLASSES)), "output": "logits"})
+        plain = self.MetaSession([0.0] * 5, {})
+        AidConfirmReader([], sessions=[pe, plain]).probs(img)
+        np.testing.assert_allclose(pe.seen[0, :, 0, 0], [1.0, -1.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(plain.seen[0, :, 0, 0], [(1.0 - MEAN[0]) / STD[0], (0.0 - MEAN[1]) / STD[1],
+                                                            (1.0 - MEAN[2]) / STD[2]], atol=1e-6)
+        with self.assertRaises(ValueError):
+            AidConfirmReader([], sessions=[self.MetaSession([0.0] * 5, {"classes": '["a", "b", "c", "d", "e"]'})])
+        with self.assertRaises(ValueError):
+            AidConfirmReader([], sessions=[self.MetaSession([0.0] * 5, {"mean": "[0.5, 0.5, 0.5]"})])
+
+    def test_live_reads_checked_windows_on_a_worker_in_window_order_with_the_same_answers(self):
+        """run_live with the step: the windows come in time order and are as many as without it; a reader that reads
+        0.9 leaves every situation and decision as without the step, one that reads 0.1 makes aid_use false. The
+        reads (each 20 ms here) run on the release worker, and meta gives the release delays."""
+        import time as _time
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        outer = self
+
+        class Slow(self.Reader):
+            def probs(self, image):
+                _time.sleep(0.02)
+                return super().probs(image)
+
+        def live(confirm):
+            folder = tempfile.mkdtemp()
+            b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+            meta = run_live(frames(30), b, models=FakeModels([fake_inference() for _ in range(30)]),
+                            detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 5 + [[]] * 25), aids=outer.aids,
+                            show_window=False, out_dir=folder, print_fn=lambda line: None, aid_confirm=confirm)
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                return b, [json.loads(line) for line in f], meta
+        b, off, _ = live(None)
+        keep = history_s(b) + b.chain.segment_s
+        _, kept, meta = live(AidConfirm(Slow(0.9), 0.5, keep))
+        _, dropped, meta_low = live(AidConfirm(Slow(0.1), 0.5, keep))
+        for recs in (kept, dropped):
+            self.assertEqual([r["t"] for r in recs], [r["t"] for r in off])
+        self.assertEqual([(r["situation"], r["decision"]) for r in kept], [(r["situation"], r["decision"]) for r in off])
+        self.assertEqual({self.aid(r) for r in off}, {(True, None)})
+        self.assertEqual({self.aid(r) for r in dropped}, {(False, None)})
+        self.assertEqual(meta["aid_confirm"]["reads"], 30)
+        self.assertEqual(meta_low["aid_confirm"]["release_delay_s_checked"]["n"], len(dropped))
+        self.assertGreater(meta_low["aid_confirm"]["release_delay_s_checked"]["max"], 0.0)
+
+    def test_hold_keeps_later_wheelchair_windows_without_reading_after_one_agreement(self):
+        """With the hold the reader reads only the first wheelchair window's rows: the later windows are kept as held
+        (no read), and the answers equal the step without the hold when the reader agrees; without an agreement the
+        hold changes nothing."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b, off, _ = self.replay()
+        keep = history_s(b) + b.chain.segment_s
+        _, plain, meta_plain = self.replay(AidConfirm(self.Reader(0.9), 0.5, keep))
+        reader = self.Reader(0.9)
+        _, held, meta = self.replay(AidConfirm(reader, 0.5, keep, hold=True))
+        self.assertEqual([self.aid(r) for r in held], [self.aid(r) for r in plain])
+        self.assertEqual([r["aid_confirm"]["held"] for r in held], [False] + [True] * (len(held) - 1))
+        first = held[0]["aid_confirm"]["reads"]
+        self.assertEqual(len(reader.ms), first)                     # no reader call after the agreement
+        self.assertLess(meta["aid_confirm"]["reads"], meta_plain["aid_confirm"]["reads"])
+        self.assertEqual(meta["aid_confirm"]["windows_held"], len(held) - 1)
+        _, low, _ = self.replay(AidConfirm(self.Reader(0.1), 0.5, keep, hold=True))
+        self.assertEqual({self.aid(r) for r in low}, {(False, None)})
+        self.assertFalse(any(r["aid_confirm"]["held"] for r in low))
+
+    def test_hold_ends_at_a_new_main_user_or_a_new_session(self):
+        """A held step keeps a wheelchair window without reading; a window whose user_changed tag brings a
+        main_user_changed event not seen before, or a new touch session, needs a new agreement (here no rows: not
+        confirmed). The same change event in the next window does not end the hold again."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.params import PilotParams
+
+        def out(change_ids=()):
+            return {"tags": [{"name": "user_changed", "status": True if change_ids else False,
+                              "evidence": [{"event_id": i, "obs": "track", "value": 1, "t": 1.0} for i in change_ids],
+                              "unknown_reason": None},
+                             {"name": "aid_use", "status": True, "unknown_reason": None,
+                              "evidence": [{"event_id": "aid_head@1", "obs": "aid_class", "value": "wheelchair",
+                                            "t": 1.0}]}]}
+        sp, cp = sit_params(), PilotParams()
+        step = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold=True)
+        step.held = True
+        self.assertTrue(step.check(out(), [], 3.0, sp, cp)["held"])
+        r = step.check(out(["main_user_changed@7"]), [], 4.0, sp, cp)
+        self.assertEqual((r["held"], r["confirmed"]), (False, False))
+        step.held = True
+        self.assertTrue(step.check(out(["main_user_changed@7"]), [], 5.0, sp, cp)["held"])   # seen before
+        r = step.check(out(), [], 6.0, sp, cp, session_reset=True)
+        self.assertEqual((r["held"], r["confirmed"]), (False, False))
+        self.assertEqual(step.reader.ms, [])
+
+    def fading_aids(self, wheelchair_frames):
+        """A stand-in detector whose wheelchair box holds the head centre on the first wheelchair_frames calls only
+        (then only the person box): the engine's own answer turns from wheelchair to no aid."""
+        import numpy as np
+        from app.inference.aid import Aids
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        calls = []
+
+        def aids(img):
+            calls.append(1)
+            wc = (np.array([self.PERSON]), np.array([0.6])) if len(calls) <= wheelchair_frames else empty
+            return Aids(np.array([self.PERSON]), np.array([0.6]), np.array([[0.1, 0, 0, 0, 0.6]]), self.CLASSES,
+                        (img.shape[1], img.shape[0]), {"infer": 0.0},
+                        {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": wc})
+        return aids
+
+    def replay_fading(self, confirm, n=60, wheelchair_frames=30):
+        from app.modules.vision.replay import run_replay
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        meta = run_replay(frames(n), out, b, models=FakeModels([fake_inference() for _ in range(n)]),
+                          detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n),
+                          aids=self.fading_aids(wheelchair_frames), session_id="t",
+                          **({} if confirm is None else {"aid_confirm": confirm}))
+        with open(os.path.join(out, "windows.jsonl"), encoding="utf-8") as f:
+            return b, [json.loads(line) for line in f], meta
+
+    def test_user_hold_answers_every_later_window_and_keeps_the_engine_reading(self):
+        """The engine answers wheelchair while the box holds, then no aid. Without the user hold those later windows
+        stay false; with it they answer true after the first agreement, without a reader call. A window the hold turns
+        true carries the agreed class (one aid_class wheelchair item, also in the contract's scene tags); the record
+        keeps the engine's own status and evidence ids beside hold_user true. A window the engine itself answers
+        wheelchair, or answers unknown, keeps its own answer and evidence. Without an agreement nothing is added."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b, off, _ = self.replay_fading(None)
+        keep = history_s(b) + b.chain.segment_s
+        self.assertIn((False, None), {self.aid(r) for r in off})
+        reader = self.Reader(0.9)
+        _, user, meta = self.replay_fading(AidConfirm(reader, 0.5, keep, hold_user=True))
+        reads_at_agreement = user[0]["aid_confirm"]["reads"]
+        self.assertEqual(len(reader.ms), reads_at_agreement)              # no reader call after the agreement
+        self.assertEqual({self.aid(u)[0] for o, u in zip(off, user) if self.aid(o)[0] != "unknown"}, {True})
+        turned = 0
+        for o, u in zip(off, user):
+            tag_o = {t["name"]: t for t in o["situation"]["tags"]}["aid_use"]
+            tag_u = {t["name"]: t for t in u["situation"]["tags"]}["aid_use"]
+            sent = {t["name"]: t for t in u["contract"]["extension"]["observations"]["scene_tags"]}["aid_use"]
+            self.assertEqual(sent["evidence"], tag_u["evidence"])
+            engine_class = next((e["value"] for e in tag_o["evidence"] if e["obs"] == "aid_class"), None)
+            if tag_o["status"] == "unknown":                           # the engine's unknown stays as it is
+                self.assertEqual(tag_u, tag_o)
+            elif u["aid_confirm"].get("held") and not (tag_o["status"] is True and engine_class == "wheelchair"):
+                turned += 1                                            # turned true by the hold: the agreed class
+                self.assertEqual([(e["event_id"].split("@")[0], e["obs"], e["value"]) for e in tag_u["evidence"]],
+                                 [("aid_head", "aid_class", "wheelchair")])
+                self.assertEqual(u["aid_confirm"]["engine_evidence_ids"],        # each id once, in order
+                                 list(dict.fromkeys(e["event_id"] for e in tag_o["evidence"])))
+            else:
+                self.assertEqual(tag_u["evidence"], tag_o["evidence"])     # the engine's own evidence
+            if u["aid_confirm"].get("held"):
+                self.assertTrue(u["aid_confirm"]["hold_user"])
+                self.assertEqual(u["aid_confirm"]["engine_status"], tag_o["status"])
+        self.assertEqual(meta["aid_confirm"]["windows_user_held"], turned)
+        self.assertGreater(turned, 0)
+        _, plain, _ = self.replay_fading(AidConfirm(self.Reader(0.9), 0.5, keep, hold=True))
+        self.assertEqual([self.aid(r) for r in plain], [self.aid(r) for r in off])
+        _, none, _ = self.replay_fading(AidConfirm(self.Reader(0.1), 0.5, keep, hold_user=True))
+        self.assertNotIn(True, {self.aid(r)[0] for r in none})              # every wheelchair window withdrawn
+        self.assertFalse(any((r.get("aid_confirm") or {}).get("held") for r in none))
+
+    def test_user_hold_ends_at_a_new_main_user_or_a_new_session(self):
+        """A user-held step answers a no-aid window true without reading; a new main_user_changed event or a new
+        touch session ends it (that window keeps the engine's own answer)."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.params import PilotParams
+
+        def out(change_ids=()):
+            return {"tags": [{"name": "user_changed", "status": True if change_ids else False,
+                              "evidence": [{"event_id": i, "obs": "track", "value": 1, "t": 1.0} for i in change_ids],
+                              "unknown_reason": None},
+                             {"name": "aid_use", "status": False, "unknown_reason": None,
+                              "evidence": [{"event_id": "aid_head@1", "obs": "aid_class", "value": None, "t": 1.0}]}]}
+        sp, cp = sit_params(), PilotParams()
+        step = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold_user=True)
+        step.held = True
+        o = out()
+        r = step.check(o, [], 3.0, sp, cp)
+        self.assertEqual((r["hold_user"], r["engine_status"], o["tags"][1]["status"]), (True, False, True))
+        o = out(["main_user_changed@7"])
+        self.assertEqual(step.check(o, [], 4.0, sp, cp), {"confirmed": None, "held": False, "hold_end": "user_changed"})
+        self.assertIs(o["tags"][1]["status"], False)
+        step.held = True
+        o = out()
+        self.assertEqual(step.check(o, [], 5.0, sp, cp, session_reset=True)["hold_end"], "session")
+        self.assertIs(o["tags"][1]["status"], False)
+        self.assertEqual(step.reader.ms, [])
+
+    def test_a_user_held_window_sends_the_agreed_class_and_leaves_an_engine_unknown(self):
+        """Review of 2026-12-02 and 2026-12-03 on #114: a held window whose engine answer is false (no class) or true
+        with another class answers true and sends aid_class wheelchair in the form the backend reads (an aid_head@<the
+        window's last frame> item with obs aid_class; the backend with #107, PairedVision.scene_tag_states), so it
+        reads as a wheelchair (1-2, never 1-1) also when the first agreed window never reached the backend. A window
+        the engine answers unknown (too few rows, no value for the model) stays unknown with its reason and evidence.
+        The engine's own status, class, unknown reason and evidence ids stay in the record in every case."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.contract_view import observations
+        from app.modules.vision.params import PilotParams
+        sp, cp = sit_params(), PilotParams()
+        rows = [{"t_s": round(k * DT, 6), "frame_idx": k} for k in range(25, 35)]   # 2.5 .. 3.4 s
+        for status, cls, reason in ((False, None, None), (True, "cane", None), ("unknown", "crutch", "too_few_rows"),
+                                    ("unknown", None, "no_value_for_model")):
+            case = (status, cls, reason)
+            engine_evidence = [{"event_id": "aid_head@12", "obs": "aid_class", "value": cls, "t": 1.2},
+                               {"event_id": "aid_head@12", "obs": "aid_head_median", "value": 0.2, "t": 1.2}]
+            tag = {"name": "aid_use", "status": status, "unknown_reason": reason,
+                   "evidence": [dict(e) for e in engine_evidence]}
+            o = {"tags": [{"name": "user_changed", "status": False, "unknown_reason": None, "evidence": []}, tag]}
+            step = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold_user=True)
+            step.held = True
+            r = step.check(o, rows, 3.0, sp, cp)
+            sent = {t["name"]: t for t in observations(o, {"facing_screen": None, "face_seen_ratio": 1.0})
+                    ["scene_tags"]}["aid_use"]
+            if status == "unknown":                                        # never turned true
+                self.assertEqual((tag["status"], tag["unknown_reason"], tag["evidence"]),
+                                 ("unknown", reason, engine_evidence), case)
+                self.assertEqual((sent["status"], sent["unknown_reason"]), ("unknown", reason), case)
+                self.assertEqual(step.user_held_windows, 0, case)
+            else:
+                self.assertEqual((tag["status"], tag["unknown_reason"]), (True, None), case)
+                self.assertEqual(tag["evidence"], [{"event_id": "aid_head@30", "obs": "aid_class",
+                                                    "value": "wheelchair", "t": 3.0}], case)
+                self.assertEqual((sent["status"], [(e["obs"], e["value"]) for e in sent["evidence"]]),
+                                 (True, [("aid_class", "wheelchair")]), case)
+            self.assertEqual({k: r[k] for k in ("confirmed", "held", "hold_user", "engine_status", "engine_class",
+                                                "engine_unknown_reason", "engine_evidence_ids")},
+                             {"confirmed": None if status == "unknown" else True,   # an unknown confirms nothing
+                              "held": True, "hold_user": True, "engine_status": status, "engine_class": cls,
+                              "engine_unknown_reason": reason, "engine_evidence_ids": ["aid_head@12"]}, case)
+            self.assertEqual(step.reader.ms, [], case)                     # held: no read
+
+    def live_sessions(self, confirm, n=80, heads=None, at=None, aids=None):
+        """run_live on the fake camera with the touch entry; at = touch windows by frame (default: 1 s windows of
+        session s1 up to 4 s, then of s2); heads = the head boxes per frame (default: one head throughout); aids =
+        the stand-in detector (default self.aids)."""
+        from test_vision_links import entry, reporting, timed_frames, window_body
+        from app.modules.vision.live import run_live
+        if at is None:
+            at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1" if k <= 4 else "s2")]
+                  for k in range(1, n // 10)}
+        folder = tempfile.mkdtemp()
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        svc = entry(b=b)
+        meta = run_live(reporting(timed_frames(n), svc, at), b, models=FakeModels([fake_inference() for _ in range(n)]),
+                        detector=ScheduledHeads(heads or [[[0.38, 0.22, 0.62, 0.58]]] * n), aids=aids or self.aids,
+                        show_window=False, out_dir=folder, print_fn=lambda line: None, entry=svc, aid_confirm=confirm)
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            return b, [json.loads(line) for line in f], meta
+
+    def test_live_hold_ends_at_a_new_touch_session(self):
+        """Through run_live with two session ids (the judge there has no touch log, so session_reset stays false):
+        after the reader agreed in session s1, the first window of s2 is not held, and no window of s2 is held before
+        a new agreement in s2; the hold ended there with the signal 'session'. The same for the engine-wheelchair hold
+        and the user hold. s1 lasts 9 s and s2 10 s: a hold starts only on a window whose rows all lie at or after the
+        chain's reset, so in s2 (reset at 10 s) the agreement that starts it is a read window whose span
+        starts at or after 10 s, and every s2 window after it is held (assert_hold_restarts_after_reset)."""
+        from test_vision_links import window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1" if k <= 9 else "s2")] for k in range(1, 20)}
+        for flags in ({"hold": True}, {"hold_user": True}):
+            step = AidConfirm(self.Reader(0.9), 0.5, keep, **flags)
+            _, recs, meta = self.live_sessions(step, n=200, at=at)
+            sessions = [r["evaluated"]["session_id"] for r in recs]
+            self.assertEqual(set(sessions) - {None}, {"s1", "s2"}, flags)
+            s1 = [r for r in recs if r["evaluated"]["session_id"] == "s1"]
+            s2 = [r for r in recs if r["evaluated"]["session_id"] == "s2"]
+            self.assertTrue(any((r["aid_confirm"] or {}).get("held") for r in s1), flags)    # held in s1
+            first = s2[0]["aid_confirm"]
+            self.assertEqual((first["held"], first["hold_end"]), (False, "session"), flags)
+            self.assertEqual(step.reset[1], "s2", flags)
+            self.assert_hold_restarts_after_reset(s2, step.reset[0], b.situation.window_s, flags)
+            self.assertEqual(meta["aid_confirm"]["hold_ends"], {"session": 1}, flags)
+
+    def assert_hold_restarts_after_reset(self, windows, reset_t, window_s, label):
+        """In one session's windows (time order): some window is held; the first held one follows a read window that
+        agreed (confirmed, not held) and whose whole span lies at or after the chain's reset of that session; no
+        window before that agreement is held, and every window after it is."""
+        held = [i for i, r in enumerate(windows) if (r["aid_confirm"] or {}).get("held")]
+        self.assertTrue(held, label)
+        i = held[0]
+        self.assertGreater(i, 0, label)
+        agree = windows[i - 1]
+        self.assertEqual((agree["aid_confirm"]["confirmed"], agree["aid_confirm"]["held"]), (True, False), label)
+        self.assertGreaterEqual(agree["t"] - window_s, reset_t - 1e-6, (label, agree["t"], reset_t))
+        self.assertEqual(held, list(range(i, len(windows))), label)
+
+    def test_both_holds_end_at_a_window_with_no_main_user_box_or_no_frames(self):
+        """A held step (user hold, then engine-wheelchair hold): a window whose aid_use is unknown with the engine's
+        reason no_main_user_box or no_frames keeps that unknown and ends the hold (hold_end = that reason), so the next
+        no-aid window keeps the engine's false and the next wheelchair window needs a new agreement. Another unknown
+        reason (too_few_rows) does not end it, and that window stays unknown (the engine's own unknown is never turned
+        true; review of 2026-12-03 on #114)."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.params import PilotParams
+
+        def out(status, reason=None, cls=None):
+            return {"tags": [{"name": "user_changed", "status": False, "evidence": [], "unknown_reason": None},
+                             {"name": "aid_use", "status": status, "unknown_reason": reason,
+                              "evidence": [{"event_id": "aid_head@1", "obs": "aid_class", "value": cls, "t": 1.0}]}]}
+        sp, cp = sit_params(), PilotParams()
+        step = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold_user=True)
+        step.held = True
+        o = out("unknown", "no_main_user_box")
+        r = step.check(o, [], 3.0, sp, cp)
+        self.assertEqual((r["held"], r["hold_end"]), (False, "no_main_user_box"))
+        self.assertEqual((o["tags"][1]["status"], o["tags"][1]["unknown_reason"]), ("unknown", "no_main_user_box"))
+        o = out(False)
+        self.assertIsNone(step.check(o, [], 4.0, sp, cp))
+        self.assertIs(o["tags"][1]["status"], False)
+        o = out("unknown", "too_few_rows")                      # another unknown reason does not end it
+        step.held = True
+        r = step.check(o, [], 5.0, sp, cp)
+        self.assertEqual((r["held"], r["confirmed"]), (True, None))
+        self.assertEqual((o["tags"][1]["status"], o["tags"][1]["unknown_reason"]), ("unknown", "too_few_rows"))
+        o = out("unknown", "no_frames")                         # a window with no rows is never forced true
+        r = step.check(o, [], 6.0, sp, cp)
+        self.assertEqual((r["held"], r["hold_end"], o["tags"][1]["status"]), (False, "no_frames", "unknown"))
+        engine = AidConfirm(self.Reader(0.9), 0.5, 10.0, hold=True)
+        for reason in ("no_main_user_box", "no_frames"):
+            engine.held = True
+            r = engine.check(out("unknown", reason), [], 3.0, sp, cp)
+            self.assertEqual((r["held"], r["hold_end"]), (False, reason))
+            r = engine.check(out(True, cls="wheelchair"), [], 4.0, sp, cp)   # no rows: not confirmed, not held
+            self.assertEqual((r["held"], r["confirmed"]), (False, False))
+        self.assertEqual(step.reader.ms + engine.reader.ms, [])
+        self.assertEqual(engine.summary()["hold_ends"], {"no_main_user_box": 1, "no_frames": 1})
+
+    def test_live_user_hold_ends_where_the_main_user_leaves(self):
+        """Through run_live: the user and the detector's boxes are there for 3 s, then nothing. The user hold agreed
+        while the user was there; the first window whose aid_use is unknown with no_main_user_box is not held, and no
+        window after it."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        n, calls = 160, []
+        empty = (np.zeros((0, 4)), np.zeros(0))
+
+        def leaving(img):
+            calls.append(1)
+            if len(calls) <= 30:
+                return self.aids(img)
+            return Aids(np.zeros((0, 4)), np.zeros(0), np.zeros((0, 5)), self.CLASSES, (img.shape[1], img.shape[0]),
+                        {"infer": 0.0}, {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": empty})
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * 30 + [[]] * (n - 30)
+        _, recs, _ = self.live_sessions(AidConfirm(self.Reader(0.9), 0.5, keep, hold_user=True), n=n, heads=heads,
+                                        at={}, aids=leaving)
+        reasons = [self.aid(r)[1] for r in recs]
+        self.assertIn("no_main_user_box", reasons)
+        k = reasons.index("no_main_user_box")
+        self.assertTrue(any((r["aid_confirm"] or {}).get("held") for r in recs[:k]))
+        self.assertEqual(recs[k]["aid_confirm"]["hold_end"], "no_main_user_box")
+        self.assertFalse(any((r["aid_confirm"] or {}).get("held") for r in recs[k:]))
+
+    class PixelReader:
+        """A stand-in reader whose crop carries the frame's pixel value (pixel_frames: the frame index) and whose
+        P(wheelchair) depends on it (0.5 to 0.95 in steps of 0.05), so a window's median depends on which rows it reads;
+        order = the pixel values in the order they were read."""
+
+        def __init__(self, delay_s=0.0):
+            self.ms, self.order, self.delay_s = [], [], delay_s
+
+        def crop(self, bgr, box_px):
+            import numpy as np
+            return np.full((8, 8, 3), int(bgr[0, 0, 0]), np.uint8)
+
+        def probs(self, image):
+            import time as _time
+            import numpy as np
+            if self.delay_s:
+                _time.sleep(self.delay_s)
+            k = int(image[0, 0, 0])
+            self.ms.append(0.0)
+            self.order.append(k)
+            p = 0.5 + 0.05 * (k % 10)
+            return np.array([1.0 - p, 0.0, 0.0, 0.0, p])
+
+    @staticmethod
+    def pixel_frames(times):
+        """Fake camera frames at the given times whose pixels hold their index (< 256), with a wall time."""
+        import numpy as np
+        from test_vision_links import EPOCH0
+        from app.modules.vision.sources import Frame
+        return [Frame(i, round(t, 6), np.full((120, 160, 3), i, np.uint8), str(i), 0.0, EPOCH0 + t)
+                for i, t in enumerate(times)]
+
+    class Watched:
+        """Wraps an AidConfirm's check: at the entry of every check of an engine-wheelchair window that is not held,
+        records the valued rows of the window (those with a crop) that were neither read nor submitted yet."""
+
+        def __init__(self, step):
+            self.step, self.missing, self.checked = step, [], 0
+            inner = step.check
+
+            def check(out, rows, t_end, sp, cp, images=None, *rest):
+                tag = next(t for t in out["tags"] if t["name"] == "aid_use")
+                cls = next((e["value"] for e in tag["evidence"] if e["obs"] == "aid_class"), None)
+                if tag["status"] is True and cls == "wheelchair" and not step.held:
+                    self.checked += 1
+                    valued = [int(r["frame_idx"]) for r in rows if t_end - sp.window_s <= float(r["t_s"]) <= t_end
+                              and int(r["frame_idx"]) in (images or {})]
+                    self.missing += [k for k in valued if k not in step.futures and k not in step.wheelchair]
+                return inner(out, rows, t_end, sp, cp, images, *rest)
+            step.check = check
+
+    def test_live_hold_ends_at_the_first_named_session(self):
+        """Through run_live with the touch entry: no touch window for the first 4 s (the windows are released on the
+        runner's cadence, session none, and the reader agrees there), then session s1. The first s1 window carries
+        hold_end session and no s1 window is held before a new agreement (both holds): FrameChain resets the main-user
+        tracker there, so no change event could end it. s1 lasts 10 s, so the hold starts again on a read window whose
+        span lies after the reset (assert_hold_restarts_after_reset)."""
+        from test_vision_links import window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(5, 15)}
+        for flags in ({"hold": True}, {"hold_user": True}):
+            step = AidConfirm(self.Reader(0.9), 0.5, keep, **flags)
+            _, recs, meta = self.live_sessions(step, n=150, at=at)
+            before = [r for r in recs if r["evaluated"]["session_id"] is None]
+            s1 = [r for r in recs if r["evaluated"]["session_id"] == "s1"]
+            self.assertTrue(any((r["aid_confirm"] or {}).get("held") for r in before), flags)
+            self.assertEqual((s1[0]["aid_confirm"]["held"], s1[0]["aid_confirm"].get("hold_end")), (False, "session"))
+            self.assertEqual(step.reset[1], "s1", flags)
+            self.assert_hold_restarts_after_reset(s1, step.reset[0], b.situation.window_s, flags)
+            self.assertEqual(meta["aid_confirm"]["hold_ends"], {"session": 1}, flags)
+
+    def test_live_user_hold_ends_at_a_user_change_the_chain_itself_finds(self):
+        """Through run_live: user A (wheelchair) for 3 s, then nobody (no head, no body) for 1.5 s (above the head
+        track's max gap, below the window), then user B elsewhere whom the detector reads as no aid. The chain gives
+        a main_user_changed event; the user hold ends at the first window whose user_changed is true, and the windows
+        after it keep the engine's own answer."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        n = 110
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * 30 + [[]] * 15 + [[[0.05, 0.25, 0.25, 0.55]]] * (n - 45)
+        sched = ([fake_inference() for _ in range(30)] + [fake_inference(face=False, body=False) for _ in range(15)]
+                 + [fake_inference() for _ in range(n - 45)])
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        folder = tempfile.mkdtemp()
+        run_live(frames(n), b, models=FakeModels(sched), detector=ScheduledHeads(heads), aids=self.fading_aids(30),
+                 show_window=False, out_dir=folder, print_fn=lambda line: None,
+                 aid_confirm=AidConfirm(self.Reader(0.9), 0.5, keep, hold_user=True))
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(line) for line in f]
+        changed = [i for i, r in enumerate(recs)
+                   if {t["name"]: t for t in r["situation"]["tags"]}["user_changed"]["status"] is True]
+        self.assertTrue(changed)
+        k = changed[0]
+        self.assertTrue(any((r["aid_confirm"] or {}).get("held") for r in recs[:k]))
+        self.assertEqual(recs[k]["aid_confirm"]["hold_end"], "user_changed")
+        for r in recs[k:]:
+            self.assertFalse((r["aid_confirm"] or {}).get("held"), r["t"])
+            self.assertIsNot(self.aid(r)[0], True, r["t"])
+
+    def test_a_late_release_reads_the_same_rows_and_median_as_replay(self):
+        """Through run_live with the touch entry: the touch windows of s1 come 2 s late up to 8 s and then stop, so the
+        later windows wait until their start is about to leave the kept history (kept_history). Every window whose
+        span starts after the session start gives the same aid_confirm rows and median as the replay of the same
+        frames, with no error."""
+        from test_vision_links import entry, reporting, window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        from app.modules.vision.replay import run_replay
+        n = 170
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * n
+
+        def recs_of(folder):
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                return {r["t"]: r for r in (json.loads(line) for line in f)}
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        run_replay(self.pixel_frames([i * DT for i in range(n)]), out, b,
+                   models=FakeModels([fake_inference() for _ in range(n)]), detector=ScheduledHeads(heads),
+                   aids=self.aids, session_id="t", aid_confirm=AidConfirm(self.PixelReader(), 0.5, keep))
+        replay = recs_of(out)
+        folder, svc = tempfile.mkdtemp(), entry(b=b)
+        at = {10 * (k + 2): [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 9)}
+        run_live(reporting(self.pixel_frames([i * DT for i in range(n)]), svc, at), b,
+                 models=FakeModels([fake_inference() for _ in range(n)]), detector=ScheduledHeads(heads),
+                 aids=self.aids, show_window=False, out_dir=folder, print_fn=lambda line: None, entry=svc,
+                 aid_confirm=AidConfirm(self.PixelReader(), 0.5, keep))
+        live = recs_of(folder)
+        hows = {live[t]["evaluated"]["how"] for t in live if t > b.situation.window_s}
+        self.assertTrue({"touch", "kept_history"} <= hows, hows)
+        compared = 0
+        for t, r in live.items():
+            if t <= b.situation.window_s or t not in replay or r.get("partial"):
+                continue
+            a, e = r["aid_confirm"], replay[t]["aid_confirm"]
+            self.assertEqual((a["rows"], a["median"]), (e["rows"], e["median"]), (t, r["evaluated"]["how"]))
+            self.assertNotIn("error", a)
+            compared += 1
+        self.assertGreaterEqual(compared, 5)
+
+    def test_readahead_has_every_valued_row_submitted_before_the_check_and_backfills_in_time_order(self):
+        """Through run_live: the detector reads a wheelchair only from frame 20 on. At the entry of every check of an
+        engine-wheelchair window, every row of the window with a crop is already read or submitted (this fails when
+        read-ahead does nothing), and the reader reads the rows before frame 20 first, oldest first."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        calls, n, k0 = [], 60, 20
+
+        def from_k(img):
+            calls.append(1)
+            wc = (np.array([self.PERSON]), np.array([0.6])) if len(calls) > k0 else empty
+            return Aids(np.array([self.PERSON]), np.array([0.6]), np.array([[0.1, 0, 0, 0, 0.6]]), self.CLASSES,
+                        (img.shape[1], img.shape[0]), {"infer": 0.0},
+                        {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": wc})
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        reader = self.PixelReader()
+        step = AidConfirm(reader, 0.5, keep)
+        watched = self.Watched(step)
+        run_live(self.pixel_frames([i * DT for i in range(n)]), b,
+                 models=FakeModels([fake_inference() for _ in range(n)]),
+                 detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=from_k, show_window=False,
+                 out_dir=tempfile.mkdtemp(), print_fn=lambda line: None, aid_confirm=step)
+        self.assertGreater(watched.checked, 0)
+        self.assertEqual(watched.missing, [])
+        self.assertEqual(reader.order[:k0 + 1], list(range(k0 + 1)))       # back-fill of the span, oldest first
+        self.assertEqual(reader.order, sorted(reader.order))
+        self.assertEqual(len(reader.order), len(set(reader.order)))         # every row once
+
+    def test_a_slow_reader_with_the_tag_sender_keeps_order_count_and_settles(self):
+        """Through run_live with the touch entry and the real tag sender to a stand-in backend, a reader of 30 ms per
+        call and frames paced at half real time: the windows arrive in time order, as many as the windows with a
+        session, nothing is replaced or left unsent, and every touch window is settled."""
+        import time as _time
+        from test_vision_links import StubBackend, entry, reporting, timed_frames, window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        from app.modules.vision.tag_sender import TagSender
+        stub = StubBackend()
+        self.addCleanup(stub.close)
+        n = 60
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        svc = entry(b=b)
+        sender = TagSender(stub.url, b.chain.segment_s)
+
+        def paced(frames_):
+            for f in frames_:
+                _time.sleep(DT / 2)
+                yield f
+        at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 6)}
+        folder = tempfile.mkdtemp()
+        meta = run_live(paced(reporting(timed_frames(n), svc, at)), b,
+                        models=FakeModels([fake_inference() for _ in range(n)]),
+                        detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=self.aids, show_window=False,
+                        out_dir=folder, print_fn=lambda line: None, entry=svc, sender=sender,
+                        aid_confirm=AidConfirm(self.PixelReader(delay_s=0.03), 0.5, keep))
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(line) for line in f]
+        with_session = [r for r in recs if r["evaluated"]["session_id"] is not None]
+        s = meta["tag_sender"]
+        self.assertEqual((s["replaced"], s["unsent_at_close"], s["failed"]), (0, 0, 0))
+        self.assertEqual(len(stub.received), len(with_session))
+        ends = [body["window_end"] for _, body in stub.received]
+        self.assertEqual(ends, sorted(ends))
+        settling = svc.status()["settling"]
+        self.assertEqual(settling["settled"], settling["accepted"])
+
+    def test_both_holds_end_at_an_empty_window_through_the_runner_and_the_cut_is_strict(self):
+        """Through run_live: (a) the engine-wheelchair hold ends where the user and the detector's boxes have left
+        (no_main_user_box); (b) a camera gap of 8 s gives windows with no rows (no_frames): both holds end there and
+        such a window is never answered true; (c) a reader at exactly the cut (0.5 at 0.5) withdraws every window,
+        with the reason median."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        n, calls = 160, []
+
+        def leaving(img):
+            calls.append(1)
+            if len(calls) <= 30:
+                return self.aids(img)
+            return Aids(np.zeros((0, 4)), np.zeros(0), np.zeros((0, 5)), self.CLASSES, (img.shape[1], img.shape[0]),
+                        {"infer": 0.0}, {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": empty})
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * 30 + [[]] * (n - 30)
+        _, recs, meta = self.live_sessions(AidConfirm(self.Reader(0.9), 0.5, keep, hold=True), n=n, heads=heads,
+                                           at={}, aids=leaving)
+        self.assertEqual(meta["aid_confirm"]["hold_ends"], {"no_main_user_box": 1})
+        k = [self.aid(r)[1] for r in recs].index("no_main_user_box")
+        self.assertEqual(recs[k]["aid_confirm"]["hold_end"], "no_main_user_box")
+
+        def gap_run(flags, reader):
+            times = [i * DT for i in range(40)] + [12.0 + i * DT for i in range(40)]
+            folder = tempfile.mkdtemp()
+            meta = run_live(self.pixel_frames(times), b, models=FakeModels([fake_inference() for _ in range(80)]),
+                            detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 80), aids=self.aids,
+                            show_window=False, out_dir=folder, print_fn=lambda line: None,
+                            aid_confirm=AidConfirm(reader, 0.5, keep, **flags))
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                return [json.loads(line) for line in f], meta
+        for flags in ({"hold": True}, {"hold_user": True}):
+            recs, meta = gap_run(flags, self.Reader(0.9))
+            empty_windows = [r for r in recs if self.aid(r)[1] == "no_frames"
+                             or (r["aid_confirm"] or {}).get("engine_unknown_reason") == "no_frames"]
+            self.assertTrue(empty_windows, flags)
+            self.assertEqual(empty_windows[0]["aid_confirm"]["hold_end"], "no_frames")
+            self.assertEqual({self.aid(r) for r in empty_windows}, {("unknown", "no_frames")}, flags)   # never true
+            self.assertEqual(meta["aid_confirm"]["hold_ends"], {"no_frames": 1}, flags)
+            after = [r for r in recs if r["t"] > empty_windows[-1]["t"] and (r["aid_confirm"] or {}).get("confirmed")]
+            self.assertFalse(after[0]["aid_confirm"]["held"], flags)              # a new agreement first
+        recs, meta = gap_run({}, self.Reader(0.5))
+        checked = [r for r in recs if r["aid_confirm"] is not None]
+        self.assertTrue(checked)
+        for r in checked:
+            self.assertEqual((r["aid_confirm"]["confirmed"], r["aid_confirm"]["reason"]), (False, "median"))
+            self.assertEqual(r["aid_confirm"]["median"], 0.5)
+
+    def test_a_reader_error_makes_the_window_not_confirmed_and_the_run_goes_on(self):
+        """A reader whose read raises: every checked window is not confirmed (aid_use false) with aid_confirm.error,
+        one log line for the run, the run ends normally and meta.json counts the errors. Each record carries its
+        release delay and the reader calls so far."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+
+        class Broken(self.Reader):
+            def probs(self, image):
+                raise OSError("reader broke")
+        logged = []
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        folder = tempfile.mkdtemp()
+        meta = run_live(frames(30), b, models=FakeModels([fake_inference() for _ in range(30)]),
+                        detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 30), aids=self.aids,
+                        show_window=False, out_dir=folder, print_fn=lambda line: None,
+                        aid_confirm=AidConfirm(Broken(0.9), 0.5, keep, log=logged.append))
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(line) for line in f]
+        self.assertTrue(recs)
+        self.assertEqual({self.aid(r) for r in recs}, {(False, None)})
+        for r in recs:
+            self.assertEqual(r["aid_confirm"]["confirmed"], False)
+            self.assertIn("OSError: reader broke", r["aid_confirm"]["error"])
+            self.assertIsInstance(r["evaluated"]["release_delay_s"], float)
+            self.assertIsInstance(r["evaluated"]["reader_calls_total"], int)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(meta["aid_confirm"]["reader_errors"], len(recs))
+        self.assertIsNone(meta["aid_confirm"]["release_error"])
+        self.assertTrue(os.path.exists(os.path.join(folder, "meta.json")))
+        _, off, _ = self.live_sessions(None, n=30, at={})
+        self.assertFalse(any("release_delay_s" in r["evaluated"] or "reader_calls_total" in r["evaluated"]
+                             for r in off))
+
+    def test_an_error_in_a_release_still_closes_the_entry_and_writes_meta(self):
+        """Any other exception on the release worker (here on_window) stops the frame loop, and run_live still stops
+        the touch entry and writes meta.json (release_error) before it raises the exception."""
+        from test_vision_links import entry, timed_frames
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        folder, svc = tempfile.mkdtemp(), entry(b=b)
+
+        def boom(rec, body):
+            raise ValueError("release broke")
+        with self.assertRaises(ValueError):
+            run_live(timed_frames(40), b, models=FakeModels([fake_inference() for _ in range(40)]),
+                     detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 40), aids=self.aids, show_window=False,
+                     out_dir=folder, print_fn=lambda line: None, entry=svc, on_window=boom,
+                     aid_confirm=AidConfirm(self.Reader(0.9), 0.5, keep))
+        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        self.assertIn("ValueError: release broke", meta["aid_confirm"]["release_error"])
+        self.assertIn("release worker error", meta["stop_reason"])
+        self.assertIsNotNone(svc.status()["camera"]["stopped"])
+
+    def test_readahead_reads_only_rows_of_a_wheelchair_span_and_keeps_the_answers(self):
+        """run_live with read-ahead: a detector that never reads a wheelchair gives no reader call; one that reads a
+        wheelchair gives the same answers as the window-end reading, and the checks wait for few reads."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        empty = (np.zeros((0, 4)), np.zeros(0))
+
+        def no_wheelchair(img):
+            return Aids(np.array([self.PERSON]), np.array([0.6]), np.array([[0.6, 0, 0, 0, 0.1]]), self.CLASSES,
+                        (img.shape[1], img.shape[0]), {"infer": 0.0},
+                        {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": empty})
+
+        def live(aids, confirm):
+            folder = tempfile.mkdtemp()
+            b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+            meta = run_live(frames(30), b, models=FakeModels([fake_inference() for _ in range(30)]),
+                            detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * 30), aids=aids,
+                            show_window=False, out_dir=folder, print_fn=lambda line: None, aid_confirm=confirm)
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                return b, [json.loads(line) for line in f], meta
+        b, _, _ = live(no_wheelchair, None)
+        keep = history_s(b) + b.chain.segment_s
+        reader = self.Reader(0.9)
+        _, recs, meta = live(no_wheelchair, AidConfirm(reader, 0.5, keep))
+        self.assertEqual((reader.ms, meta["aid_confirm"]["reads"]), ([], 0))
+        step = AidConfirm(self.Reader(0.1), 0.5, keep)
+        watched = self.Watched(step)                      # every valued row submitted before its check
+        _, ahead, meta = live(self.aids, step)
+        self.assertGreater(watched.checked, 0)
+        self.assertEqual(watched.missing, [])
+        self.assertTrue(meta["aid_confirm"]["readahead"])
+        self.assertEqual({self.aid(r) for r in ahead}, {(False, None)})
+        self.assertEqual(meta["aid_confirm"]["reads"], 30)
+
+    # --- a hold starts only after the chain's reset; the reader behind the frames ----------------------------------
+    class ByPlace:
+        """A stand-in reader that reads by where the person box is: 0.9 for a box at the left (the wheelchair user W),
+        0.1 elsewhere (the ordinary person O)."""
+
+        def __init__(self):
+            self.ms = []
+
+        def crop(self, bgr, box_px):
+            import numpy as np
+            cx = (box_px[0] + box_px[2]) / 2.0 / bgr.shape[1]
+            return np.full((8, 8, 3), 200 if cx < 0.3 else 50, np.uint8)
+
+        def probs(self, image):
+            import numpy as np
+            self.ms.append(0.0)
+            p = 0.9 if int(image[0, 0, 0]) == 200 else 0.1
+            return np.array([1.0 - p, 0.0, 0.0, 0.0, p])
+
+    W_HEAD, O_HEAD = [0.05, 0.25, 0.25, 0.55], [0.38, 0.22, 0.62, 0.58]
+    W_BODY, O_BODY = [0.0, 0.10, 0.30, 0.97], [0.33, 0.12, 0.72, 0.97]
+
+    def two_people(self, img):
+        """The detector stand-in of two people: W's box with a wheelchair channel, O's box without."""
+        import numpy as np
+        from app.inference.aid import Aids
+        empty = (np.zeros((0, 4)), np.zeros(0))
+        return Aids(np.array([self.W_BODY, self.O_BODY]), np.array([0.6, 0.6]),
+                    np.array([[0.1, 0, 0, 0, 0.6], [0.6, 0, 0, 0, 0.1]]), self.CLASSES, (img.shape[1], img.shape[0]),
+                    {"infer": 0.0}, {"crutch": empty, "cane": empty, "walker": empty,
+                                     "wheelchair": (np.array([self.W_BODY]), np.array([0.6]))})
+
+    def test_live_holds_do_not_start_on_rows_before_the_first_sessions_reset(self):
+        """Through run_live with the touch entry (first case): W (wheelchair) is the main user from the start
+        and stays in view; O stands at the kiosk from 3 s; the page's first touch window of s1 arrives at 5 s, where
+        FrameChain resets and chooses O. The first s1 window's rows are mostly W's rows from before the reset, so it
+        is confirmed, but no s1 window may be held or user-held, and every s1 answer equals plain confirmation's."""
+        from test_vision_links import window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        n = 110
+        at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(5, 11)}
+        heads = [[self.W_HEAD]] * 30 + [[self.W_HEAD, self.O_HEAD]] * (n - 30)
+
+        def s1_of(flags):
+            step = AidConfirm(self.ByPlace(), 0.5, keep, **flags)
+            _, recs, _ = self.live_sessions(step, n=n, heads=heads, at=at, aids=self.two_people)
+            return [r for r in recs if r["evaluated"]["session_id"] == "s1"], step
+        plain, _ = s1_of({})
+        self.assertTrue(plain and plain[0]["aid_confirm"]["confirmed"])     # the case: W's rows agree at first
+        for flags in ({"hold": True}, {"hold_user": True}):
+            s1, step = s1_of(flags)
+            self.assertIs(step.held, False, flags)    # also a latent hold that no later wheelchair window would show
+            self.assertEqual([self.aid(r) for r in s1], [self.aid(r) for r in plain], flags)
+            for r in s1:
+                ac = r["aid_confirm"] or {}
+                self.assertFalse(ac.get("held") or ac.get("hold_user"), (flags, r["t"], ac))
+
+    def test_live_holds_do_not_start_on_the_few_rows_before_a_second_sessions_reset(self):
+        """Through run_live with the touch entry (second case): the detector reads a wheelchair on every frame,
+        the reader 0.9 on frames 48 to 50 only. Session s2 starts at 4.75 s and its first touch window arrives at 5.8 s,
+        so the window ending 5.0 s reads three rows, all before the chain's reset. It is confirmed, but no s2 window is
+        held or user-held, and every s2 answer equals plain confirmation's."""
+        import numpy as np
+        from test_vision_links import window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        n = 110
+
+        class Burst(self.PixelReader):
+            def probs(self, image):
+                p = 0.9 if 48 <= int(image[0, 0, 0]) <= 50 else 0.1
+                self.ms.append(0.0)
+                return np.array([1.0 - p, 0.0, 0.0, 0.0, p])
+        at = {10 * k: [window_body(k - 1.0, float(k), session_id="s1")] for k in range(1, 5)}
+        at.update({58 + 10 * j: [window_body(4.75 + j, 5.75 + j, session_id="s2")] for j in range(0, 5)})
+
+        def s2_of(flags):
+            from test_vision_links import entry, reporting
+            from app.modules.vision.live import run_live
+            folder, svc = tempfile.mkdtemp(), entry(b=b)
+            run_live(reporting(self.pixel_frames([i * DT for i in range(n)]), svc, at), b,
+                     models=FakeModels([fake_inference() for _ in range(n)]),
+                     detector=ScheduledHeads([[self.O_HEAD]] * n), aids=self.aids, show_window=False, out_dir=folder,
+                     print_fn=lambda line: None, entry=svc, aid_confirm=AidConfirm(Burst(), 0.5, keep, **flags))
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                return [r for r in (json.loads(line) for line in f) if r["evaluated"]["session_id"] == "s2"]
+        plain = s2_of({})
+        self.assertEqual((plain[0]["t"], plain[0]["aid_confirm"]["confirmed"]), (5.0, True))
+        for flags in ({"hold": True}, {"hold_user": True}):
+            s2 = s2_of(flags)
+            self.assertEqual([self.aid(r) for r in s2], [self.aid(r) for r in plain], flags)
+            for r in s2:
+                ac = r["aid_confirm"] or {}
+                self.assertFalse(ac.get("held") or ac.get("hold_user"), (flags, r["t"], ac))
+
+    def test_live_hold_does_not_start_when_the_first_touch_window_comes_during_a_frame(self):
+        """Through run_live with the touch entry, the usual ordering of the first session: the page's first
+        touch window of s1 arrives while FrameChain processes frame 50 (here from inside the detector call, after the
+        chain read the frame's session), so the same loop iteration releases the window ending 5.0 s naming s1 while
+        the chain's reset is still to come (frame 51); the check runs before frame 51 is processed. Its rows are all
+        from before the reset: it is confirmed but not held, and no s1 window is held (both holds)."""
+        import threading
+        from test_vision_links import entry, timed_frames, window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        n = 70
+        for flags in ({"hold": True}, {"hold_user": True}):
+            svc, calls, checked = entry(b=b), [], threading.Event()
+
+            def aids(img):
+                calls.append(1)
+                if len(calls) == 51:          # frame 50, inside process: after its session read
+                    self.assertEqual(svc.receive(window_body(4.0, 5.0, session_id="s1"))[0], 202)
+                elif len(calls) > 51 and (len(calls) - 1) % 10 == 0:
+                    svc.receive(window_body((len(calls) - 1) / 10 - 1.0, (len(calls) - 1) / 10, session_id="s1"))
+                return self.aids(img)
+
+            def on_window(rec, body):
+                if rec["evaluated"]["session_id"] == "s1":
+                    checked.set()
+
+            def ordered(frames_):             # frame 51 only after the s1 window was checked on the worker
+                for f in frames_:
+                    if f.index == 51:
+                        self.assertTrue(checked.wait(10.0))   # a test bound only
+                    yield f
+            step = AidConfirm(self.Reader(0.9), 0.5, keep, **flags)
+            folder = tempfile.mkdtemp()
+            run_live(ordered(timed_frames(n)), b, models=FakeModels([fake_inference() for _ in range(n)]),
+                     detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=aids, show_window=False,
+                     out_dir=folder, print_fn=lambda line: None, entry=svc, on_window=on_window, aid_confirm=step)
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                s1 = [r for r in (json.loads(line) for line in f) if r["evaluated"]["session_id"] == "s1"]
+            self.assertEqual((s1[0]["t"], s1[0]["aid_confirm"]["confirmed"]), (5.0, True), flags)
+            self.assertEqual(step.reset[1], "s1")             # the reset came after that check
+            for r in s1:
+                ac = r["aid_confirm"] or {}
+                self.assertFalse(ac.get("held"), (flags, r["t"], ac))
+
+    def test_live_hold_does_not_carry_into_a_second_session_whose_first_touch_window_comes_during_a_frame(self):
+        """Through run_live with the touch entry: s1 (touch windows to 7 s) is held first; the first touch
+        window of s2 arrives while FrameChain processes frame 90 (from inside the detector call, after the chain read
+        the frame's session), and frame 91 (the chain's reset of s2) is processed only after the s2 window was checked.
+        The stored reset is still s1's and every row of the s2 windows lies after it, so only the session match keeps
+        the hold from starting: no s2 window is held (both holds), and the hold is not on at the end."""
+        import threading
+        from test_vision_links import entry, timed_frames, window_body
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        n = 150
+        for flags in ({"hold": True}, {"hold_user": True}):
+            svc, calls, checked = entry(b=b), [], threading.Event()
+
+            def aids(img):
+                calls.append(1)
+                if len(calls) - 1 == 90:      # inside process(frame 90): after its session read
+                    self.assertEqual(svc.receive(window_body(8.0, 9.0, session_id="s2"))[0], 202)
+                return self.aids(img)
+
+            def on_window(rec, body):
+                if rec["evaluated"]["session_id"] == "s2":
+                    checked.set()
+
+            def source():
+                for f in timed_frames(n):
+                    k = f.index
+                    if 1 <= k // 10 <= 8 and k % 10 == 0:   # s1 reports every second up to the change
+                        svc.receive(window_body(k / 10 - 1.0, k / 10, session_id="s1"))
+                    if k > 90 and k % 10 == 0:
+                        svc.receive(window_body(k / 10 - 1.0, k / 10, session_id="s2"))
+                    if k == 91:
+                        self.assertTrue(checked.wait(10.0))   # a test bound only
+                    yield f
+            step = AidConfirm(self.Reader(0.9), 0.5, keep, **flags)
+            folder = tempfile.mkdtemp()
+            run_live(source(), b, models=FakeModels([fake_inference() for _ in range(n)]),
+                     detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=aids, show_window=False,
+                     out_dir=folder, print_fn=lambda line: None, entry=svc, on_window=on_window, aid_confirm=step)
+            with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+                recs = [json.loads(line) for line in f]
+            s1 = [r for r in recs if r["evaluated"]["session_id"] == "s1"]
+            s2 = [r for r in recs if r["evaluated"]["session_id"] == "s2"]
+            self.assertTrue(any((r["aid_confirm"] or {}).get("held") for r in s1), flags)       # held in s1
+            self.assertEqual((s2[0]["t"], s2[0]["aid_confirm"]["hold_end"]), (9.0, "session"), flags)
+            self.assertEqual(step.reset[1], "s2", flags)
+            for r in s2:
+                ac = r["aid_confirm"] or {}
+                self.assertFalse(ac.get("held"), (flags, r["t"], ac))
+            self.assertIs(step.held, False, flags)
+
+    def test_replay_hold_with_a_two_session_touch_log_ends_and_starts_again_in_the_new_session(self):
+        """A replay with a touch log of two sessions (s2 from 9.55 s) under each hold: held in s1, the first s2 window
+        ends the hold (session) and agrees again on s2's own rows (the window reads only rows of its session, all at
+        or after the chain's reset), the later s2 windows are held, and every answer equals plain confirmation's (the
+        reset rule changes no answer, so replay parity stays)."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.replay import run_replay
+        from app.modules.vision.touch import load_timeline
+        n = 150
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+
+        def replay(flags):
+            folder = tempfile.mkdtemp()
+            video = os.path.join(folder, "take.mp4")
+            events = [(-1000, "session_start", "menu", None), (-900, "screen_enter", "menu", None),
+                      (9500, "session_end", "menu", {"reason": "server_session_change"}),
+                      (9550, "session_start", "menu", {"reason": "server_session_change"}, "s2")]
+            out = os.path.join(folder, "out")
+            meta = run_replay(frames(n), out, b, timeline=load_timeline(touch_log(folder, events, video), video),
+                              models=FakeModels([fake_inference() for _ in range(n)]),
+                              detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=self.aids,
+                              session_id="t", aid_confirm=AidConfirm(self.Reader(0.9), 0.5, keep, **flags))
+            with open(os.path.join(out, "windows.jsonl"), encoding="utf-8") as f:
+                return [json.loads(line) for line in f], meta
+        plain, _ = replay({})
+        for flags in ({"hold": True}, {"hold_user": True}):
+            recs, meta = replay(flags)
+            self.assertEqual([self.aid(r) for r in recs], [self.aid(r) for r in plain], flags)
+            k = next(i for i, r in enumerate(recs) if r["session_reset"])
+            self.assertTrue(any(r["aid_confirm"]["held"] for r in recs[:k]), flags)
+            first = recs[k]["aid_confirm"]
+            self.assertEqual((first["hold_end"], first["confirmed"], first["held"]), ("session", True, False), flags)
+            self.assertTrue(all(r["aid_confirm"]["held"] for r in recs[k + 1:]), flags)
+            self.assertEqual(meta["aid_confirm"]["hold_ends"], {"session": 1}, flags)
+
+    @staticmethod
+    def pixel_row(k, wheelchair=True):
+        """A row of frame k (t = k x DT) with the main user's head box and the detector's own reading of it, and its
+        frame whose pixels hold k (PixelReader)."""
+        import numpy as np
+        row = {"t_s": round(k * DT, 6), "frame_idx": k, "primary_box": [0.38, 0.22, 0.62, 0.58],
+               "aid_head_class": "wheelchair" if wheelchair else None, "aid_head_score": 0.6 if wheelchair else 0.0}
+        return row, np.full((120, 160, 3), k, np.uint8)
+
+    def test_readahead_after_a_hold_end_backfills_only_that_windows_rows(self):
+        """Read-ahead stops while held; at the hold's end trigger_until is cleared and the back-fill
+        starts at the ending window's first row (readahead_from). A wheelchair row soon after (inside the span the
+        trigger before the hold had opened) back-fills that window's rows and no older row."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.params import PilotParams
+        reader = self.PixelReader()
+        step = AidConfirm(reader, 0.5, 100.0, hold=True)
+        step.start_readahead(0.5, sit_params().window_s)
+        rows = {}
+        for k in range(0, 21):                     # rows 0 to 9 no wheelchair, 10 a trigger; then held
+            if k == 11:
+                step.held = True
+            row, img = self.pixel_row(k, wheelchair=k >= 10)
+            rows[k] = row
+            step.add_row(row, img, self.aids(img))
+        out = {"tags": [{"name": "user_changed", "status": False, "evidence": [], "unknown_reason": None},
+                        {"name": "aid_use", "status": False, "unknown_reason": None,
+                         "evidence": [{"event_id": "aid_head@1", "obs": "aid_class", "value": None, "t": 1.0}]}]}
+        ended = step.check(out, [rows[k] for k in range(15, 21)], 2.0, sit_params(), PilotParams(), session_reset=True)
+        self.assertEqual(ended["hold_end"], "session")
+        row, img = self.pixel_row(21)
+        step.add_row(row, img, self.aids(img))
+        step.stop_readahead()
+        self.assertEqual(reader.order, list(range(0, 11)) + list(range(15, 22)))
+
+    class GatedReader(PixelReader):
+        """A PixelReader whose read of frame `gate` waits until go is set (started is set when it begins), so the
+        reader thread is busy while the frame thread goes on."""
+
+        def __init__(self, gate=0):
+            import threading
+            super().__init__()
+            self.gate, self.started, self.go = gate, threading.Event(), threading.Event()
+
+        def probs(self, image):
+            if int(image[0, 0, 0]) == self.gate:
+                self.started.set()
+                self.go.wait(10.0)              # a test bound only: go is always set by the test
+            return super().probs(image)
+
+    def test_a_pruned_rows_queued_read_is_cancelled_and_a_waiting_check_reads_it_again(self):
+        """The reader thread is busy with row 0 and rows 1 to 4 are queued. A check waits on row 1's
+        read when the frame thread prunes rows 0 to 2: the queued reads of rows 1 and 2 are cancelled (row 2 is never
+        read), the check catches the cancel and reads row 1 again from its own images, the running read of row 0
+        finishes without leaving a value for the pruned row, and no future of a pruned row stays in the table."""
+        import threading
+        from app.modules.vision.aid_confirm import AidConfirm
+        reader = self.GatedReader(gate=0)
+        step = AidConfirm(reader, 0.5, 1.05)      # keep_s: rows older than t - 1.05 s are pruned
+        step.start_readahead(0.5, sit_params().window_s)
+        images = {}
+        for k in range(0, 5):
+            row, img = self.pixel_row(k)
+            step.add_row(row, img, self.aids(img))
+            images[k] = step.images[k][1]
+        self.assertTrue(reader.started.wait(10.0))
+        queued = dict(step.futures)
+        asked = threading.Event()
+
+        class Telling(dict):
+            def get(self, key, default=None):
+                value = dict.get(self, key, default)
+                if key == 1:
+                    asked.set()
+                return value
+        step.futures = Telling(step.futures)
+        got = {}
+
+        def check_row_1():
+            try:
+                got["value"] = step._value(1, {1: images[1]})
+            except BaseException as e:          # recorded for the assertion below
+                got["error"] = e
+        waiting = threading.Thread(target=check_row_1)
+        waiting.start()
+        self.assertTrue(asked.wait(10.0))
+        row, img = self.pixel_row(13)            # t 1.3: floor 0.25 prunes rows 0, 1 and 2
+        step.add_row(row, img, self.aids(img))
+        self.assertTrue(queued[1].cancelled() and queued[2].cancelled())
+        reader.go.set()
+        waiting.join(10.0)
+        step.stop_readahead()
+        self.assertEqual(set(got), {"value"}, got)
+        self.assertAlmostEqual(got["value"], 0.55)
+        self.assertNotIn(2, reader.order)
+        self.assertEqual(sorted(reader.order), [0, 1, 3, 4, 13])
+        self.assertNotIn(0, step.wheelchair)       # read after its prune: no value kept
+        self.assertLessEqual(set(step.futures), set(step.images))
+
+    def test_a_reader_error_pruned_between_test_and_lookup_still_reads_as_an_error(self):
+        """_value reads a row's error with one lookup (.get), so a prune on the frame thread between
+        a membership test and a lookup cannot raise a KeyError in the check; the row stays a reader error."""
+        from app.modules.vision.aid_confirm import AidConfirm
+
+        class Vanishing(dict):
+            def __contains__(self, key):         # the frame thread prunes the row right after the test
+                hit = dict.__contains__(self, key)
+                self.pop(key, None)
+                return hit
+        step = AidConfirm(self.Reader(0.9), 0.5, 10.0)
+        step.failed = Vanishing({5: "OSError: reader broke"})
+        with self.assertRaisesRegex(RuntimeError, "reader broke"):
+            step._value(5, {})
+
+    def test_a_reader_behind_the_frames_is_reported_from_the_frame_loop_and_counted(self):
+        """The reader thread blocks on its first read, frames go on (paced). The frame loop sees the oldest
+        queued release older than segment_s and prints the late line before any window has come back; after the
+        reader is let go, the late windows are counted in meta.json aid_confirm.releases_later_than_segment and the
+        line is not printed again."""
+        import time as _time
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        keep = history_s(b) + b.chain.segment_s
+        reader = self.GatedReader(gate=0)
+        lines, seen_blocked = [], []
+        n = 45
+
+        def paced(frames_):                       # 50 ms per frame while the reader is blocked, then at once
+            for f in frames_:
+                if not reader.go.is_set() and any("aid_confirm.releases_later_than_segment" in x for x in lines):
+                    seen_blocked.append(f.index)
+                    reader.go.set()
+                if not reader.go.is_set():
+                    _time.sleep(0.05)
+                yield f
+            reader.go.set()
+        meta = run_live(paced(self.pixel_frames([i * DT for i in range(n)])), b,
+                        models=FakeModels([fake_inference() for _ in range(n)]),
+                        detector=ScheduledHeads([[[0.38, 0.22, 0.62, 0.58]]] * n), aids=self.aids,
+                        show_window=False, out_dir=tempfile.mkdtemp(), print_fn=lines.append,
+                        aid_confirm=AidConfirm(reader, 0.5, keep))
+        self.assertTrue(seen_blocked)                         # printed while the reader was still blocked
+        late = [x for x in lines if "aid_confirm.releases_later_than_segment" in x]
+        self.assertEqual(len(late), 1)
+        self.assertIn("아직 내보내지 못했습니다", late[0])
+        self.assertGreaterEqual(meta["aid_confirm"]["releases_later_than_segment"], 1)
+
+    def test_a_reader_slower_than_the_frames_gives_the_replays_rows_and_medians(self):
+        """The reader-behind run made short (a 2 s window, so rows leave the kept history after
+        3.5 s): a reader of 10 ms per read and frames as fast as the chain runs, so the release worker falls far behind,
+        rows of queued windows are pruned and their queued reads cancelled. Every window gives the replay's rows,
+        median and answer, with no error, in time order; the late line comes once and its count is in meta; no future
+        of a pruned row stays in the table."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        from app.modules.vision.live import run_live
+        from app.modules.vision.params import Bundle, PilotParams
+        from app.modules.vision.replay import run_replay
+        n = 70
+        b = Bundle(PilotParams(aid_rule="head_centre_carry", aid_head_min=0.5), sit_params(window_s=2.0), "test")
+        keep = history_s(b) + b.chain.segment_s
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * n
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        run_replay(self.pixel_frames([i * DT for i in range(n)]), out, b,
+                   models=FakeModels([fake_inference() for _ in range(n)]), detector=ScheduledHeads(heads),
+                   aids=self.aids, session_id="t", aid_confirm=AidConfirm(self.PixelReader(), 0.5, keep),
+                   log=lambda *a: None)
+        with open(os.path.join(out, "windows.jsonl"), encoding="utf-8") as f:
+            replay = {r["t"]: r for r in (json.loads(line) for line in f)}
+        step, lines, folder = AidConfirm(self.PixelReader(delay_s=0.01), 0.5, keep), [], tempfile.mkdtemp()
+        meta = run_live(self.pixel_frames([i * DT for i in range(n)]), b,
+                        models=FakeModels([fake_inference() for _ in range(n)]), detector=ScheduledHeads(heads),
+                        aids=self.aids, show_window=False, out_dir=folder, print_fn=lines.append, aid_confirm=step)
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            live = [json.loads(line) for line in f]
+        self.assertEqual([r["t"] for r in live], sorted(r["t"] for r in live))
+        compared = 0
+        for r in live:
+            if r.get("partial"):
+                continue
+            a, e = r["aid_confirm"], replay[r["t"]]["aid_confirm"]
+            self.assertNotIn("error", a)
+            self.assertEqual((a["rows"], a["median"], a["confirmed"]), (e["rows"], e["median"], e["confirmed"]), r["t"])
+            compared += 1
+        self.assertGreaterEqual(compared, 5)
+        late = [x for x in lines if "aid_confirm.releases_later_than_segment" in x]
+        self.assertEqual(len(late), 1)
+        self.assertGreater(meta["aid_confirm"]["releases_later_than_segment"], 0)
+        self.assertLessEqual(set(step.futures), set(step.images))
+
+    def test_crop_box_widens_the_person_box_by_the_margin_and_clips_it(self):
+        from app.inference.aid_confirm import MARGIN_PX, crop_box
+        self.assertEqual(MARGIN_PX, 20)
+        self.assertEqual(crop_box((30.4, 40.6, 80.2, 100.0), (160, 120)), (10, 20, 101, 120))
+        self.assertEqual(crop_box((-50, -50, -30, -30), (160, 120)), (0, 0, 160, 120))   # nothing left: whole frame
+
+    def test_reader_means_the_softmax_of_its_files_and_cuts_rgb(self):
+        import numpy as np
+        from app.inference.aid_confirm import AidConfirmReader, softmax
+        a, b = [2.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 3.0]
+        r = AidConfirmReader([], sessions=[self.Session(a), self.Session(b)])
+        p = r.probs(np.zeros((8, 8, 3), np.uint8))
+        np.testing.assert_allclose(p, (softmax(np.array(a)) + softmax(np.array(b))) / 2)
+        self.assertAlmostEqual(float(p.sum()), 1.0)
+        img = np.zeros((40, 40, 3), np.uint8)
+        img[:, :, 2] = 200                                     # BGR: the red channel last
+        crop = r.crop(img, (10, 10, 20, 20))
+        self.assertEqual(crop.shape, (8, 8, 3))
+        self.assertEqual(int(crop[0, 0, 0]), 200)              # RGB: red first
+
+    def test_reader_refuses_a_file_with_another_output_size(self):
+        from app.inference.aid_confirm import AidConfirmReader
+        with self.assertRaises(ValueError):
+            AidConfirmReader([], sessions=[self.Session([0.0, 1.0])])
+        with self.assertRaises(ValueError):
+            AidConfirmReader([], sessions=[])
+
+    def test_replay_keeps_a_wheelchair_window_the_reader_confirms_and_withdraws_the_others(self):
+        """The same replay three times: without the step every window is true with the class wheelchair; a reader
+        that reads P(wheelchair) 0.9 keeps them (records carry aid_confirm, confirmed); one that reads 0.1 makes
+        them false. Each row is read once; without the step no record or meta carries aid_confirm."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b, off, meta_off = self.replay()
+        self.assertEqual({self.aid(r) for r in off}, {(True, None)})
+        self.assertFalse(any("aid_confirm" in r for r in off))
+        self.assertNotIn("aid_confirm", meta_off)
+        keep = history_s(b) + b.chain.segment_s
+        _, kept, meta = self.replay(AidConfirm(self.Reader(0.9), 0.5, keep))
+        self.assertEqual([self.aid(r) for r in kept], [self.aid(r) for r in off])
+        self.assertTrue(all(r["aid_confirm"]["confirmed"] for r in kept))
+        self.assertEqual(meta["aid_confirm"]["windows_checked"], len(kept))
+        self.assertEqual(meta["aid_confirm"]["windows_withdrawn"], 0)
+        self.assertEqual(meta["aid_confirm"]["reads"], 30)                 # every row once, though windows overlap
+        _, dropped, meta = self.replay(AidConfirm(self.Reader(0.1), 0.5, keep))
+        self.assertEqual({self.aid(r) for r in dropped}, {(False, None)})
+        self.assertFalse(any(r["aid_confirm"]["confirmed"] for r in dropped))
+        self.assertEqual(meta["aid_confirm"]["windows_withdrawn"], len(dropped))
+
+    def test_person_box_is_the_detector_box_around_the_head_or_the_carried_box(self):
+        """A head row reads the best-scoring box that holds the head centre; a carried row the box with the highest
+        IoU to the carried aid box; a row with neither has no crop."""
+        import numpy as np
+        from app.inference.aid import Aids
+        from app.modules.vision.aid_confirm import person_box
+        aids = Aids(np.array([[0.0, 0.0, 0.3, 0.3], [0.2, 0.1, 0.8, 0.9], [0.25, 0.1, 0.75, 0.95]]),
+                    np.array([0.9, 0.4, 0.7]), np.zeros((3, 5)), self.CLASSES, (160, 120), {})
+        self.assertEqual(person_box(aids, {"primary_box": (0.4, 0.2, 0.6, 0.4)}), (0.25, 0.1, 0.75, 0.95))
+        self.assertEqual(person_box(aids, {"primary_box": None, "aid_head_from": "carried",
+                                           "aid_head_box": (0.2, 0.1, 0.8, 0.9)}), (0.2, 0.1, 0.8, 0.9))
+        self.assertIsNone(person_box(aids, {"primary_box": None, "aid_head_from": None, "aid_head_box": None}))
+
+    def test_runner_options_need_the_aid_model_and_a_head_reading(self):
+        import argparse
+        from app.modules.vision.replay import CONFIRM_MIN_DEFAULT, add_aid_confirm_options, check_aid_confirm_options
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--aid-model", default=None)
+        add_aid_confirm_options(ap)
+        path = os.path.join(tempfile.mkdtemp(), "reader.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+        errors = []
+        a = ap.parse_args([])
+        self.assertEqual((a.aid_confirm_model, a.aid_confirm_min), (None, CONFIRM_MIN_DEFAULT))
+        check_aid_confirm_options(errors.append, a, "owner_box")              # off: nothing to check
+        check_aid_confirm_options(errors.append, ap.parse_args(["--aid-confirm-model", path]), "head_centre_carry")
+        check_aid_confirm_options(errors.append, ap.parse_args(["--aid-model", "d.onnx", "--aid-confirm-model", path]),
+                                  "owner_box")
+        check_aid_confirm_options(errors.append, ap.parse_args(["--aid-model", "d.onnx", "--aid-confirm-model",
+                                                                path + ".missing"]), "head_centre")
+        check_aid_confirm_options(errors.append, ap.parse_args(["--aid-model", "d.onnx", "--aid-confirm-model", path,
+                                                                "--aid-confirm-model", path]), "head_centre_carry")
+        self.assertEqual(len(errors), 3)
+        self.assertIn("needs --aid-model", errors[0])
+        self.assertIn("head_centre", errors[1])
+        self.assertIn("no file", errors[2])
+        held = []
+        check_aid_confirm_options(held.append, ap.parse_args(["--aid-model", "d.onnx", "--aid-confirm-hold"]),
+                                  "head_centre_carry")
+        self.assertEqual(held, ["--aid-confirm-hold needs --aid-confirm-model"])
+        user = []
+        check_aid_confirm_options(user.append, ap.parse_args(["--aid-model", "d.onnx", "--aid-confirm-hold-user"]),
+                                  "head_centre_carry")
+        self.assertEqual(user, ["--aid-confirm-hold-user needs --aid-confirm-model"])
+        self.assertFalse(ap.parse_args([]).aid_confirm_hold)
+
+    # --- --aid-start-only (aid_confirm.py, 'Start only') ---------------------------------------------------------------
+    def clocked_aids(self, n, sched=None, wheelchair=(), person=None):
+        """Fake inferences that note the frame index, and a stand-in detector that records the frame indices it is
+        called on; wheelchair = frame indices on which its wheelchair box (= the person box) is there, elsewhere only
+        the person box; person(k) = the person box of frame k (default PERSON). Returns (models, aids, called)."""
+        import numpy as np
+        from app.inference.aid import Aids
+        outer, called = self, []
+        empty = (np.zeros((0, 4)), np.zeros(0))
+
+        class Clock(FakeModels):
+            def infer(self, frame):
+                self.k = frame.index
+                return super().infer(frame)
+        models = Clock(sched or [fake_inference() for _ in range(n)])
+
+        def aids(img):
+            called.append(models.k)
+            box = np.array([outer.PERSON if person is None else person(models.k)])
+            wc = (box, np.array([0.6])) if models.k in wheelchair else empty
+            return Aids(box, np.array([0.6]), np.array([[0.1, 0, 0, 0, 0.6]]), outer.CLASSES,
+                        (img.shape[1], img.shape[0]), {"infer": 0.0},
+                        {"crutch": empty, "cane": empty, "walker": empty, "wheelchair": wc})
+        return models, aids, called
+
+    def start_live(self, confirm, n, at, heads=None, sched=None, wheelchair=(), person=None):
+        """run_live on the fake camera with the touch entry; at = touch windows by frame; heads / sched = head boxes and
+        fake inferences per frame (default: one user throughout); wheelchair, person: clocked_aids. Returns (records,
+        meta, the frame indices on which the detector was called)."""
+        from test_vision_links import entry, reporting, timed_frames
+        from app.modules.vision.live import run_live
+        models, aids, called = self.clocked_aids(n, sched, wheelchair, person)
+        folder = tempfile.mkdtemp()
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        svc = entry(b=b)
+        meta = run_live(reporting(timed_frames(n), svc, at), b, models=models,
+                        detector=ScheduledHeads(heads or [[[0.38, 0.22, 0.62, 0.58]]] * n), aids=aids,
+                        show_window=False, out_dir=folder, print_fn=lambda line: None, entry=svc, aid_confirm=confirm)
+        with open(os.path.join(folder, "windows.jsonl"), encoding="utf-8") as f:
+            return [json.loads(line) for line in f], meta, called
+
+    @staticmethod
+    def touch_at(last, taps=(), session=lambda k: "s1", first=1):
+        """1 s touch windows (k - 1, k] for k = first .. last, sent at frame 10 k; taps = the k with one press."""
+        from test_vision_links import window_body
+        return {10 * k: [window_body(k - 1.0, float(k), tap=int(k in taps), session_id=session(k))]
+                for k in range(first, last + 1)}
+
+    def start_step(self, p=0.9, **flags):
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        return AidConfirm(self.Reader(p), 0.5, history_s(b) + b.chain.segment_s, **flags)
+
+    @staticmethod
+    def start_flags(rec):
+        c = rec.get("aid_confirm") or {}
+        return bool(c.get("start_off")), bool(c.get("start_judgment"))
+
+    def test_start_only_switches_off_after_a_press_at_a_judged_false_window(self):
+        """Through run_live, one session, an ordinary user (the engine answers no aid). Without a press nothing changes:
+        the answers equal the plain confirm step's and the detector runs on every frame. With one press at 3 s the
+        first window that answers no aid and whose span starts at or after the press (and after the chain's reset)
+        switches the session off; the windows before it equal the plain step's, the ones after it answer false with
+        start_off and one evidence item that points at the judgment window (review of 2026-12-03 on #114: an inherited
+        false, told apart from a measured one), and the detector is not called on the frames after the switch."""
+        n = 150
+        plain, _, called_plain = self.start_live(self.start_step(), n, self.touch_at(14))
+        self.assertEqual(called_plain, list(range(n)))
+        recs, meta, called = self.start_live(self.start_step(start_only=True), n, self.touch_at(14))
+        self.assertEqual([self.aid(r) for r in recs], [self.aid(r) for r in plain])
+        self.assertFalse(any(self.start_flags(r) != (False, False) for r in recs))
+        self.assertEqual((len(called), meta["aid_confirm"]["sessions_off"]), (n, 0))
+        step = self.start_step(start_only=True)
+        recs, meta, called = self.start_live(step, n, self.touch_at(14, taps={3}))
+        k = next(i for i, r in enumerate(recs) if self.start_flags(r)[1])
+        judgment = recs[k]
+        window_s = bundle().situation.window_s
+        self.assertGreaterEqual(judgment["t"] - window_s, 3.0 - 1e-6)
+        self.assertGreaterEqual(judgment["t"] - window_s, step.reset[0] - 1e-6)
+        self.assertEqual(self.aid(judgment), (False, None))
+        self.assertEqual([self.aid(r) for r in recs[:k + 1]], [self.aid(r) for r in plain[:k + 1]])
+        self.assertFalse(any(self.start_flags(r)[0] for r in recs[:k + 1]))
+        after = recs[k + 1:]
+        self.assertTrue(after)
+        # the one evidence item points at the judgment window (its last frame and end time): an inherited false
+        pointer = [{"event_id": f"start_judgment@{int(round(judgment['t'] / DT))}", "obs": "start_off",
+                    "value": judgment["t"], "t": judgment["t"]}]
+        for r in after:
+            tag = {t["name"]: t for t in r["situation"]["tags"]}["aid_use"]
+            self.assertEqual((r["aid_confirm"], tag["status"], tag["evidence"]),
+                             ({"confirmed": None, "start_off": True}, False, pointer), r["t"])
+            sent = {t["name"]: t for t in r["contract"]["extension"]["observations"]["scene_tags"]}["aid_use"]
+            self.assertEqual((sent["status"], sent["evidence"]), (False, pointer), r["t"])
+        self.assertLess(len(called), n)
+        self.assertEqual(called, list(range(len(called))))       # every frame up to the switch, none after it
+        # the switch comes from the release worker, so in live it lands on the frame that released the judgment window
+        # or a later one (the exact frame is checked in the replay test, where windows are judged on the frame loop)
+        self.assertGreaterEqual(called[-1], int(round(judgment["t"] / DT)))
+        s = meta["aid_confirm"]
+        self.assertEqual((s["start_only"], s["sessions_off"], s["windows_start_off"], s["frames_aid_skipped"]),
+                         (True, 1, len(after), n - len(called)))
+
+    def start_out(self, status, cls=None, reason=None):
+        return {"tags": [{"name": "aid_use", "status": status, "unknown_reason": reason,
+                          "evidence": [{"event_id": "aid_head@1", "obs": "aid_class", "value": cls, "t": 1.0}]}]}
+
+    def start_rows(self, t_end, press=None):
+        """One row per 0.1 s from 0 to t_end, with a press on the row at time press."""
+        return [{"frame_idx": i, "t_s": round(i * DT, 6), "tap_count": int(press is not None
+                                                                         and abs(i * DT - press) < 1e-6)}
+                for i in range(int(round(t_end / DT)) + 1)]
+
+    def judged_step(self, record):
+        """A start-only step in session s1 from 0 s whose confirm check is replaced by a stand-in: an engine
+        wheelchair window gets aid_use false and the given record (a withdrawal with its reason)."""
+        step = self.start_step(start_only=True)
+        step.new_start(0.0, "s1")
+
+        def check(out, rows, t_end, sp, cp, images=None, *rest):
+            tag = out["tags"][0]
+            if tag["status"] is True and record is not None:
+                tag["status"] = False
+                return dict(record)
+            return None
+        step.check = check
+        return step
+
+    def test_start_only_needs_a_judged_answer(self):
+        """An unknown window, and a wheelchair window withdrawn because of a reader error or of too few reader rows
+        (or no main user box), make no start judgment, also after a press; a wheelchair window the reader read and
+        did not agree with (reason median) does, and so does the engine's own no-aid answer."""
+        from app.modules.vision.params import PilotParams
+        sp, cp = sit_params(), PilotParams()
+        rows = self.start_rows(12.0, press=3.0)
+        step = self.judged_step(None)
+        self.assertIsNone(step.check_start(self.start_out("unknown", reason="too_few_rows"), rows, 10.0, sp, cp,
+                                           session="s1"))
+        self.assertIsNone(step.off)
+        for reason in ("reader_error", "too_few_rows", "no_main_user_box"):
+            step = self.judged_step({"confirmed": False, "reason": reason})
+            for t_end in (9.0, 10.0, 11.0):
+                step.check_start(self.start_out(True, "wheelchair"), rows, t_end, sp, cp, session="s1")
+            self.assertIsNone(step.off, reason)
+        step = self.judged_step({"confirmed": False, "reason": "median"})
+        r = step.check_start(self.start_out(True, "wheelchair"), rows, 9.0, sp, cp, session="s1")
+        self.assertEqual((r["start_judgment"], step.off), (True, (1, "s1", 0.0)))
+        step = self.judged_step(None)
+        self.assertIsNone(step.check_start(self.start_out(False), rows, 8.9, sp, cp, session="s1"))  # before the press
+        self.assertIsNone(step.off)
+        r = step.check_start(self.start_out(False), rows, 9.0, sp, cp, session="s1")
+        self.assertEqual((r, step.off), ({"confirmed": None, "start_judgment": True}, (1, "s1", 0.0)))
+
+    def test_start_only_never_switches_off_a_session_with_an_aid_seen(self):
+        """Through run_live: the user's wheelchair is held by the detector for the first 7 s and the reader agrees,
+        then the engine answers no aid; a press at 3 s. The session is never switched off, though its later windows
+        are false after the press. The same at the judge with a stick-class window."""
+        from app.modules.vision.params import PilotParams
+        n = 200
+        recs, meta, called = self.start_live(self.start_step(start_only=True), n, self.touch_at(19, taps={3}),
+                                             wheelchair=set(range(70)))
+        self.assertIn((True, None), [self.aid(r) for r in recs])
+        self.assertIn((False, None), [self.aid(r) for r in recs if r["t"] > 12.0])
+        self.assertFalse(any(self.start_flags(r) != (False, False) for r in recs))
+        self.assertEqual((len(called), meta["aid_confirm"]["sessions_off"]), (n, 0))
+        sp, cp = sit_params(), PilotParams()
+        rows = self.start_rows(14.0, press=3.0)
+        step = self.judged_step(None)
+        step.check_start(self.start_out(True, "crutch"), rows, 8.0, sp, cp, session="s1")
+        for t_end in (9.0, 10.0, 11.0):
+            self.assertIsNone(step.check_start(self.start_out(False), rows, t_end, sp, cp, session="s1"))
+        self.assertIsNone(step.off)
+
+    def test_start_only_turns_the_detector_on_again_in_the_next_session(self):
+        """Through run_live: session s1 to 12 s with a press at 3 s (switched off), then s2 without a press. The
+        detector is not called on s1's frames after the switch, and is called on every frame from s2's reset on; no s2
+        window answers start_off, and s2's windows whose rows all come after its reset equal the plain step's."""
+        n = 230
+        at = self.touch_at(22, taps={3}, session=lambda k: "s1" if k <= 12 else "s2")
+        plain, _, _ = self.start_live(self.start_step(), n, at)
+        step = self.start_step(start_only=True)
+        recs, meta, called = self.start_live(step, n, at)
+        s1 = [r for r in recs if r["evaluated"]["session_id"] == "s1"]
+        s2 = [r for r in recs if r["evaluated"]["session_id"] == "s2"]
+        self.assertTrue(any(self.start_flags(r)[0] for r in s1))
+        self.assertFalse(any(self.start_flags(r) != (False, False) for r in s2))
+        self.assertEqual((step.reset[1], meta["aid_confirm"]["sessions_off"]), ("s2", 1))
+        first_s2 = int(round(step.reset[0] / DT))
+        self.assertEqual([k for k in called if k >= first_s2], list(range(first_s2, n)))
+        self.assertTrue(set(range(100, 120)).isdisjoint(called))         # s1 frames after the switch
+        window_s = bundle().situation.window_s
+        same = {r["t"]: self.aid(r) for r in plain if r["t"] - window_s >= step.reset[0] - 1e-6}
+        self.assertTrue(same)
+        self.assertEqual({r["t"]: self.aid(r) for r in s2 if r["t"] in same}, same)
+
+    def test_start_only_drops_a_late_off_for_an_earlier_session_or_user(self):
+        """An OFF the judge publishes for a stretch the frame thread has already left (a new session, or a counted
+        change of main user) is not applied: the detector keeps running. An OFF for the current stretch is."""
+        step = self.start_step(start_only=True)
+        step.new_start(1.0, "s1")
+        old = step.start_from
+        step.new_start(5.0, "s2")
+        self.assertFalse(step.switch_off(old[2], "s1", old[0]))
+        self.assertEqual((step.off, step.start_skip()), (None, False))
+        step.row_change(self.change_row(5.5), "s2")
+        self.assertEqual(step.start_from[:2], (5.5, "s2"))
+        self.assertFalse(step.switch_off(old[2] + 1, "s2", 5.0))             # the stretch before the change row
+        self.assertEqual((step.off, step.start_skip()), (None, False))
+        now = step.start_from
+        self.assertTrue(step.switch_off(now[2], "s2", now[0]))
+        self.assertTrue(step.start_skip())
+        self.assertEqual(step.frames_skipped, 1)
+
+    def test_start_only_does_not_count_a_press_placed_before_the_chains_reset(self):
+        """Through run_live: the session's first touch window (with the only press, at 1 s) comes during frame 15, so
+        the chain resets at 1.5 s and the press lies on a row before it: no window switches off. A second press at
+        6 s does, at a window whose span starts at or after the chain's reset."""
+        n = 150
+        at = {15: self.touch_at(1, taps={1})[10], **{k: v for k, v in self.touch_at(14).items() if k > 10}}
+        step = self.start_step(start_only=True)
+        recs, meta, called = self.start_live(step, n, at)
+        self.assertAlmostEqual(step.reset[0], 1.5)
+        self.assertEqual((len(called), meta["aid_confirm"]["sessions_off"]), (n, 0))
+        at = {15: self.touch_at(1, taps={1})[10], **{k: v for k, v in self.touch_at(14, taps={6}).items() if k > 10}}
+        step = self.start_step(start_only=True)
+        recs, meta, _ = self.start_live(step, n, at)
+        judgment = next(r for r in recs if self.start_flags(r)[1])
+        self.assertGreaterEqual(judgment["t"] - bundle().situation.window_s, max(6.0, step.reset[0]) - 1e-6)
+
+    def test_start_only_option_off_or_without_a_session_changes_nothing(self):
+        """Without the option no record or meta carries a start-only key and the step is the plain one. With the
+        option but without a session (replay without a touch log, live with the touch entry but no touch window) every
+        answer, record and detector call equals the plain step's."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        b, _, _ = self.replay_fading(None)
+        keep = history_s(b) + b.chain.segment_s
+        _, plain, meta_plain = self.replay_fading(AidConfirm(self.Reader(0.1), 0.5, keep))
+        for key in ("start_only", "sessions_off", "windows_start_off", "frames_aid_skipped"):
+            self.assertNotIn(key, meta_plain["aid_confirm"])
+        _, start, meta = self.replay_fading(AidConfirm(self.Reader(0.1), 0.5, keep, start_only=True))
+        strip = lambda recs: [{k: v for k, v in r.items() if k != "ms_window"} for r in recs]   # noqa: E731
+        self.assertEqual(strip(start), strip(plain))
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], meta["aid_confirm"]["frames_aid_skipped"]), (0, 0))
+        self.assertTrue(all(not self.start_flags(r)[0] and not self.start_flags(r)[1] for r in start))
+        recs, _, called = self.start_live(self.start_step(start_only=True), 120, {})
+        plain_live, _, _ = self.start_live(self.start_step(), 120, {})
+        self.assertEqual([(self.aid(r), r["aid_confirm"]) for r in recs],
+                         [(self.aid(r), r["aid_confirm"]) for r in plain_live])
+        self.assertEqual(len(called), 120)
+
+    def test_start_only_option_needs_the_confirm_model_and_not_the_holds(self):
+        import argparse
+        from app.modules.vision.replay import add_aid_confirm_options, check_aid_confirm_options
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--aid-model", default=None)
+        add_aid_confirm_options(ap)
+        path = os.path.join(tempfile.mkdtemp(), "reader.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+        self.assertFalse(ap.parse_args([]).aid_start_only)
+        for argv, expected in ((["--aid-start-only"], ["--aid-start-only needs --aid-confirm-model"]),
+                               (["--aid-confirm-model", path, "--aid-start-only", "--aid-confirm-hold"],
+                                ["--aid-start-only cannot be combined with --aid-confirm-hold or "
+                                 "--aid-confirm-hold-user"]),
+                               (["--aid-confirm-model", path, "--aid-start-only", "--aid-confirm-hold-user"],
+                                ["--aid-start-only cannot be combined with --aid-confirm-hold or "
+                                 "--aid-confirm-hold-user"]),
+                               (["--aid-confirm-model", path, "--aid-start-only"], [])):
+            errors = []
+            check_aid_confirm_options(errors.append, ap.parse_args(["--aid-model", "d.onnx"] + argv),
+                                      "head_centre_carry")
+            self.assertEqual(errors, expected, argv)
+
+    @staticmethod
+    def change_row(t, **flags):
+        """A row whose change columns say the main user changed (track 1 to 2); flags override the change's flags."""
+        return {"t_s": t, "primary_track": 2, "main_user_prev_track": 1,
+                **{"main_user_reacquired": False, "main_user_prev_settled": True, "main_user_stitched": False,
+                   **flags}}
+
+    def test_start_only_starts_again_only_at_a_counted_change_of_user(self):
+        """A change row that the engine does not count as a new user (the same user found again in place, a stitched
+        break, or an earlier user who had not settled) leaves the stretch as it is; a counted one starts a new
+        stretch at its row and clears an OFF for the frame thread."""
+        step = self.start_step(start_only=True)
+        step.new_start(1.0, "s1")
+        self.assertTrue(step.switch_off(step.start_from[2], "s1", 1.0))
+        for flags in ({"main_user_reacquired": True}, {"main_user_stitched": True},
+                      {"main_user_prev_settled": False}):
+            step.row_change(self.change_row(9.0, **flags), "s1")
+            self.assertEqual(step.start_from[:2], (1.0, "s1"), flags)
+            self.assertTrue(step.start_skip(), flags)
+        step.row_change({"t_s": 9.0, "primary_track": 2, "main_user_prev_track": None}, "s1")
+        self.assertTrue(step.start_skip())
+        step.row_change(self.change_row(9.5), "s1")
+        self.assertEqual(step.start_from[:2], (9.5, "s1"))
+        self.assertFalse(step.start_skip())
+        self.assertEqual(step.off_until, 9.5)
+
+    def test_start_only_a_new_user_in_an_off_session_is_judged_again(self):
+        """Through run_live, one session: user A (an ordinary user) for 10.5 s with a press at 3 s, nobody for 1.5 s,
+        then user B elsewhere. The session is switched off for A; the chain's counted change of main user at B's
+        first row turns the detector on again from that row, no later window answers start_off, and without a press
+        after the change B is not switched off. With a press at 15 s B is switched off again, at a window whose
+        span starts at or after both the change and that press."""
+        n = 230
+        heads = [[[0.38, 0.22, 0.62, 0.58]]] * 105 + [[]] * 15 + [[[0.05, 0.25, 0.25, 0.55]]] * (n - 120)
+        sched = ([fake_inference() for _ in range(105)] + [fake_inference(face=False, body=False) for _ in range(15)]
+                 + [fake_inference() for _ in range(n - 120)])
+        window_s = bundle().situation.window_s
+        for taps, offs in (({3}, 1), ({3, 15}, 2)):
+            step = self.start_step(start_only=True)
+            recs, meta, called = self.start_live(step, n, self.touch_at(22, taps=taps), heads=heads, sched=sched)
+            change_t = step.start_from[0]
+            self.assertEqual(step.start_from[2], 2, taps)                 # the session's start and the change
+            self.assertGreaterEqual(change_t, 10.5 - 1e-6)
+            first = int(round(change_t / DT))
+            judgments = [r for r in recs if self.start_flags(r)[1]]
+            self.assertEqual(meta["aid_confirm"]["sessions_off"], offs, taps)
+            self.assertLess(judgments[0]["t"], change_t)
+            self.assertTrue(any(self.start_flags(r)[0] for r in recs if r["t"] < change_t), taps)
+            if offs == 1:
+                self.assertFalse(any(self.start_flags(r)[0] for r in recs if r["t"] >= change_t), taps)
+                self.assertEqual([k for k in called if k >= first], list(range(first, n)), taps)
+            else:
+                later = judgments[1]
+                self.assertGreaterEqual(later["t"] - window_s, max(15.0, change_t) - 1e-6)
+                self.assertFalse(any(self.start_flags(r)[0] for r in recs if change_t <= r["t"] <= later["t"]))
+                self.assertTrue(all(self.start_flags(r)[0] for r in recs if r["t"] > later["t"]))
+                self.assertIn(first, called)
+
+    HEAD = [0.38, 0.22, 0.62, 0.58]
+    PRESS = {"target": {"id": "product:1", "kind": "button", "disabled": False}}
+    OPEN = [(-1000, "session_start", "menu", None), (-900, "screen_enter", "menu", None)]
+    TO_S2 = [(12000, "session_end", "menu", {"reason": "server_session_change"}),
+             (12050, "session_start", "menu", {"reason": "server_session_change"}, "s2"),
+             (12050, "screen_enter", "menu", None, "s2")]
+
+    def start_replay(self, confirm, n, events, wheelchair=()):
+        """run_replay with a touch log of these events (touch_log; None = no touch log) and the clocked stand-in
+        detector. Returns (records, meta, the frame indices the detector was called on, rows.csv as dicts)."""
+        import csv
+        from app.modules.vision.replay import run_replay
+        from app.modules.vision.touch import load_timeline
+        models, aids, called = self.clocked_aids(n, wheelchair=wheelchair)
+        folder = tempfile.mkdtemp()
+        video, out = os.path.join(folder, "take.mp4"), os.path.join(folder, "out")
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        timeline = None if events is None else load_timeline(touch_log(folder, events, video), video)
+        meta = run_replay(frames(n), out, b, timeline=timeline, models=models,
+                          detector=ScheduledHeads([[self.HEAD]] * n), aids=aids, session_id="t", aid_confirm=confirm)
+        with open(os.path.join(out, "windows.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(line) for line in f]
+        with open(os.path.join(out, "rows.csv"), encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        return recs, meta, called, rows
+
+    def test_start_only_in_replay_with_a_two_session_touch_log(self):
+        """A replay whose touch log opens session s1 before the first frame, has a press at 3 s and changes to s2 at
+        12.05 s. s1 (whose first row has no chain reset) is switched off at the 9 s window, the first whose span starts
+        at the press; the detector runs on every frame up to the frame that released it and on none after it until
+        s2's first row, from which it runs on every frame. s1's later windows answer start_off; s2's do not, and s2
+        (no press) is not switched off. The windows up to the judgment equal the plain step's. The skipped rows keep
+        every aid column in rows.csv, blank, with ms_aids blank."""
+        from app.modules.vision.columns import AID_CARRY_COLUMNS, AID_COLUMNS, AID_HEAD_COLUMNS
+        n = 230
+        events = self.OPEN + [(3000, "pointer_start", "menu", self.PRESS)] + self.TO_S2
+        plain, _, called_plain, _ = self.start_replay(self.start_step(), n, events)
+        self.assertEqual(called_plain, list(range(n)))
+        step = self.start_step(start_only=True)
+        recs, meta, called, rows = self.start_replay(step, n, events)
+        k = next(i for i, r in enumerate(recs) if self.start_flags(r)[1])
+        self.assertEqual(recs[k]["t"], 9.0)
+        self.assertEqual([self.aid(r) for r in recs[:k + 1]], [self.aid(r) for r in plain[:k + 1]])
+        self.assertEqual(step.reset[1], "s2")
+        first_s2 = int(round(step.reset[0] / DT))
+        self.assertEqual(called, list(range(91)) + list(range(first_s2, n)))
+        for r in recs[k + 1:]:
+            self.assertEqual(self.start_flags(r), (r["t"] < step.reset[0], False), r["t"])
+        self.assertTrue(any(self.start_flags(r)[0] for r in recs))
+        s = meta["aid_confirm"]
+        self.assertEqual((s["sessions_off"], s["frames_aid_skipped"]), (1, first_s2 - 91))
+        skipped = set(range(91, first_s2))
+        for name in AID_COLUMNS + AID_HEAD_COLUMNS + AID_CARRY_COLUMNS + ("ms_aids",):
+            self.assertIn(name, rows[0])
+        for row in rows:
+            blank = {name: row[name] for name in AID_COLUMNS + AID_HEAD_COLUMNS + AID_CARRY_COLUMNS + ("ms_aids",)
+                     if row[name] != ""}
+            if int(row["frame_idx"]) in skipped:
+                self.assertEqual(blank, {}, row["frame_idx"])
+            else:
+                self.assertIn("ms_aids", blank, row["frame_idx"])
+
+    def test_start_only_in_replay_does_not_count_a_press_that_is_the_touch_logs_first_event(self):
+        """A touch log whose first event is the press (no session-opening event before it): the touch log has no count
+        for the stretch before its first event, so that press is never counted and nothing is switched off."""
+        n = 150
+        events = [(3000, "pointer_start", "menu", self.PRESS), (4000, "screen_enter", "review", {"from": "menu"})]
+        recs, meta, called, _ = self.start_replay(self.start_step(start_only=True), n, events)
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], called), (0, list(range(n))))
+        self.assertFalse(any(self.start_flags(r) != (False, False) for r in recs))
+
+    def test_start_only_judges_through_the_real_confirm_check(self):
+        """A replay of a user the detector reads as a wheelchair throughout, a press at 3 s. A reader that reads 0.1
+        withdraws every window with the reason median, and the first one after the press is the judgment that switches
+        the session off. A reader that fails withdraws them with reader_error, which is no judgment: nothing is
+        switched off."""
+        n = 150
+        events = self.OPEN + [(3000, "pointer_start", "menu", self.PRESS)]
+        recs, meta, called, _ = self.start_replay(self.start_step(0.1, start_only=True), n, events,
+                                                  wheelchair=set(range(n)))
+        judgment = next(r for r in recs if self.start_flags(r)[1])
+        self.assertEqual((judgment["t"], judgment["aid_confirm"]["confirmed"], judgment["aid_confirm"]["reason"]),
+                         (9.0, False, "median"))
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], called), (1, list(range(91))))
+
+        class Failing(self.Reader):
+            def probs(self, image):
+                raise RuntimeError("stand-in reader failure")
+        step = self.start_step(start_only=True)
+        step.reader = Failing(0.9)
+        step.log = lambda line: None
+        recs, meta, called, _ = self.start_replay(step, n, events, wheelchair=set(range(n)))
+        reasons = {r["aid_confirm"].get("reason") for r in recs if r["t"] >= 9.0}
+        self.assertEqual(reasons, {"reader_error"})
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], called), (0, list(range(n))))
+
+    def test_start_only_answers_a_wheelchair_newcomer_after_a_switched_off_stretch(self):
+        """After an ordinary user's stretch was switched off, a wheelchair user who comes next is read again and
+        answered true: in a replay as the next session (s2 from 12.05 s), and in live as a counted change of main user
+        in the same session (user B elsewhere from 12 s, with a press at 15 s that does not switch B off)."""
+        n = 230
+        events = self.OPEN + [(3000, "pointer_start", "menu", self.PRESS)] + self.TO_S2
+        step = self.start_step(start_only=True)
+        recs, meta, called, _ = self.start_replay(step, n, events, wheelchair=set(range(121, n)))
+        first_s2 = int(round(step.reset[0] / DT))
+        self.assertEqual([k for k in called if k >= first_s2], list(range(first_s2, n)))
+        s2 = [r for r in recs if r["t"] >= step.reset[0]]
+        self.assertIn(((True, None), True), [(self.aid(r), r["aid_confirm"]["confirmed"]) for r in s2])
+        self.assertEqual(meta["aid_confirm"]["sessions_off"], 1)
+        heads = [[self.HEAD]] * 105 + [[]] * 15 + [[[0.05, 0.25, 0.25, 0.55]]] * (n - 120)
+        sched = ([fake_inference() for _ in range(105)] + [fake_inference(face=False, body=False) for _ in range(15)]
+                 + [fake_inference() for _ in range(n - 120)])
+        step = self.start_step(start_only=True)
+        recs, meta, called = self.start_live(step, n, self.touch_at(22, taps={3, 15}), heads=heads, sched=sched,
+                                             wheelchair=set(range(120, n)),
+                                             person=lambda k: self.PERSON if k < 120 else [0.0, 0.1, 0.32, 0.97])
+        change_t = step.start_from[0]
+        self.assertEqual(step.start_from[2], 2)
+        first = int(round(change_t / DT))
+        self.assertEqual([k for k in called if k >= first], list(range(first, n)))
+        after = [r for r in recs if r["t"] >= change_t]
+        self.assertIn(((True, None), True), [(self.aid(r), (r["aid_confirm"] or {}).get("confirmed")) for r in after])
+        self.assertFalse(any(self.start_flags(r)[0] for r in after))
+        self.assertEqual(meta["aid_confirm"]["sessions_off"], 1)
+
+    def test_start_only_keeps_a_session_on_after_true_windows_that_cross_its_start(self):
+        """Through run_live: the user's wheelchair is read for the first 3.5 s, so the windows answered true are the
+        ones whose span starts before the session's start in the chain; a press at 2 s and no-aid windows after it.
+        Those true windows end inside the session, so the session counts as one with an aid and is never switched
+        off."""
+        n = 160
+        step = self.start_step(start_only=True)
+        recs, meta, called = self.start_live(step, n, self.touch_at(15, taps={2}), wheelchair=set(range(35)))
+        window_s = bundle().situation.window_s
+        true = [r for r in recs if self.aid(r)[0] is True]
+        self.assertTrue(true)
+        self.assertTrue(all(r["t"] - window_s < step.start_from[0] <= r["t"] for r in true))
+        self.assertIn((False, None), [self.aid(r) for r in recs if r["t"] - window_s >= 2.0])
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], called), (0, list(range(n))))
+
+    def test_start_only_option_reaches_the_step_from_both_runners(self):
+        """load_aid_confirm builds the step with start_only and says so at the start; replay.main and live.main pass
+        --aid-start-only to it (off when not given)."""
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from app.modules.vision import live, replay
+        path = os.path.join(tempfile.mkdtemp(), "stand_in.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+
+        class StandIn:
+            def __init__(self, *args, **kwargs):
+                self.classes, self.meta = self.CLASSES, {}
+        StandIn.CLASSES = self.CLASSES
+        lines = []
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        with mock.patch("app.inference.aid_confirm.AidConfirmReader", StandIn):
+            step, _ = replay.load_aid_confirm([path], 0.5, b, 1, lines.append, start_only=True)
+            plain, _ = replay.load_aid_confirm([path], 0.5, b, 1, lines.append)
+        self.assertEqual((step.start_only, plain.start_only), (True, False))
+        self.assertIn("--aid-start-only", lines[0])
+
+        class Stop(Exception):
+            pass
+        aid = ["--aid-model", path, "--aid-rule", "head_centre_carry", "--aid-head-min", "0.5",
+               "--aid-confirm-model", path]
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        for module, argv in ((replay, ["--video", os.path.join(out, "take.mp4"), "--out", out, "--no-heads"]),
+                             (live, ["--camera", "0", "--no-window", "--seconds", "1", "--no-heads"])):
+            for given in (True, False):
+                seen = mock.Mock(side_effect=Stop)
+                with mock.patch("app.inference.aid.AidDetector", StandIn), \
+                        mock.patch("app.modules.vision.sources.VideoFileSource"), \
+                        mock.patch.object(module, "load_aid_confirm", seen), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(Stop):
+                        module.main(argv + aid + (["--aid-start-only"] if given else []))
+                self.assertIs(seen.call_args.args[-1], given, (module.__name__, given))
+
+    # --- --aid-stick-model (aid_confirm.py, 'Stick at the start') -----------------------------------------------------
+    class BoxReader:
+        """A stand-in confirm reader whose crop image carries the box's left edge in pixels (so a stick reader can
+        tell the users apart) or, with by_frame, the frame's first pixel value (so it can tell the rows apart)."""
+
+        def __init__(self, by_frame=False):
+            import numpy as np
+            self.p, self.ms, self.by_frame = np.array([0.9, 0.0, 0.0, 0.0, 0.1]), [], by_frame
+
+        def crop(self, bgr, box_px):
+            import numpy as np
+            return np.full((8, 8, 3), int(bgr[0, 0, 0]) if self.by_frame else int(box_px[0]) % 256, np.uint8)
+
+        def probs(self, image):
+            self.ms.append(0.0)
+            return self.p
+
+    class StickReader:
+        """A stand-in stick file: reads a stick (P(cane) 0.7) on the crops whose first value is in marks, otherwise
+        P(crutch) 0.3 and P(cane) 0.3 (their sum is above 0.5, their maximum is not); counts its reads."""
+
+        def __init__(self, marks):
+            self.marks, self.calls = set(marks), 0
+
+        def probs(self, image):
+            import numpy as np
+            self.calls += 1
+            if int(image[0, 0, 0]) in self.marks:
+                return np.array([0.2, 0.1, 0.7, 0.0, 0.0])
+            return np.array([0.4, 0.3, 0.3, 0.0, 0.0])
+
+    def stick_step(self, marks, n_min=2, gap=None):
+        """gap = stick_gap_s (the runners give track_max_gap_s; None: a session carries without the in-view test)."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        stick = self.StickReader(marks)
+        step = AidConfirm(self.BoxReader(by_frame=True), 0.5, 100.0, start_only=True, stick=[stick], stick_min=n_min,
+                          stick_row_min=0.5, stick_gap_s=gap)
+        return step, stick
+
+    def feed(self, step, ks, wheel=()):
+        """row_change and add_row, as FrameChain calls them, for the rows k (time k / 10 s, the main user's head box,
+        frame value k, no change of main user); the rows in wheel are read by the detector as a wheelchair above the
+        cut."""
+        import numpy as np
+        for k in ks:
+            img = np.full((10, 10, 3), k % 256, np.uint8)
+            row = {"frame_idx": k, "t_s": round(k * DT, 6), "primary_box": (0.4, 0.2, 0.6, 0.4),
+                   "aid_head_class": "wheelchair" if k in wheel else None, "aid_head_score": 0.9 if k in wheel else 0.0}
+            step.row_change(row, None)
+            step.add_row(row, img, self.aids(img))
+
+    def stick_check(self, step, t_end, press=3.0, out=None):
+        from app.modules.vision.params import PilotParams
+        out = out or self.start_out(False)
+        rec = step.check_start(out, self.start_rows(t_end + 2.0, press=press), t_end, sit_params(), PilotParams(),
+                               session="s1")
+        return out["tags"][0], rec
+
+    def test_stick_answers_cane_with_its_evidence_and_holds_without_reading(self):
+        """Two stick rows (one before the press, one after it) give the cane answer at the first window after the
+        press: aid_use true, evidence aid_head@<frame> aid_class cane, the record's stick fields; the stretch is not
+        switched off, and later windows answer the same without further reads."""
+        step, stick = self.stick_step({10, 50})
+        step.new_start(0.0, "s1")
+        self.feed(step, range(91))
+        tag, rec = self.stick_check(step, 9.0)
+        self.assertEqual((tag["status"], tag["unknown_reason"]), (True, None))
+        self.assertEqual(tag["evidence"], [{"event_id": "aid_head@90", "obs": "aid_class", "value": "cane", "t": 9.0}])
+        self.assertEqual(rec, {"confirmed": None, "stick": True, "stick_frames": 2, "stick_min": 2})
+        self.assertIsNone(step.off)
+        calls = stick.calls
+        self.feed(step, range(91, 120))
+        tag, rec = self.stick_check(step, 11.0)
+        self.assertEqual((tag["status"], rec["stick"], stick.calls), (True, True, calls))
+        s = step.summary()["stick"]
+        self.assertEqual((s["stick_frames"], s["windows_answered"], s["users_answered"], s["stick_frame_t"]),
+                         (2, 2, 1, [1.0, 5.0]))
+
+    def test_stick_needs_its_count_and_the_maximum_of_the_two_classes(self):
+        """One stick row (N - 1) gives no answer, and the start judgment switches the stretch off as before; rows whose
+        P(crutch) + P(cane) is above 0.5 but whose maximum is not are no stick rows."""
+        step, _ = self.stick_step({10})
+        step.new_start(0.0, "s1")
+        self.feed(step, range(91))
+        tag, rec = self.stick_check(step, 9.0)
+        self.assertEqual((tag["status"], rec), (False, {"confirmed": None, "start_judgment": True}))
+        self.assertEqual(step.off, (1, "s1", 0.0))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"0": 1})   # the walk-in key carried into s1
+
+    def test_stick_is_never_answered_for_a_wheelchair(self):
+        """A window the reader agreed is a wheelchair keeps its answer and its user never gets the stick answer. A
+        detector wheelchair row stops the count: stick rows after it never count, and stick rows before it (fewer
+        than N) are cleared; the windows after it carry its time (stick_vetoed_at)."""
+        step, _ = self.stick_step({10, 50, 60})
+        step.new_start(0.0, "s1")
+        step.check = lambda out, *rest, **kw: {"confirmed": True}
+        self.feed(step, range(91))
+        tag, rec = self.stick_check(step, 8.0, out=self.start_out(True, "wheelchair"))
+        self.assertEqual((tag["status"], tag["evidence"][0]["value"], rec), (True, "wheelchair", {"confirmed": True}))
+        step.check = lambda out, *rest, **kw: None
+        tag, rec = self.stick_check(step, 9.0)
+        self.assertEqual((tag["status"], rec), (False, None))
+        for wheel, marks in ((5, {20, 21, 30}), (25, {10, 30, 31, 40})):
+            step, stick = self.stick_step(marks)
+            step.new_start(0.0, "s1")
+            self.feed(step, range(91), wheel={wheel})
+            tag, rec = self.stick_check(step, 9.0)
+            self.assertEqual((tag["status"], rec.get("stick")), (False, None), wheel)
+            self.assertEqual(rec["stick_vetoed_at"], round(wheel * DT, 6), wheel)   # the row that shuts the answer
+            self.assertEqual(stick.calls, wheel, wheel)                     # no read from the wheelchair row on
+            self.assertEqual(step.summary()["stick"]["per_user"], {"0": 0}, wheel)
+
+    def test_stick_count_starts_again_per_user_and_keeps_the_walk_in(self):
+        """A counted change of main user starts a new count. The rows before the first session (the walk-in) and a
+        stretch started by a counted change carry into the next session; a session's own stretch does not."""
+        step, _ = self.stick_step({10, 60})
+        step.new_start(0.0, "s1")
+        self.feed(step, range(50))
+        step.row_change({**self.change_row(5.0), "frame_idx": 50}, "s1")
+        self.feed(step, range(50, 131))
+        tag, rec = self.stick_check(step, 13.0, press=6.0)
+        self.assertEqual((tag["status"], (rec or {}).get("stick")), (False, None))
+        step, _ = self.stick_step({60, 61})
+        step.new_start(0.0, "s1")
+        self.feed(step, range(50))
+        step.row_change({**self.change_row(5.0), "frame_idx": 50}, "s1")
+        self.feed(step, range(50, 131))
+        self.assertTrue(self.stick_check(step, 13.0, press=6.0)[1]["stick"])
+        for first, carried in (("walk_in", True), ("user", True), ("session", False)):
+            step, _ = self.stick_step({5, 6})
+            if first == "user":
+                step.new_start(0.0, "s0")
+                step.row_change({**self.change_row(0.05), "frame_idx": 0}, "s0")
+            elif first == "session":
+                step.new_start(0.0, "s0")
+            self.feed(step, range(10))
+            step.new_start(1.0, "s1")
+            self.feed(step, range(10, 91))
+            tag, _ = self.stick_check(step, 9.0)
+            self.assertEqual(tag["status"] is True, carried, first)
+
+    def test_stick_counts_only_the_rows_up_to_the_windows_end(self):
+        """The same user, stick rows at 1.0 s and 9.5 s with N = 2, or at 9.5 s only with N = 1 (the demonstration's
+        minimum). The 9.0 s window answers no stick both when the rows were read up to 9.0 s and when they were read
+        on to 9.5 s before it was judged, in place (replay) and on the reader thread with those reads done (live
+        read-ahead): a window counts only the stick rows up to its end. The 9.5 s window answers cane with all the
+        stick rows in every order; the run's summary keeps them."""
+        for n_min, marks, times in ((2, {10, 95}, [1.0, 9.5]), (1, {95}, [9.5])):
+            for readahead in (False, True):
+                for read_to in (90, 95):
+                    case = (n_min, readahead, read_to)
+                    step, _ = self.stick_step(marks, n_min)
+                    self.addCleanup(step.stop_readahead)
+                    if readahead:
+                        step.start_readahead(0.5, sit_params().window_s)
+                    step.new_start(0.0, "s1")
+                    self.feed(step, range(read_to + 1))
+                    for _, future in list(step.stick_pending):
+                        future.result()                      # the reader thread has read every row fed so far
+                    tag, rec = self.stick_check(step, 9.0, press=None)
+                    self.assertEqual((tag["status"], rec), (False, None), case)
+                    self.feed(step, range(read_to + 1, 96))
+                    tag, rec = self.stick_check(step, 9.5, press=None)
+                    self.assertIs(tag["status"], True, case)
+                    self.assertEqual(tag["evidence"], [{"event_id": "aid_head@95", "obs": "aid_class",
+                                                        "value": "cane", "t": 9.5}], case)
+                    self.assertEqual(rec, {"confirmed": None, "stick": True, "stick_frames": len(times),
+                                           "stick_min": n_min}, case)
+                    s = step.summary()["stick"]
+                    self.assertEqual((s["stick_frames"], s["stick_frame_t"], s["per_user"]),
+                                     (len(times), times, {"0": len(times)}), case)
+
+    def test_stick_read_queued_while_a_window_takes_the_pending_reads_is_kept(self):
+        """Live read-ahead, stick rows at 1.0 s and 9.1 s, N = 2. The frame thread queues the read of the 9.1 s row
+        while the judge takes the reads the 9.0 s window waits for (the reader thread's submit is held until the judge
+        has returned): that read stays queued. Its read is then held on the reader thread, and the 9.1 s window waits
+        for it and counts it: cane with stick_frames 2."""
+        import threading
+        step, _ = self.stick_step({10, 91})
+        inside, judged, read = threading.Event(), threading.Event(), threading.Event()
+
+        class Gated(self.StickReader):
+            def probs(self, image):
+                if int(image[0, 0, 0]) == 91:
+                    read.wait(10)                                # the 9.1 s row's read waits for the gate
+                return super().probs(image)
+        step.stick = [Gated({10, 91})]
+        step.start_readahead(0.5, sit_params().window_s)
+        pool = step.pool
+        self.addCleanup(pool.shutdown)
+        self.addCleanup(read.set)                                # runs first: no read is left waiting
+        step.new_start(0.0, "s1")
+        self.feed(step, range(91))
+
+        class Held:
+            def submit(self, *args):
+                inside.set()
+                judged.wait(10)
+                return pool.submit(*args)
+        step.pool = Held()
+        frame = threading.Thread(target=self.feed, args=(step, [91]))
+        frame.start()
+        try:
+            self.assertTrue(inside.wait(10))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+        finally:
+            judged.set()
+            frame.join(10)
+        self.assertFalse(frame.is_alive())
+        step.pool = pool
+        self.assertEqual((tag["status"], rec), (False, None))
+        (t, future), = step.stick_pending
+        self.assertEqual((t, future.done()), (9.1, False))
+        threading.Timer(0.2, read.set).start()                   # opens while the 9.1 s window waits
+        tag, rec = self.stick_check(step, 9.1, press=None)
+        self.assertTrue(future.done())
+        self.assertIs(tag["status"], True)
+        self.assertEqual(rec, {"confirmed": None, "stick": True, "stick_frames": 2, "stick_min": 2})
+
+    def test_stick_wheelchair_row_vetoes_the_later_windows_of_a_user_not_answered_yet(self):
+        """A stick row at 9.0 s and the user's first detector wheelchair row at 9.1 s, in three orders: the judge
+        handles the 9.0 s window before the frame thread reaches the wheelchair row, after it, or after it with the
+        9.0 s row's read finishing only then (live read-ahead). N = 1: the 9.0 s window answers cane, and the answered
+        user stays cane at 10.0 s in every order (judged first, the answered user's wheelchair row is not tested;
+        reached first, it sets the time, and the 9.0 s window ends before it). N = 2: 9.0 s false and 10.0 s no stick
+        answer in every order, also with a second stick row at 9.1 s and the wheelchair row at 9.2 s, where two stick
+        rows lie before the wheelchair row and the veto alone withholds the answer. Every window of a user not
+        answered yet that ends at or after the wheelchair row keeps that row's time in its record (stick_vetoed_at;
+        review of 2026-12-03 on #114), counted stick rows or not; an answered window never carries it."""
+        import threading
+        cane = (True, {"confirmed": None, "stick": True, "stick_frames": 1, "stick_min": 1})
+        none = (False, None)
+
+        def vetoed(wheel):
+            return False, {"confirmed": None, "stick_vetoed_at": round(wheel * DT, 6)}
+        for n_min, marks, wheel, at_9, at_10 in ((1, {90}, 91, cane, cane), (2, {90}, 91, none, vetoed(91)),
+                                                 (2, {90, 91}, 92, none, vetoed(92))):
+            for order in ("judge_first", "rows_first", "late_read"):
+                case = (n_min, wheel, order)
+                step, _ = self.stick_step(marks, n_min=n_min)
+                read = threading.Event()
+                if order == "late_read":
+                    class Gated(self.StickReader):
+                        def probs(self, image):
+                            if int(image[0, 0, 0]) == 90:
+                                read.wait(10)                    # the 9.0 s row's read ends after the wheelchair row
+                            return super().probs(image)
+                    step.stick = [Gated(marks)]
+                    step.start_readahead(0.5, sit_params().window_s)
+                    self.addCleanup(step.stop_readahead)
+                    self.addCleanup(read.set)
+                step.new_start(0.0, "s1")
+                self.feed(step, range(91 if order == "judge_first" else 101), wheel={wheel})
+                read.set()
+                tag, rec = self.stick_check(step, 9.0, press=None)
+                self.assertEqual((tag["status"], rec), at_9, case)
+                if order == "judge_first":
+                    self.feed(step, range(91, 101), wheel={wheel})
+                tag, rec = self.stick_check(step, 10.0, press=None)
+                self.assertEqual((tag["status"], rec), at_10, case)
+                tested = not (n_min == 1 and order == "judge_first")    # an answered user's row is not tested
+                s = step.summary()["stick"]
+                self.assertEqual((step.stick_wheel_t, s["per_user"], s["stick_frame_t"]),
+                                 ({0: round(wheel * DT, 6)} if tested else {}, {"0": 0 if tested else 1},
+                                  sorted(round(k * DT, 6) for k in marks)), case)
+
+    def test_stick_vetoed_at_stands_also_when_the_wheelchair_row_comes_before_any_stick_row(self):
+        """The AI owner's case (review of 2026-12-03 on #114): the user's first detector wheelchair row at 0.5 s comes
+        before the stick-looking rows at 2.0, 2.1 and 3.0 s, N = 1. The stick files stop at that row, so no stick row
+        is counted and no stick answer comes; every window that ends at or after the row still carries its time
+        (stick_vetoed_at), so the record tells why the voice ask never opened. A window that ends before it carries
+        nothing; the tags stay false."""
+        step, stick = self.stick_step({20, 21, 30}, n_min=1)
+        step.new_start(0.0, "s1")
+        self.feed(step, range(101), wheel={5})
+        tag, rec = self.stick_check(step, 0.4, press=None)
+        self.assertEqual((tag["status"], rec), (False, None))
+        for t_end in (1.0, 3.0, 6.0, 9.0):
+            tag, rec = self.stick_check(step, t_end, press=None)
+            self.assertEqual((tag["status"], rec), (False, {"confirmed": None, "stick_vetoed_at": 0.5}), t_end)
+        s = step.summary()["stick"]
+        self.assertEqual((stick.calls, s["per_user"], s["stick_frames"]), (5, {"0": 0}, 0))   # rows 0.0 .. 0.4 only
+
+    def test_stick_vetoed_at_stands_only_on_windows_of_the_stretchs_session(self):
+        """stick_vetoed_at stands only on windows the stick test reads: a window of the current stretch's session that
+        ends at or after the stretch's start. A window judged before the first session (the walk-in), one of another
+        session, and one that ends before the stretch's start carry nothing, though they end after the wheelchair
+        row; the first window of the session that does carry it inherits the walk-in user's row time."""
+        from app.modules.vision.params import PilotParams
+        step, _ = self.stick_step({20}, n_min=1)
+        self.feed(step, range(41), wheel={5})                  # before any session: the walk-in, wheelchair row 0.5 s
+        rows = self.start_rows(6.0)
+
+        def judge(t_end, session):
+            return step.check_start(self.start_out(False), rows, t_end, sit_params(), PilotParams(), session=session)
+        self.assertIsNone(judge(2.0, None))                    # no session yet
+        step.new_start(3.0, "s1")
+        for t_end, session in ((4.0, None), (4.0, "s0"), (2.9, "s1")):
+            self.assertIsNone(judge(t_end, session), (t_end, session))
+        self.assertEqual(judge(4.0, "s1"), {"confirmed": None, "stick_vetoed_at": 0.5})
+
+    def test_stick_count_starts_again_at_a_change_of_user_before_the_first_session(self):
+        """With the runners' bound: before the first session a counted change of main user starts a new count, and no
+        stretch. User A (rows to 2 s) has stick rows, user B (from 2 s) has none, then the first session from 3 s: B's
+        window gives no cane. A's detector wheelchair row stops A's count only: B's own stick rows answer cane.
+        Without the change (one user walking in) the walk-in's stick rows carry into the session. Two counted changes
+        (A, B from 2 s, C from 2.5 s) give the keys -1 and -2, and the session answers by C's rows only. A change the
+        engine does not count changes nothing."""
+        from app.modules.vision.params import PilotParams
+        gap = PilotParams().track_max_gap_s
+
+        def run(marks, changes, wheel=()):
+            step, _ = self.stick_step(marks, gap=gap)
+            k0 = 0
+            for k in changes + [30]:
+                self.feed(step, range(k0, k), wheel=wheel)
+                if k < 30:
+                    step.row_change({**self.change_row(k * DT), "frame_idx": k}, None)
+                k0 = k
+            step.new_start(3.0, "s1")
+            self.feed(step, range(30, 91))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+            return step, tag["status"], (rec or {}).get("stick_frames")
+        step, status, frames = run({5, 6}, [20])
+        self.assertEqual((status, frames, step.start_from, step.stick_key),
+                         (False, None, (3.0, "s1", 1), {0: -1, 1: -1}))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"0": 2})
+        step, status, frames = run({5, 6}, [])
+        self.assertEqual((status, frames, step.stick_key), (True, 2, {0: 0, 1: 0}))
+        step, status, frames = run({25, 26}, [20], wheel={5})
+        self.assertEqual((status, frames, step.stick_wheel_t, step.stick_wheelchair), (True, 2, {0: 0.5}, set()))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"-1": 2, "0": 0})
+        step, status, frames = run({5, 22, 27, 28}, [20, 25])
+        self.assertEqual((status, frames, step.stick_key), (True, 2, {0: -2, 1: -2}))
+        self.assertEqual(step.summary()["stick"]["per_user"], {"-2": 2, "-1": 1, "0": 1})
+        step, status, frames = run({5, 6, 22}, [20, 25])
+        self.assertEqual((status, frames), (False, None))
+        step, _ = self.stick_step(())
+        for flags in ({"main_user_reacquired": True}, {"main_user_stitched": True}, {"main_user_prev_settled": False}):
+            step.row_change(self.change_row(2.0, **flags), None)
+        self.assertEqual((step.stick_key, step.stretch, step.start_from), ({0: 0}, 0, None))
+        step.row_change(self.change_row(2.5), None)
+        self.assertEqual((step.stick_key, step.stretch, step.start_from), ({0: -1}, 0, None))
+
+    def test_stick_session_carries_only_a_key_seen_within_the_bound_before_its_start(self):
+        """With the runners' bound (stick_gap_s = track_max_gap_s): a walk-in whose key was last seen as main user no
+        further back than the bound before the session starts carries its count into the session, which then answers
+        cane by that count alone (no stick row after its start); seen further back, the session starts a new count and
+        gives no cane. The same for a stretch started by a counted change of main user. The gap is compared at the
+        rows' four decimals: last seen at 1.2 s with a session at 2.2 s (1.0000000000000002 s in floats) is carried,
+        and 0.1 ms or one row more is not. The runners' loader gives the step the engine's track_max_gap_s."""
+        from unittest import mock
+        from app.modules.vision import replay
+        from app.modules.vision.params import PilotParams
+        gap = PilotParams().track_max_gap_s
+        for start in (3.0, 2.2):
+            last = int(round((start - gap) / DT))                # the last row within the bound before the start
+            for kind in ("walk_in", "user"):
+                for to, carried in ((last, True), (last - 1, False)):
+                    step, _ = self.stick_step({5, 6}, gap=gap)
+                    if kind == "user":
+                        step.new_start(0.0, "s0")
+                        step.row_change({**self.change_row(0.0), "frame_idx": 0}, "s0")
+                    self.feed(step, range(to + 1))
+                    step.new_start(start, "s1")
+                    self.feed(step, range(int(round(start / DT)), 91))   # in view again, no stick row
+                    tag, rec = self.stick_check(step, 9.0, press=None)
+                    self.assertEqual((tag["status"], (rec or {}).get("stick_frames")),
+                                     (True, 2) if carried else (False, None), (start, kind, to))
+        for seen, carried in ((round(2.2 - gap, 4), True), (round(2.2 - gap - 0.0001, 4), False)):   # t_s precision
+            step, _ = self.stick_step({5, 6}, gap=gap)
+            self.feed(step, range(int(round((2.2 - gap) / DT))))
+            step.row_change({"t_s": seen, "primary_box": (0.4, 0.2, 0.6, 0.4)}, None)
+            step.new_start(2.2, "s1")
+            self.feed(step, range(22, 91))
+            tag, rec = self.stick_check(step, 9.0, press=None)
+            self.assertEqual((tag["status"], (rec or {}).get("stick_frames")),
+                             (True, 2) if carried else (False, None), seen)
+
+        class StandIn:
+            def __init__(self, *args, **kwargs):
+                self.classes, self.meta = self.CLASSES, {}
+        StandIn.CLASSES = self.CLASSES
+        path = os.path.join(tempfile.mkdtemp(), "stand_in.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        with mock.patch("app.inference.aid_confirm.AidConfirmReader", StandIn):
+            step, _ = replay.load_aid_confirm([path], 0.5, b, 1, lambda line: None, start_only=True,
+                                              stick_paths=[path], stick_frames=1)
+        self.assertEqual(step.stick_gap_s, b.chain.track_max_gap_s)
+
+    def test_stick_walk_in_through_run_live_carries_only_the_user_at_the_first_session(self):
+        """Through run_live with the runners' bound (stick_gap_s = track_max_gap_s). (1) User A to 10.5 s, user B from
+        12 s, a change of main user the engine counts before any session, the first touch window (s1) at 15 s. (2) A
+        to 6 s, nobody in view, s1 at 12 s, then B from 15 s with no counted change (the chain starts its change
+        tracking again at s1). In both, A read as a stick does not give B the cane answer, and A read as a wheelchair
+        by the detector does not stop B's own stick rows from answering cane. (3) A in view throughout, s1 at 15 s,
+        and the stick file reads a stick only on its first three reads (rows long before s1): s1 answers cane by the
+        count it carries."""
+        from test_vision_links import timed_frames
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        n = 230
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        b_head, b_person = [0.05, 0.25, 0.25, 0.55], [0.0, 0.1, 0.32, 0.97]
+        a_value = int(self.PERSON[0] * timed_frames(1)[0].image.shape[1])   # A's crop value (BoxReader); B's is 0
+
+        def two(a_to, b_from):
+            return dict(heads=[[self.HEAD]] * a_to + [[]] * (b_from - a_to) + [[b_head]] * (n - b_from),
+                        sched=([fake_inference() for _ in range(a_to)]
+                               + [fake_inference(face=False, body=False) for _ in range(b_from - a_to)]
+                               + [fake_inference() for _ in range(n - b_from)]),
+                        person=lambda k: self.PERSON if k < b_from else b_person)
+
+        class FirstReads(self.StickReader):
+            def probs(self, image):                              # a stick on the first three reads only
+                import numpy as np
+                self.calls += 1
+                return np.array([0.2, 0.1, 0.7, 0.0, 0.0] if self.calls <= 3 else [0.4, 0.3, 0.3, 0.0, 0.0])
+
+        def run(stick, first, **kw):
+            step = AidConfirm(self.BoxReader(), 0.5, history_s(b) + b.chain.segment_s, start_only=True,
+                              stick=[stick], stick_min=2, stick_row_min=0.5, stick_gap_s=b.chain.track_max_gap_s)
+            recs, _, _ = self.start_live(step, n, self.touch_at(22, first=first), **kw)
+            return step, [r for r in recs if (r["aid_confirm"] or {}).get("stick")]
+        wheel = []
+        for a_to, b_from, first, keys in ((105, 120, 15, (-1, -1)), (60, 150, 12, (0, 1))):
+            step, answered = run(self.StickReader({a_value}), first, **two(a_to, b_from))
+            self.assertEqual(answered, [], a_to)
+            self.assertGreaterEqual(step.stick_counts[0], 2, a_to)
+            self.assertEqual(((step.stick_key[0], step.stick_key[1]), step.start_from[1:]), (keys, ("s1", 1)), a_to)
+            step, answered = run(self.StickReader({0}), first, wheelchair=set(range(a_to)), **two(a_to, b_from))
+            self.assertTrue(answered, a_to)
+            self.assertGreaterEqual(answered[0]["t"], max(step.start_from[0], b_from * DT), a_to)
+            wheel.append(0 in step.stick_wheel_t)                # A's wheelchair row was seen
+        self.assertEqual(wheel, [True, True])
+        step, answered = run(FirstReads(()), 15)
+        self.assertTrue(answered)
+        self.assertGreaterEqual(answered[0]["t"], step.start_from[0])
+        self.assertTrue(step.stick_times and max(step.stick_times) < step.start_from[0])
+        self.assertEqual((step.stick_key[0], step.stick_key[1]), (0, 0))
+
+    def test_stick_option_off_or_never_stick_changes_nothing(self):
+        """A replay with a stick file that never reads a stick gives the same windows and detector calls as the step
+        without it, and its meta differs only by the 'stick' block (and the read times); a file that reads every crop
+        as a stick answers cane, and the session is never switched off."""
+        n = 150
+        events = self.OPEN + [(3000, "pointer_start", "menu", self.PRESS)]
+        strip = lambda recs: [{k: v for k, v in r.items() if k != "ms_window"} for r in recs]   # noqa: E731
+        plain, meta_plain, called_plain, _ = self.start_replay(self.start_step(start_only=True), n, events)
+        step = self.start_step(start_only=True)
+        step.stick, step.stick_min, step.stick_row_min = [self.StickReader(set())], 2, 0.5
+        never, meta, called, _ = self.start_replay(step, n, events)
+        self.assertEqual(strip(never), strip(plain))
+        self.assertEqual(called, called_plain)
+        stick = meta["aid_confirm"].pop("stick")
+        self.assertEqual(stick["stick_frames"], 0)
+        for m in (meta, meta_plain):
+            for k in ("ms_read_p50", "ms_read_max"):
+                m["aid_confirm"].pop(k)
+        self.assertEqual(meta["aid_confirm"], meta_plain["aid_confirm"])
+        step = self.start_step(start_only=True)
+        step.stick, step.stick_min, step.stick_row_min = [self.StickReader({0})], 2, 0.5
+        recs, meta, called, _ = self.start_replay(step, n, events)
+        self.assertTrue(all(self.aid(r) == (True, None) for r in recs if r["t"] >= 6.0))
+        first = next(r for r in recs if (r["aid_confirm"] or {}).get("stick"))
+        tag = {t["name"]: t for t in first["situation"]["tags"]}["aid_use"]
+        self.assertEqual(tag["evidence"][0]["value"], "cane")
+        self.assertEqual((meta["aid_confirm"]["sessions_off"], called), (0, list(range(n))))
+
+    def test_stick_newcomer_after_a_switched_off_user_is_read_on_arrival(self):
+        """Through run_live, one session: user A (no stick) with a press at 3 s is switched off; A leaves, and user B,
+        whose crops read as a stick, walks in at 12 s without pressing. The engine's counted change of main user
+        turns the detector and the crop on again from B's first row, B's rows are read on the reader thread, and B is
+        answered aid_use true with the class cane."""
+        from app.modules.vision.aid_confirm import AidConfirm
+        from app.modules.vision.chain import history_s
+        n = 230
+        heads = [[self.HEAD]] * 105 + [[]] * 15 + [[[0.05, 0.25, 0.25, 0.55]]] * (n - 120)
+        sched = ([fake_inference() for _ in range(105)] + [fake_inference(face=False, body=False) for _ in range(15)]
+                 + [fake_inference() for _ in range(n - 120)])
+        b = bundle(aid_rule="head_centre_carry", aid_head_min=0.5)
+        stick = self.StickReader({0})                       # B's box starts at the frame's left edge
+        step = AidConfirm(self.BoxReader(), 0.5, history_s(b) + b.chain.segment_s, start_only=True, stick=[stick],
+                          stick_min=2, stick_row_min=0.5)
+        recs, meta, called = self.start_live(step, n, self.touch_at(22, taps={3}), heads=heads, sched=sched,
+                                             person=lambda k: self.PERSON if k < 120 else [0.0, 0.1, 0.32, 0.97])
+        change_t = step.start_from[0]
+        self.assertGreaterEqual(change_t, 10.5 - 1e-6)
+        first = int(round(change_t / DT))
+        self.assertEqual([k for k in called if k >= first], list(range(first, n)))
+        self.assertEqual(meta["aid_confirm"]["sessions_off"], 1)
+        self.assertFalse(any(self.aid(r)[0] is True for r in recs if r["t"] < change_t))
+        answered = [r for r in recs if (r["aid_confirm"] or {}).get("stick")]
+        self.assertTrue(answered)
+        self.assertGreaterEqual(answered[0]["t"], change_t)
+        tag = {t["name"]: t for t in answered[0]["situation"]["tags"]}["aid_use"]
+        self.assertEqual((tag["status"], tag["evidence"][0]["value"]), (True, "cane"))
+        self.assertGreaterEqual(meta["aid_confirm"]["stick"]["stick_frames"], 2)
+
+    def test_stick_options_need_the_start_option_and_both_values(self):
+        import argparse
+        from app.modules.vision.replay import add_aid_confirm_options, check_aid_confirm_options, stick_kwargs
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--aid-model", default=None)
+        add_aid_confirm_options(ap)
+        path = os.path.join(tempfile.mkdtemp(), "reader.onnx")
+        with open(path, "wb") as f:
+            f.write(b"stand-in")
+        a = ap.parse_args([])
+        self.assertEqual((a.aid_stick_model, a.aid_stick_frames, stick_kwargs(a)), (None, None, {}))
+        base = ["--aid-model", "d.onnx", "--aid-confirm-model", path]
+        for argv, expected in ((["--aid-start-only", "--aid-stick-model", path], "go together"),
+                               (["--aid-start-only", "--aid-stick-frames", "2"], "go together"),
+                               (["--aid-stick-model", path, "--aid-stick-frames", "2"], "--aid-start-only"),
+                               (["--aid-start-only", "--aid-stick-model", path, "--aid-stick-frames", "0"],
+                                "at least 1"),
+                               (["--aid-start-only", "--aid-stick-model", path + ".x", "--aid-stick-frames", "2"],
+                                "no file")):
+            errors = []
+            check_aid_confirm_options(errors.append, ap.parse_args(base + argv), "head_centre_carry")
+            self.assertTrue(errors and expected in errors[0], (argv, errors))
+        errors = []
+        a = ap.parse_args(base + ["--aid-start-only", "--aid-stick-model", path, path, "--aid-stick-frames", "2"])
+        check_aid_confirm_options(errors.append, a, "head_centre_carry")
+        self.assertEqual((errors, stick_kwargs(a)), ([], {"stick_paths": [path, path], "stick_frames": 2}))
 
 
 if __name__ == "__main__":

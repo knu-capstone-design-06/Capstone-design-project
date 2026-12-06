@@ -515,6 +515,18 @@ def _track_value(value):
     return int(number) if number.is_integer() else number
 
 
+def _box_h(box) -> float | None:
+    """The height of an (x0, y0, x1, y1) box (a tuple, or 'x0;y0;x1;y1' from rows.csv) when finite and above 0, or
+    None."""
+    if isinstance(box, str):
+        box = box.split(";")
+    try:
+        h = float(box[3]) - float(box[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return h if math.isfinite(h) and h > 0 else None
+
+
 def _flag(value) -> bool | None:
     """A true / false cell: a bool in memory, 'True' / 'False' read back from rows.csv; anything else None."""
     if value is True or value == "True":
@@ -617,6 +629,9 @@ class SceneCues:
       head_height        the rows with the main user's head box, without the rows whose head_ratio_user is above
                          head_approach_ratio_min (a lean makes the head bigger) (primary_box, the head detector):
                          head_cy_median (the box's vertical centre), rows
+      head_settled       the head_height rows of a main user who has settled at the kiosk (main_user_settled True,
+                         columns.MainUserChange): head_cy_median, log_h_median (the median natural log of the box
+                         height, a fraction of the frame), rows; seated_height's size-aware head path reads it
       face_size          the main user's face rows with an iod_ratio_user (columns.FaceSizeRef): iod_ratio_median, rows
       main_user_changed  one per row that starts a new main-user track (columns.MainUserChange): track,
                          previous_track, gap_s, body_kept, body_gap_s (the longest stretch with neither the ended
@@ -692,6 +707,14 @@ def observe_scene(rows: list, window: tuple, approach_ratio_min: float | None = 
         events.append(_event("head_height", inside, head,
                              {"head_cy_median": statistics.median(_box_cy(inside[i]["primary_box"]) for i in head),
                               "rows": len(head)}))
+    settled = [i for i in head if _flag(inside[i].get("main_user_settled")) is True
+               and _box_h(inside[i]["primary_box"]) is not None]
+    if settled:
+        events.append(_event("head_settled", inside, settled,
+                             {"head_cy_median": statistics.median(_box_cy(inside[i]["primary_box"]) for i in settled),
+                              "log_h_median": statistics.median(math.log(_box_h(inside[i]["primary_box"]))
+                                                                for i in settled),
+                              "rows": len(settled)}))
     pitched = [i for i, r in enumerate(inside) if own[i] and _num(r, "dpitch_user_deg") is not None]
     if pitched:
         events.append(_event("head_pitch", inside, pitched,
