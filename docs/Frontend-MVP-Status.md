@@ -17,7 +17,7 @@
 | 수동 화면 읽기·누름 소리 | 사용자가 켜고 끄며, 마이크와 수동 읽기의 동시 사용 조정 | 자동 음성 응답 읽기와 구분. 실제 한국어 음성·스피커 검증 필요 |
 | 로컬 터치 기록 | 포인터·화면 방문·설정·주문/선택/음성 상태 기록, 브라우저 콘솔의 `window.kioskTouchLogDraft`에서 요약·JSON 내보내기 | 고객용 확인 창은 #105에서 제거했습니다. 원시 기록은 로컬에 보관합니다 |
 | 특징 전송 | 연속한 약 1초 구간의 횟수 4개와 방문 전경 누적 `dwell_ms`를 `/features`로 전송. 공동 파일럿의 `VITE_TOUCH_INTERACTION_DRAFT=true`에서만 `touch.interaction`·`touch.scene_signals`를 추가합니다 | `VITE_AI_ENGINE_URL`을 주면 같은 PC의 비전 실행기 `/touch-windows`로도 터치 통계를 보냅니다. 비전 관측값·태그는 엔진에서 backend로 직접 보냅니다 |
-| 지원 제안·수락 후 적용 | 큰 글씨·큰 버튼·간편 화면·단계별 안내를 하단 전용 공간의 비모달 안내 바로 제안. 제안 중 다른 조작 가능. 수락한 항목만 적용하고 중복·이전 화면/방문의 늦은 응답을 무시 | 현재 서버는 `preset: none`만 반환하므로 실제 AI 제안 생성은 미검증. 수락·거절·해제는 프론트 상태이며 서버 이벤트 전송은 미연결 |
+| 지원 제안·수락 후 적용 | backend의 시연 결정에 따라 음성 주문·낮은 화면·크게 보기·이어서/처음부터 주문 여부를 묻고, 남은 단계 안내와 다음 버튼 강조를 표시합니다. `/support-reactions`로 수락·거절·되돌리기와 2-2 응답을 보냅니다 | 기본 응답은 `preset: none`입니다. `DECISION_SEND_SUPPORT=true`에서 장면별 규칙표를 사용하고, `JEV_CHOICE_APPLY=true`와 Jev 키·`state_scores`를 함께 설정한 경우 3-1에 Jev 선택을 적용합니다 |
 | 개발 샘플 | `VITE_ORDER_SAMPLE=true` 개발 서버에서 17개 상품·모의 주문·음성 인식 테스트 제공 | backend 주문·음성·특징 API를 호출하지 않음. 프로덕션에서는 샘플 설정을 무시하고 서버 오류를 샘플로 대체하지 않음 |
 
 반복 800ms·24 CSS px와 현재 화면 방문의 전경 누적 `dwell_ms`는 프론트 파일럿 기준입니다. `dwell_ms`를 멈춘 시간으로 읽는 backend의 4-2 경로는 시연 스위치를 켠 경우에만 사용합니다. [전송 정책](../frontend/src/features/order/README.md#서버-ui-변경-제안-연결-2026-11-17)과 [터치 로그 검토](Touch-Log-Review.md)를 참고합니다.
