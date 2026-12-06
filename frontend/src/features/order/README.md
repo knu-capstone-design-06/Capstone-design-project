@@ -12,7 +12,7 @@ main `b1a92f9`에는 PR #70의 상품 그림·쪽 넘김·옵션/장바구니/�
 
 기본 API 모드에서 기존 터치 통계 5개를 보냅니다. 공동 파일럿에서 `VITE_TOUCH_INTERACTION_DRAFT=true`를 설정하면 같은 요청에 `touch.interaction`을 포함합니다. 원시 기록은 전송하지 않습니다. `window.kioskTouchLogDraft.transmission()`은 HTTP 요청 상태를 표시합니다. [담당자별 요청·판단 용도·전송 조건](../../../../docs/Jev-Touch-Features.md)
 
-현재 OpenAPI 0.4.0 초안에 맞춰 상품 표시·서버 Cart 표시·주문 확인·서버 응답의 주문번호 표시를 구현했습니다. 2026-10-14 Docker에서 실제 백엔드를 연결한 프론트의 주요 주문 흐름·응답 유실 재확인을 검증했습니다. [검증 범위](../../../README.md#실제-백엔드-주문-통합-검증)와 [주문 API 검토 문서](../../../../docs/Product-Cart-Order-API-Draft.md)를 참고합니다. 이 화면 검증은 팀 전체의 최종 계약 합의와 구분합니다.
+상품 표시·서버 Cart 표시·주문 확인·서버 주문번호 표시는 [프론트와 백엔드 간 OpenAPI](../../../../contract/frontend-backend.openapi.yaml)의 주문 API를 사용합니다. 주문 API 6개는 팀 검토용 초안입니다. 2026-10-14 Docker에서 실제 백엔드를 연결한 터치 주문과 응답 유실 재확인을 검증했습니다. [검증 범위](../../../README.md#실제-백엔드-주문-통합-검증)와 [주문 API 검토 문서](../../../../docs/Product-Cart-Order-API-Draft.md)를 참고합니다.
 
 - 기본 API 모드는 상품 가격·Cart 항목·총액에 서버 응답을 사용합니다. 개발용 샘플은 아래 설정으로 명시적으로 켤 수 있습니다.
 - 추가·수량 변경·삭제는 성공 응답 뒤 확정 표시하고 요청 중 변경을 막습니다. 첫 시연 정책의 항목별 20개 한도를 화면에 적용했습니다.
