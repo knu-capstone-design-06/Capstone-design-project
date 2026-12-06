@@ -2,11 +2,9 @@
 
 ## 현재 구현 상태
 
-PR #70의 키오스크 화면·비모달 지원 안내 바, PR #71의 음성 주문 후 장바구니 재조회, PR #72의 터치 특징 전송, PR #79의 자동 응답 읽기를 반영합니다. 기존 화면에서는 2026-11-16 개발 PC의 실제 마이크·OpenAI·Supabase 주문 시나리오 1건을 검증했습니다([기록](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)). 개편 화면에 자동 읽기를 연결한 상태에서 실제 음성 서비스·시험 기기 재검증과 음성 UI 조작은 남아 있습니다. 담당 과업과 선행 조건은 [프론트 MVP 현황](../docs/Frontend-MVP-Status.md), 기능별 범위는 [주문 기능 기록](src/features/order/README.md)을 참고합니다.
+2026-12-06 `main` `415eaf0` 기준으로 주문·수동 접근성·음성 주문과 안내·터치/비전 연동·자동 지원을 연결했습니다. [검증 결과와 남은 확인](../docs/Frontend-MVP-Status.md#검증-기록과-남은-확인)과 [주문 기능 기록](src/features/order/README.md)을 참고합니다.
 
 PR #70에서 상품 그림·쪽 넘김·장바구니/옵션/화면 도움 창을 반영했습니다. 주문 확정 버튼은 [주문하기], 완료 제목은 “주문이 끝났어요”로 표시합니다. [주문 화면 기록](../docs/screenshots/kiosk-redesign-2026-11-16/README.md)을 참고합니다.
-
-PR #79의 `fb192f2`에서 새 화면의 자동 읽기·중단·다시 듣기·재청취와 큰 글씨에서의 중단 버튼 접근을 확인했습니다. 프론트 단위 검사 158개·TTS/터치 연동 6개와 로컬 FastAPI 연결 흐름을 검증했으며, 인식·합성과 외부 AI 응답에는 모의 객체를 사용했습니다. `bff4b81`에서는 옵션·화면 도움·장바구니 창이 열리는 동안 읽기와 자동 재청취를 보류하는 동작을 확인했습니다. [새 화면 통합 검증](../docs/screenshots/tts-design-integration-2026-11-20/README.md)과 [모달 보류 검증](../docs/screenshots/tts-modal-review-2026-11-20/README.md)을 참고합니다. #87의 추가 정렬·개발 로그 버튼·샘플 주문번호 개선은 별도 Draft PR입니다.
 
 | 영역 | 구현·연결 상태 |
 |---|---|
@@ -22,7 +20,7 @@ PR #79의 `fb192f2`에서 새 화면의 자동 읽기·중단·다시 듣기·�
 
 높은 화면 모드는 2026-10-14 프론트 담당자의 요청에 따라 현재 구현 범위에서 제외합니다. 높이 선택은 기본 화면과 낮은 화면 두 가지이며, ‘화면 도움 → 낮은 화면’ 타일로 바꿉니다. 실제 결제·재고 차감은 연결하지 않았고 완료 화면 복원·장기 보관·정밀 만료·동적 가격 변경은 후순위입니다.
 
-화면 배치·접근성 조합·오류 검사는 고정 HTTP 응답·개발 샘플을 사용했고, [실제 백엔드 주문 통합 검증](#실제-백엔드-주문-통합-검증)은 별도로 기록했습니다. 시험 기기의 Windows·브라우저 100% 배율·F11 전체 화면 최종 검증은 남아 있습니다. [주문 기능의 화면 검증 기록](src/features/order/README.md#백엔드-없이-화면-검증), [주문 스크린샷](../docs/screenshots/order-api/README.md), [메뉴 화면 음성 입력 연결 검증](../docs/screenshots/voice-input/README.md), [음성 버튼 미리보기](../docs/screenshots/voice-button/README.md)를 참고합니다.
+화면 배치·접근성 조합·오류 검사는 고정 HTTP 응답과 개발 샘플로 진행했습니다. 2026-12-04의 실제 키오스크 라이브 시연은 병합 전 통합 빌드의 결과입니다. 최종 장비 확인은 [키오스크 화면 개발 및 검증 기준](#키오스크-화면-개발-및-검증-기준)과 [프론트 MVP 현황](../docs/Frontend-MVP-Status.md#검증-기록과-남은-확인)을 참고합니다.
 
 2026-11-25 개발 편의용 ‘터치 로그 보기’ 버튼과 확인 창·전용 스타일을 제거했습니다. 원시 기록 수집·로컬 보관·통계 계산·서버 전송은 유지합니다. 원시 기록·화면 방문별 요약·파일럿 통계·JSON 내보내기는 브라우저 콘솔의 `window.kioskTouchLogDraft`로 확인합니다. [요약 범위와 사용 방법](src/features/order/README.md#개발용-원시-터치-로그-요약), [화면·검증 기록](../docs/screenshots/touch-log-removal-2026-11-25/README.md)을 참고합니다.
 
@@ -83,7 +81,7 @@ node --test frontend/src/shared/api/client.test.mjs
 
 상세 근거는 [기존 검증 기록](../backend/README.md#docker-compose)에 있습니다. 고정 응답을 주입한 화면 검사와 별도의 과거 검증 기록이며, 실제 음성 주문·자동 지원 연결이나 시험 기기 검증을 뜻하지 않습니다.
 
-이후 2026-11-16에는 기존 화면과 개발 PC에서 실제 마이크 → OpenAI(`interpret_v3`, `VOICE_EXECUTE_TOOLS=true`) → Cart → 화면에서 모의 주문 → Supabase 저장 1건을 검증했습니다. backend 프로세스 재시작 후 같은 `Idempotency-Key`·본문으로 기존 성공 응답이 재생되고 주문이 1건인 것도 확인했습니다. [DB 모드 음성 주문 통합 검증](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)을 근거로 하며, #70 개편 화면·#79 자동 TTS 조합의 개발 PC 실연동 재검증과 시험 기기 검증은 남아 있습니다.
+2026-11-16에는 기존 화면과 개발 PC에서 실제 마이크 → OpenAI(`interpret_v3`, `VOICE_EXECUTE_TOOLS=true`) → Cart → 모의 주문 → Supabase 저장 1건을 검증했습니다. backend 재시작 후 같은 `Idempotency-Key`·본문으로 성공 응답이 재생되고 주문이 1건인 것도 확인했습니다. [DB 모드 음성 주문 기록](../docs/DB-Voice-Order-Integration-Verification-2026-11-16.md)과 [12월 현장·녹화 재생 결과](../docs/Frontend-MVP-Status.md#검증-기록과-남은-확인)를 참고합니다.
 
 ## 상품·장바구니·주문 화면 실행
 
@@ -157,7 +155,9 @@ docker compose up --build -d
 curl --fail http://127.0.0.1:8080/backend/health
 ```
 
-화면은 `http://127.0.0.1:8080`에서 열립니다. 상태 확인 응답은 `{"status":"ok","service":"backend"}`입니다. 이는 백엔드 프로세스 상태만 확인하며 DB·AI 연결을 보장하지 않습니다.
+화면은 `http://127.0.0.1:8080`에서 열립니다. 상태 확인은 backend 기동 여부를 표시합니다. 실제 음성 해석에는 `OPENAI_API_KEY`를 설정합니다. 루트 `.env`의 `VOICE_EXECUTE_TOOLS=true`는 음성 Cart 변경을, `VOICE_SPEECH_ENABLED=true`는 서버 음성 안내를 켭니다. 자동 지원은 `DECISION_SEND_SUPPORT=true`로 켜고, 3-1에서 Jev를 적용하려면 `JEV_CHOICE_APPLY=true`, `JEV_API_KEY`와 `JEV_STAGES=state_scores`를 함께 설정합니다. [backend 설정표](../backend/README.md#시연-스위치-decision_send_support)를 참고합니다.
+
+기본 Compose 프론트 이미지는 `VITE_AI_ENGINE_URL` 없이 빌드됩니다. 같은 PC의 비전 실행기로 터치 창을 보내려면 비전 실행기가 출력한 기본 주소(`http://127.0.0.1:<포트>`)를 `VITE_AI_ENGINE_URL`로 개발 서버 시작 또는 프론트 빌드 시 설정합니다. [비전 실행기 연결 절차](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)에 출처 허용 조건이 있습니다.
 
 프론트 이미지는 Node.js에서 빌드한 정적 파일을 Nginx로 제공합니다. 브라우저의 `/backend/health` 요청은 Nginx가 Docker 내부 `http://backend:8000/health`로 전달합니다. `/backend/api/v1/...`도 같은 방식으로 전달하며 백엔드 오류 응답을 그대로 반환합니다. 화면 경로는 `index.html`로 처리합니다.
 
