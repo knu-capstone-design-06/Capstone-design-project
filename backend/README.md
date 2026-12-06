@@ -1,6 +1,6 @@
 # 백엔드 실행 및 API 현황
 
-Python 3.12 기반 FastAPI 백엔드입니다. 상태·AI 연결 확인, 세션·특징 전송, AI 엔진 창 수신, 상품·장바구니·모의 주문 API를 제공합니다. 음성 요청 접수·해석 API도 등록돼 있습니다. `DATABASE_URL`을 설정하면 세션·상품·장바구니·주문·주문 API의 성공 응답 재생 기록을 Supabase에 저장하고, 비워 두면 기존 프로세스 메모리 방식으로 동작합니다. 음성 요청·대화 기록과 사용자 인증은 DB에 연결하지 않았습니다. `/health` 성공은 프로세스 생존만 뜻하고 DB나 AI 연결 성공을 보장하지 않습니다.
+Python 3.12 기반 FastAPI 백엔드입니다. 상태·AI 연결 확인, 세션·특징 전송, AI 엔진 창 수신, 지원 묻기에 손님이 답한 결과 수신(`/support-reactions`), 상품·장바구니·모의 주문 API를 제공합니다. 음성 요청 접수·해석 API와 서버 음성 안내 API(`/voice/speech`)도 등록돼 있습니다. `DATABASE_URL`을 설정하면 세션·상품·장바구니·주문·주문 API의 성공 응답 재생 기록을 Supabase에 저장하고, 비워 두면 기존 프로세스 메모리 방식으로 동작합니다. 음성 요청·대화 기록과 사용자 인증은 DB에 연결하지 않았습니다. `/health` 성공은 프로세스 생존만 뜻하고 DB나 AI 연결 성공을 보장하지 않습니다.
 
 ## 프론트 주문 연동 상태
 
@@ -30,7 +30,7 @@ API 문서: http://127.0.0.1:8000/docs
 
 ## 주문 API 명세 반영 상태
 
-[프론트엔드 ↔ 백엔드 OpenAPI](../contract/frontend-backend.openapi.yaml) 0.6.0의 상품 조회, 세션 장바구니 조회·추가·수량 변경·삭제, 모의 주문 확정 6개 API를 구현했습니다. 첫 시연의 고정 17개 상품·현재 가격·옵션·항목별 최대 20개, 실제 결제·재고 차감 없는 모의 주문, 한 세션 한 주문·새 주문 새 세션은 채택됐습니다. 계약 문서의 `draft` 표시는 미정 정책의 팀 리뷰가 끝날 때까지 유지합니다. FastAPI `/docs`에는 현재 등록된 여섯 경로가 표시됩니다.
+[프론트엔드 ↔ 백엔드 OpenAPI](../contract/frontend-backend.openapi.yaml) 0.6.0의 상품 조회, 세션 장바구니 조회·추가·수량 변경·삭제, 모의 주문 확정 6개 API를 구현했습니다. 첫 시연의 고정 17개 상품·현재 가격·옵션·항목별 최대 20개, 실제 결제·재고 차감 없는 모의 주문, 한 세션 한 주문·새 주문 새 세션은 채택됐습니다. 계약 문서의 `draft` 표시는 미정 정책의 팀 리뷰가 끝날 때까지 유지합니다. FastAPI `/docs`에는 이 6개 API를 포함해 등록된 모든 경로가 나옵니다.
 
 설계 이유·미정 정책은 [주문 API 검토 문서](../docs/Product-Cart-Order-API-Draft.md)를 확인합니다. 상품 목록은 프론트 개발 샘플의 17개 메뉴와 가격을 서버의 고정 시연 데이터로 옮겼습니다. 가격·옵션·수량을 서버가 검증하고, 세션별 Cart 버전과 `Idempotency-Key`의 성공 결과를 메모리 모드에서는 프로세스 잠금으로, DB 모드에서는 트랜잭션 잠금으로 저장합니다. 모의 주문은 항목·금액 스냅샷을 반환하고 Cart를 비우며 같은 키 재시도에는 원래 주문 응답을 반환합니다. 신규 API의 검증 오류는 `OrderApiError` 형식이고 기존 API 오류 형식은 유지합니다.
 
@@ -46,7 +46,7 @@ API 문서: http://127.0.0.1:8000/docs
 
 ## 음성 API 상태
 
-[PR #36](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/36)에서 음성 요청 접수 `POST /api/v1/sessions/{session_id}/voice/requests`와 상태 조회 `GET /api/v1/sessions/{session_id}/voice/requests/{request_id}`를 병합했습니다. [PR #42](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/42)에서 주문 카탈로그를 음성 메뉴에 연결하고 `ignored` 상태를 추가했습니다. 세션별 대화 맥락을 사용해 OpenAI 해석 결과를 `tool_calls`로 만듭니다. 기본 설정에서는 도구를 실행하지 않아 `actions`가 비어 있고, `VOICE_EXECUTE_TOOLS=true`면 `completed`의 `tool_calls`를 주문 서비스로 반영한 뒤 `actions: ["cart_updated"]`를 돌려줍니다(`app/modules/voice/executor.py`). `OPENAI_API_KEY`가 없으면 개발용 응답을 사용하며, 터치 주문과 백엔드 기동은 가능합니다.
+[PR #36](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/36)에서 음성 요청 접수 `POST /api/v1/sessions/{session_id}/voice/requests`와 상태 조회 `GET /api/v1/sessions/{session_id}/voice/requests/{request_id}`를 병합했습니다. [PR #42](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/42)에서 주문 카탈로그를 음성 메뉴에 연결하고 `ignored` 상태를 추가했습니다. 세션별 대화 맥락을 사용해 OpenAI 해석 결과를 `tool_calls`로 만듭니다. 기본 설정에서는 도구를 실행하지 않아 `actions`가 비어 있고, `VOICE_EXECUTE_TOOLS=true`면 `completed`의 `tool_calls`를 주문 서비스로 반영한 뒤 `actions: ["cart_updated"]`를 돌려줍니다(`app/modules/voice/executor.py`). `OPENAI_API_KEY`가 없으면 `VOICE_EXECUTE_TOOLS`가 꺼져 있고 `DATABASE_URL`도 비어 있을 때만 개발용 응답을 씁니다. 키 없이 `VOICE_EXECUTE_TOOLS`를 켜거나 `DATABASE_URL`을 넣으면 음성 요청은 `ai_unavailable`로 실패합니다. 터치 주문과 백엔드 기동은 키 없이도 가능합니다. [PR #116](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/116)에서 서버 음성 안내 `POST /api/v1/sessions/{session_id}/voice/speech`를 더했습니다. 문장을 OpenAI 음성 합성 MP3로 돌려주고, `VOICE_SPEECH_ENABLED`가 꺼져 있거나 `OPENAI_API_KEY`가 없으면 503 `speech_disabled`로 답합니다.
 
 실제 OpenAI 키를 사용한 검증은 해석(PR #61)과 도구 실행(PR #66)에서 했으며, 결과 표는 각 PR 본문에 있습니다. 음성 요청 형식은 [음성 OpenAPI](../contract/voice.openapi.yaml)를 확인합니다.
 
@@ -94,7 +94,7 @@ API 문서: http://127.0.0.1:8000/docs
 docker compose up --build
 ```
 
-프론트 화면은 `http://127.0.0.1:8080`에서 제공하고 `/backend/` 요청을 백엔드로 전달합니다. 백엔드의 직접 주소는 `http://127.0.0.1:8000`이며 ai-engine은 Docker 내부의 `http://ai-engine:8001`을 사용합니다. Compose에는 `env_file`이 없고 이미지에도 `.env`가 없으므로, 로컬 직접 실행과 달리 `backend/.env`는 읽지 않습니다. DB 모드가 필요하면 실행 터미널의 `DATABASE_URL` 환경변수로 전용 역할 URL을 주입합니다. 값을 넣지 않으면 메모리 모드입니다.
+프론트 화면은 `http://127.0.0.1:8080`에서 제공하고 `/backend/` 요청을 백엔드로 전달합니다. 백엔드의 직접 주소는 `http://127.0.0.1:8000`이며 ai-engine은 Docker 내부의 `http://ai-engine:8001`을 사용합니다. Compose에는 `env_file`이 없고 이미지에도 `.env`가 없으므로, 로컬 직접 실행과 달리 `backend/.env`는 읽지 않습니다. Compose는 `${VAR}` 치환으로 `DATABASE_URL`, `OPENAI_*`, `VOICE_EXECUTE_TOOLS`, `VOICE_SPEECH_ENABLED`, `JEV_*`, `DECISION_SEND_SUPPORT`, `JEV_CHOICE_APPLY`를 실행 터미널의 환경변수나 저장소 루트의 `.env`(커밋하지 않음)에서 읽어 backend에 넘깁니다. DB 모드가 필요하면 그 둘 가운데 한 곳의 `DATABASE_URL`에 전용 역할 URL을 넣고, 값을 넣지 않으면 메모리 모드입니다.
 
 연결 API의 기존 실행·통신 검증은 [PR #26](https://github.com/knu-capstone-design-06/Capstone-design-project/pull/26)를 참고합니다. 2026-10-14에는 PR #43이 병합된 `main`(`3cb8529`)으로 세 이미지를 빌드해 모두 healthy 상태를 확인했습니다. 실제 브라우저의 기본 API 모드에서 상품 조회 → 세션·장바구니 생성 → 상품 추가 → 모의 주문 확정 → 새 주문 시작이 통과했습니다. 주문은 서버에서 처리하되 첫 응답만 유실시킨 검사에서는 화면의 `주문 반영 확인`이 같은 키·본문으로 재요청해 원래 주문번호를 표시했습니다. `/backend/` 프록시를 거친 HTTP 검사에서는 17개 상품, 옵션 오류, 버전 충돌과 최신 Cart, 중복 키·주문 재시도, 완료 세션 410을 확인했습니다. 이 검증은 DB 영속성, 실제 결제, 음성 도구 실행, AI 판단을 확인한 것은 아닙니다.
 
@@ -139,7 +139,7 @@ async def analyze_window(ai: AiEngineClient, window: AnalyzeRequest):
   [터치 확장 배포 점검](../docs/Touch-Interaction-Contract-Proposal.md)을 참고합니다.
   연결 API는 `modules/sessions/schemas.py`에서 입력 필드와 반환 점수 5개·범위·타입을 검증합니다.
   내부 전송 클라이언트의 `JsonObject`는 그대로 유지하므로 직접 사용하는 다른 호출자는 별도의 의미 검증이 필요합니다.
-  내부 `/v1/analyze`는 명세의 예시 점수를 반환합니다. 백엔드 판단 층(`app/modules/decision/`)은 `/features`에서 받은 창을 기록합니다. 세션의 시간 순서에 맞는 창에는 규칙표 v0를 적용해 판단 상태를 갱신합니다. ai-engine 응답이 없거나 점수가 잘못됐거나 측정할 수 없는 창은 측정 불가로 기록하며, 순서에 맞지 않는 창은 `stale`로 기록합니다. `JEV_API_KEY`와 활성화된 `JEV_STAGES`가 있을 때 호출 조건을 충족한 창에 대해서만 백그라운드로 Jev를 호출하고 답을 기록합니다(그림자 모드). 화면에는 `preset: none`과 `decided_by: rule_placeholder`를 반환합니다. 판단 결과를 화면 지원으로 전달하는 연결은 팀 통합에서 진행합니다.
+  내부 `/v1/analyze`는 명세의 예시 점수를 반환합니다. 백엔드 판단 층(`app/modules/decision/`)은 `/features`에서 받은 창을 기록합니다. 세션의 시간 순서에 맞는 창에는 규칙표(`rule_table_v3`)를 적용해 판단 상태를 갱신합니다. 측정할 수 있는지는 ai-engine 응답, 창의 누름 · 뒤로가기, 짝 지은 AI 엔진 창의 얼굴로 정하며, 시연 스위치를 켜면 ai-engine 응답은 보지 않습니다(아래 'AI 엔진 창 입구', '시연 스위치'). 측정할 수 없는 창은 측정 불가로, 순서에 맞지 않는 창은 `stale`로 기록합니다. `JEV_API_KEY`와 활성화된 `JEV_STAGES`가 있을 때 호출 조건을 충족한 창에 대해서만 백그라운드로 Jev를 호출하고 답을 기록합니다(그림자 모드). 시연 스위치(`DECISION_SEND_SUPPORT`)가 꺼져 있으면 화면에는 `preset: none`과 `decided_by: rule_placeholder`를 반환하고, 켜면 규칙표의 결정을 보냅니다(아래 '시연 스위치'). 3-1에서 `JEV_CHOICE_APPLY`로 Jev가 고른 결정만 `decided_by: jev`입니다.
 
 `ai-engine` 호스트 이름은 동일 Docker 네트워크에서 해석됩니다. 루트 Compose는
 ai-engine의 호스트 포트를 공개하지 않습니다. 두 서버를
@@ -148,19 +148,19 @@ ai-engine의 호스트 포트를 공개하지 않습니다. 두 서버를
 ## 테스트
 
 의존성 설치 후 `backend/`에서 실행합니다. 일반 테스트는 표준 라이브러리 unittest와 HTTPX
-MockTransport를 사용하므로 실제 ai-engine·DB·Docker가 필요하지 않습니다. `TEST_DATABASE_URL`이 없으면 PostgreSQL 통합 테스트 3개는 건너뜁니다.
+MockTransport를 사용하므로 실제 ai-engine·DB·Docker가 필요하지 않습니다. `TEST_DATABASE_URL`이 없으면 PostgreSQL 통합 테스트 7개는 건너뜁니다.
 
 ```powershell
 python -m unittest discover -s tests -v
 python -m unittest discover -s app/modules -p 'test_*.py' -v
 ```
 
-별도 CI 작업 `Backend DB integration`은 일회용 PostgreSQL 17에 저장소의 마이그레이션 3개와 상품 17개 시드를 적용한 뒤 `python -m unittest tests.test_postgres_ordering -v`를 실행합니다. 실제 Supabase 접속 정보는 사용하지 않고, Cart·주문 성공 응답의 재시작 뒤 재생, 두 저장소 인스턴스의 동시 주문, 실패한 음성 도구 묶음의 롤백을 검사합니다.
+별도 CI 작업 `Backend DB integration`은 일회용 PostgreSQL 17에 저장소의 마이그레이션 3개와 상품 17개 시드를 적용한 뒤 `python -m unittest tests.test_postgres_ordering -v`를 실행합니다. 실제 Supabase 접속 정보는 사용하지 않고, Cart·주문 성공 응답의 재시작 뒤 재생, 두 저장소 인스턴스의 동시 주문, 실패한 음성 도구 묶음의 롤백, 같은 버전 동시 장바구니 변경 가운데 한 건만 성공, 재시작 뒤 본문을 바꾼 같은 키의 거절, 완료된 주문의 장바구니 변경 거절과 주문 응답 재생, 앱 재시작 뒤 주문 재생을 검사합니다.
 
 기존 AI 클라이언트 테스트는 정상 요청·응답, vision 생략/null, 판단 불가, HTTP 오류,
 연결 실패, 전체 타임아웃, 잘못된 응답·세션 불일치, 호출 취소, health 응답과 연결 종료를 확인합니다.
 모듈 테스트는 세션 생성·격리, 입력 검증, AI 점수 검증, 연결 장애와 측정 불가의 구분,
-주문 API와 POST CORS를 확인합니다. AI 엔진 창 테스트(`app/modules/sessions/tests/test_vision_windows.py`)는 입구의 검증·거절·보관 기간, 짝 짓기 구간의 경계, 엔진 창을 읽은 장면 3-1·3-2·4-2, 시연 스위치를 켜고 끈 응답, 시험 블록 `touch.interaction`의 시연 대응을 확인합니다. 장면 행 테스트(`app/modules/decision/tests/test_scene_rows.py`, `app/modules/sessions/tests/test_scene_rows_features.py`)는 1-1·1-2·2-1·2-2 행, 3-2의 휴대폰 길과 4-1의 입력을 규칙표 입력과 실제 `/features`·엔진 창 본문으로 확인합니다. 위 Docker 검증은 고정 HTTP 응답을 쓰는 프론트 단위·브라우저 검사와 별도로 실제 서버 응답을 사용했습니다.
+주문 API와 POST CORS를 확인합니다. AI 엔진 창 테스트(`app/modules/sessions/tests/test_vision_windows.py`)는 입구의 검증·거절·보관 기간, 짝 짓기 구간의 경계, 엔진 창을 읽은 장면 3-1·3-2·4-2, 시연 스위치를 켜고 끈 응답, 시험 블록 `touch.interaction`의 시연 대응을 확인합니다. 장면 행 테스트(`app/modules/decision/tests/test_scene_rows.py`, `app/modules/sessions/tests/test_scene_rows_features.py`)는 1-1·1-2·2-1·2-2 행, 3-2의 휴대폰 길과 4-1의 입력을 규칙표 입력과 실제 `/features`·엔진 창 본문으로 확인합니다. Jev 선택 테스트(`app/modules/decision/tests/test_jev_choice.py`)는 `JEV_CHOICE_APPLY`를 켠 3-1을, 서버 음성 테스트(`app/modules/voice/tests/test_speech.py`)는 `/voice/speech`를 확인합니다. 위 Docker 검증은 고정 HTTP 응답을 쓰는 프론트 단위·브라우저 검사와 별도로 실제 서버 응답을 사용했습니다.
 
 ## 연결 API (0.1.0 형식 유지)
 

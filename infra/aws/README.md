@@ -3,6 +3,7 @@
 시스템 아키텍처의 **backend + ai-engine 서버**를 위한 초기 EC2 호스트입니다.
 프론트엔드는 추후 Amplify 배포를 검토하고, DB는 서울 리전 Supabase 프로젝트를 사용합니다.
 현재 템플릿은 **서버 기반만 생성**합니다. 업무 API 공개·도메인·HTTPS·앱 배포는 별도 작업입니다.
+2026-11-30 비공개 시연 배포에는 이 템플릿을 쓰지 않았습니다. 개인 AWS 계정에서 콘솔로 만든 인스턴스에 Docker Compose로 frontend · backend · ai-engine을 올렸습니다. 절차는 [`private-demo-deployment.md`](private-demo-deployment.md), 기록은 [`private-demo-deployment-record-2026-11-30.md`](private-demo-deployment-record-2026-11-30.md)에 있습니다.
 
 ## 계정과 위치
 
