@@ -37,7 +37,7 @@ export const mutation = (session, suffix, body, options = {}) => ({
 });
 
 export async function installOrderResponses(page, steps) {
-  const queue = [...steps], requests = [], featureRequests = [], errors = [];
+  const queue = [...steps], requests = [], featureRequests = [], speechRequests = [], errors = [];
   await page.route('**/backend/**', async route => {
     const request = route.request();
     const parsed = new URL(request.url());
@@ -50,6 +50,13 @@ export async function installOrderResponses(page, steps) {
         session_id: decodeURIComponent(actual.path.split('/')[4]), ai_available: false,
         states: null, model_version: null,
         support: { preset: 'none', requires_confirmation: false, decided_by: 'rule_placeholder' },
+      }) });
+    }
+    // Server speech is asked before each spoken reply. The fixture answers "off", so the browser voice reads.
+    if (actual.method === 'POST' && /^\/api\/v1\/sessions\/[^/]+\/voice\/speech$/.test(actual.path)) {
+      speechRequests.push(actual);
+      return await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({
+        code: 'speech_disabled', detail: '서버 음성 안내가 꺼져 있습니다.',
       }) });
     }
     requests.push(actual);
@@ -66,5 +73,5 @@ export async function installOrderResponses(page, steps) {
       await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ detail: '테스트 응답 불일치' }) });
     }
   });
-  return { requests, featureRequests, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
+  return { requests, featureRequests, speechRequests, verify() { assert.deepEqual(errors, []); assert.equal(queue.length, 0, '준비된 요청 흐름을 모두 확인'); } };
 }
