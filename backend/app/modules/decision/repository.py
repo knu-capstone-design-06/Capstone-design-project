@@ -11,7 +11,7 @@ from threading import Lock
 
 from app.modules.decision.schemas import (
     HISTORY_SCORES, HISTORY_STAGES, HISTORY_WINDOWS, NO_FIRST_PRESS, NO_PREVIOUS_WINDOW, NOT_AFTER_PREVIOUS,
-    PREVIOUS_BEFORE_PRESS, STALE, TAGS, ChangeNote, JevRecord, SessionState, VisionWindow, WindowRecord,
+    PREVIOUS_BEFORE_PRESS, STALE, TAGS, VOICE, ChangeNote, JevRecord, SessionState, VisionWindow, WindowRecord,
 )
 
 RETENTION = timedelta(hours=1)   # as the voice context (voice/repository.py): records live as long as the session's talk
@@ -153,7 +153,8 @@ class DecisionRepository:
         the same id, and an id the session already has is that change seen again, no new event.
 
         "After the first press" is meant in time. A new id becomes pending (user_changed_pending) only when the session
-        has had its first press when this window arrives, AND the previous received engine window ended at or after the
+        has had its first press (or, with no press before it, its first voice input: a customer asked at the start screen
+        may order by voice and never press) when this window arrives, AND the previous received engine window ended at or after the
         end of the touch window that held the first press (previous_end >= first_press_t), AND this window ended after
         it (window_end > previous_end). Otherwise the id is only remembered, and a later window that brings it again
         changes nothing.
@@ -164,7 +165,10 @@ class DecisionRepository:
         the end of the first-press touch window, the change surely came after the first press. A change before the
         previous window's end is impossible by this argument. A change whose previous window ended before the end of
         the first-press window (inside it, or earlier with windows lost since) may have come before the first press:
-        its id is only remembered. So are the ids of a session's first engine window (no previous one) and those that
+        its id is only remembered. A new id in a session nobody has used yet (no press, no voice input: the start screen
+        is up, or came back up after an unanswered 1-1) says that another person stands there now: what the session
+        remembered of the earlier one, 1-1 asked and lapsed and a wheelchair read, is cleared, so the new person can be
+        asked 1-1, and the same person is not asked twice. So are the ids of a session's first engine window (no previous one) and those that
         arrive before the /features window with the first press is judged. Counting such an id could open 2-2 over the
         newcomer's own cart; missing a 2-2 is the milder error (no dialog).
 
@@ -180,8 +184,10 @@ class DecisionRepository:
             if not new:
                 return None
             state.user_changed_seen.extend(new)
-            if not state.first_press or state.first_press_t is None:
+            if state.first_press_t is None:
                 reason = NO_FIRST_PRESS
+                state.withdrawn = [w for w in state.withdrawn if w["support"] != VOICE]
+                state.wheelchair_seen = False
             elif previous_end is None:
                 reason = NO_PREVIOUS_WINDOW
             elif previous_end < state.first_press_t:

@@ -24,12 +24,12 @@ def at(seconds):
     return T0 + timedelta(seconds=seconds)
 
 
-def line(t, taps=1, screen="menu", tags=None, aid_class=None, **fields):
+def line(t, taps=1, screen="menu", tags=None, aid_class=None, at_screen=True, **fields):
     """One measurable input line on a screen of the flow; tags = {scene tag: status} in the situation's `tags`, the
     aid_use item with aid_class as PairedVision.scene_tag_states gives it."""
     def item(name, status):
         state = {"name": name, "status": status, "t": t if status is True else None}
-        return {**state, "aid_class": aid_class} if name == AID_USE else state
+        return {**state, "aid_class": aid_class, "at_screen": at_screen and status is True} if name == AID_USE else state
 
     situation = None if tags is None else {
         "name": "none", "evidence": [], "confidence": "unknown",
@@ -189,6 +189,56 @@ class NewCustomerEventTests(unittest.TestCase):
         self.assertEqual(self.state().user_changed_pending, [A], "a window without a press keeps it")
         self.press(4, 6)
         self.assertEqual(self.state().user_changed_pending, [], "the first press after it uses it, row or not")
+
+    def test_after_a_customer_who_only_spoke_the_event_counts_and_the_next_press_gets_the_question(self):
+        # The start screen can go down by itself for 1-1, so a session may have voice inputs and no press.
+        self.service.observe("s1", touch_window(0, 2, taps=0), measurable=True, voice_inputs=1, cart_items=0)
+        self.assertEqual((self.state().first_press, self.state().first_press_t), (False, at(2).timestamp()))
+        self.service.observe("s1", touch_window(2, 4, taps=0), measurable=True, voice_inputs=1, cart_items=1)
+        self.assertEqual(self.state().first_press_t, at(2).timestamp(), "the first voice input only")
+        self.service.add_vision("s1", engine_post(4))
+        self.assertEqual(self.service.add_vision("s1", engine_post(5, change=40, user_changed=True)), ChangeNote((A,), None))
+        decision = self.press(4, 6, cart=1)
+        self.assertEqual((decision.transition, decision.support, self.state().user_changed_pending), ("open", SWAP, []))
+        self.assertTrue(self.state().first_press)
+
+    def test_a_customer_who_only_speaks_gets_no_dialog_that_needs_a_touch(self):
+        # The engine may name a change for the same person; the 2-2 dialog switches voice ordering off and needs a press.
+        self.service.observe("s1", touch_window(0, 2, taps=0), measurable=True, voice_inputs=1, cart_items=0)
+        self.service.add_vision("s1", engine_post(3))
+        self.service.add_vision("s1", engine_post(4, change=40, user_changed=True))
+        self.assertEqual(self.state().user_changed_pending, [A])
+        decision = self.service.observe("s1", touch_window(2, 5, taps=0), measurable=True, voice_inputs=1, cart_items=1)
+        self.assertNotEqual(decision.support, SWAP)
+        self.assertEqual(self.state().user_changed_pending, [], "the utterance uses the event")
+
+    def test_while_nobody_has_used_the_session_a_change_of_person_lets_1_1_be_asked_again(self):
+        def lapsed():
+            state = self.repository.state("s1")
+            return [w["support"] for w in state.withdrawn], state.wheelchair_seen
+
+        self.service.add_vision("s1", engine_post(1))
+        self.repository.save_state("s1", replace(self.state(), wheelchair_seen=True, withdrawn=[
+            {"support": VOICE, "scope": ("session",), "reason": "no_response", "replaced_by": None}]))
+        self.service.add_vision("s1", engine_post(2))
+        self.assertEqual(lapsed(), ([VOICE], True), "the same person: not asked again")
+        self.service.add_vision("s1", engine_post(3, change=40, user_changed=True))
+        self.assertEqual(lapsed(), ([], False), "another person: asked again")
+
+    def test_once_the_session_is_used_a_change_of_person_clears_nothing(self):
+        self.press(0, 2)
+        self.repository.save_state("s1", replace(self.state(), wheelchair_seen=True, withdrawn=[
+            {"support": VOICE, "scope": ("session",), "reason": "no_response", "replaced_by": None}]))
+        self.service.add_vision("s1", engine_post(3))
+        self.service.add_vision("s1", engine_post(4, change=40, user_changed=True))
+        state = self.state()
+        self.assertEqual(([w["support"] for w in state.withdrawn], state.wheelchair_seen), ([VOICE], True))
+
+    def test_an_event_before_the_first_voice_input_does_not_count(self):
+        self.service.add_vision("s1", engine_post(1))
+        self.service.add_vision("s1", engine_post(2, change=40, user_changed=True))
+        self.service.observe("s1", touch_window(0, 3, taps=0), measurable=True, voice_inputs=1, cart_items=0)
+        self.assertEqual((self.state().user_changed_seen, self.state().user_changed_pending), ([A], []))
 
     def test_the_server_time_the_event_reached_the_backend_is_kept_when_it_becomes_pending(self):
         self.service.add_vision("s1", engine_post(1, change=90, user_changed=True), received_at=at(100))
@@ -355,7 +405,8 @@ class NewCustomerEventTests(unittest.TestCase):
 
 
 class StartAskTests(unittest.TestCase):
-    """1-2 lower_screen and 1-1 voice_order: asks, once per session, after the session's first press."""
+    """1-2 lower_screen and 1-1 voice_order: asks, once per session; 1-2 after the session's first press, 1-1 also
+    without one, unless seated height holds too (then 1-2 first, after the press)."""
 
     def test_1_2_opens_on_seated_height_after_a_press_and_not_without(self):
         _, (none,) = play(SessionState(), line(10, taps=0, tags={SEATED: True}))
@@ -382,6 +433,72 @@ class StartAskTests(unittest.TestCase):
                          (VOICE, "1-1", "propose", ("session",), ("none", True)))
         _, (none,) = play(SessionState(), line(10, tags={AID_USE: False}))
         self.assertIsNone(opened(none))
+
+    def test_1_1_opens_without_a_press_on_a_stick_class_while_the_screen_can_show_it(self):
+        # A customer with a crutch or a cane may not be able to touch the screen.
+        for cls in ("crutch", "cane", "walker"):
+            for seated in (False, UNKNOWN):
+                with self.subTest(cls=cls, seated=seated):
+                    state, (asked,) = play(SessionState(), line(10, taps=0, tags={SEATED: seated, AID_USE: True},
+                                                                aid_class=cls, can_offer=True))
+                    self.assertEqual((asked.transition, asked.support, asked.scene, asked.scope, asked.form()),
+                                     ("open", VOICE, "1-1", ("session",), ("none", True)))
+                    self.assertFalse(state.first_press, "the ask is not a press")
+
+    def test_1_1_without_a_press_waits_while_the_screen_cannot_show_it(self):
+        tags = {SEATED: False, AID_USE: True}
+        _, decisions = play(SessionState(), line(10, taps=0, tags=tags, aid_class="cane", can_offer=False),
+                            line(11, taps=0, tags=tags, aid_class="cane", can_offer=False),
+                            line(12, taps=0, tags=tags, aid_class="cane", can_offer=True))
+        self.assertEqual([opened(d) for d in decisions], [None, None, VOICE])
+
+    def test_1_1_without_a_press_waits_for_the_press_when_the_screen_does_not_send_its_gate(self):
+        # Such a screen may have its start screen up, where the ask would lapse unseen; the press says it is down.
+        tags = {SEATED: False, AID_USE: True}
+        _, decisions = play(SessionState(), line(10, taps=0, tags=tags, aid_class="cane", can_offer=None),
+                            line(11, tags=tags, aid_class="cane", can_offer=None))
+        self.assertEqual([opened(d) for d in decisions], [None, VOICE])
+
+    def test_a_wheelchair_without_a_press_opens_nothing_and_1_2_waits_for_the_press(self):
+        tags = {SEATED: False, AID_USE: True}
+        state, (none,) = play(SessionState(), line(10, taps=0, tags=tags, aid_class="wheelchair", can_offer=True))
+        self.assertEqual((opened(none), state.wheelchair_seen), (None, True))
+        _, (lower,) = play(state, line(12, tags=tags, aid_class="wheelchair"))
+        self.assertEqual(opened(lower), LOWER, "the press opens 1-2")
+
+    def test_seated_height_with_a_stick_class_waits_for_the_press_and_asks_1_2_first(self):
+        both, lapse = {SEATED: True, AID_USE: True}, 12 + P.no_response_s
+        for cls in ("crutch", "cane", "walker"):
+            with self.subTest(cls=cls):
+                _, decisions = play(SessionState(), line(10, taps=0, tags=both, aid_class=cls, can_offer=True),
+                                    line(11, taps=0, tags=both, aid_class=cls, can_offer=True),
+                                    line(12, tags=both, aid_class=cls, can_offer=True),
+                                    line(lapse, taps=0, tags=both, aid_class=cls, can_offer=True))
+                self.assertEqual([opened(d) for d in decisions], [None, None, LOWER, VOICE],
+                                 "no press: nothing; the press: 1-2; 1-2 lapsed unanswered: 1-1")
+
+    def test_without_a_press_1_1_keeps_its_other_conditions(self):
+        def cane(**fields):
+            return line(10, taps=0, tags=fields.pop("tags", {SEATED: False, AID_USE: True}), aid_class="cane",
+                        can_offer=True, **fields)
+
+        lapsed = SessionState(withdrawn=[{"support": VOICE, "scope": ("session",), "reason": "no_response",
+                                          "replaced_by": None}])
+        cases = (("the review screen", SessionState(), cane(screen="review")),
+                 ("the options dialog open", SessionState(), cane(options_open=True)),
+                 ("another screen mode on", SessionState(), cane(supports_on=(LOWER,))),
+                 ("a wheelchair read earlier in the session", SessionState(wheelchair_seen=True), cane()),
+                 ("asked before in the session", lapsed, cane()),
+                 ("refused in the session", SessionState(refused=[VOICE]), cane()),
+                 ("aid_use not true", SessionState(), cane(tags={SEATED: False, AID_USE: UNKNOWN})),
+                 ("the aid or the face only in the earlier engine window", SessionState(), cane(at_screen=False)),
+                 ("not measurable: no press and no face", SessionState(), replace(cane(), measurable=False)))
+        for name, state, inp in cases:
+            with self.subTest(name):
+                _, (none,) = play(state, inp)
+                self.assertIsNone(opened(none))
+        _, (asked,) = play(SessionState(), cane())
+        self.assertEqual(opened(asked), VOICE, "the control")
 
     def test_both_wait_while_the_options_dialog_is_open_and_open_in_the_window_after_it_closes(self):
         for support, tags in ((LOWER, {SEATED: True}), (VOICE, {AID_USE: True})):

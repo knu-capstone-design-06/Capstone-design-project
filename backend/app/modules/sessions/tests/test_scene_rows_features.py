@@ -141,7 +141,8 @@ class PhonePathOnTests(SwitchOn, SceneCase):
 
 
 class StartAsksOnTests(SwitchOn, SceneCase):
-    """1-2 and 1-1 over HTTP: asked by name, preset none, after the session's first press."""
+    """1-2 and 1-1 over HTTP: asked by name, preset none; 1-2 after the session's first press, 1-1 also without one
+    (WheelchairOnTests)."""
 
     def test_the_low_screen_ask_answers_its_name(self):
         self.assertEqual(self.support(0, 2, taps=0, tags={"seated_height": True}), PLACEHOLDER_SUPPORT,
@@ -266,7 +267,30 @@ class WheelchairOnTests(SwitchOn, SceneCase):
                 self.assertEqual(response.json()["support"], asked(name))
                 aid = next(t for t in record.inputs["situation"]["tags"] if t["name"] == "aid_use")
                 self.assertEqual(aid, {"name": "aid_use", "status": True, "t": at(1).timestamp(), "aid_class": cls,
-                                       "wheelchair_seen": cls == "wheelchair"})
+                                       "wheelchair_seen": cls == "wheelchair", "at_screen": True})
+
+    def test_a_cane_in_a_session_with_no_press_and_a_face_seen_gets_the_voice_ask(self):
+        # A customer with a crutch or a cane may not be able to touch the screen. Nothing has
+        # been pressed in the session; the order screen can show the ask (can_offer true).
+        self.aid_window(1, "cane", False)
+        response, record = self.window(0, 2, taps=0, signals=signals(can_offer=True))
+        self.assertEqual((record.inputs["measurable"], record.inputs["taps_segment"], record.inputs["can_offer"]),
+                         (True, 0, True), "measurable by the face seen")
+        self.assertEqual(response.json()["support"], asked("voice_order"))
+        self.assertFalse(self.repository.state(self.session_id).first_press, "the ask is not a press")
+
+    def test_without_a_press_the_aid_of_the_person_who_left_does_not_ask_the_next_customer(self):
+        # One touch window reads two engine windows: in the earlier one a cane (its user leaving, or passing by without
+        # a face), in the latest the next customer's face and no aid. With a press the bound counts as before.
+        for face_before in (True, False):
+            for taps, expected in ((0, PLACEHOLDER_SUPPORT), (1, asked("voice_order"))):
+                with self.subTest(face_before=face_before, taps=taps):
+                    self.session_id = self.new_session()
+                    self.aid_window(1, "cane", False, face_seen=face_before)
+                    self.engine_tags(2, face_seen=True, aid_use=False)
+                    response, record = self.window(0, 2, taps=taps, signals=signals(can_offer=True))
+                    self.assertTrue(record.inputs["measurable"])
+                    self.assertEqual(response.json()["support"], expected)
 
     def test_a_wheelchair_with_no_face_and_no_press_still_shuts_voice_ordering_for_the_session(self):
         # Review of #107 on 444138b: a wheelchair read in (0, 1] with no face and no press, then a cane and the first
