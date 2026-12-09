@@ -125,6 +125,16 @@ pnpm dev
 
 프론트 UI를 구현하거나 수정할 때는 이 세로 화면을 기본 검증 크기로 사용합니다. 개발 PC의 가로 모니터에서 F11만 누른 화면은 가로 해상도를 그대로 사용하므로 전시 배치의 기준이 아닙니다. 기기 미리보기의 `Fit to window`는 세로 화면을 개발 PC에 맞춰 축소해 보여주는 표시 옵션입니다.
 
+### 키오스크 브라우저 시작 옵션
+
+시연 스위치를 켠 backend(`DECISION_SEND_SUPPORT=true`)와 `VITE_TOUCH_INTERACTION_DRAFT=true`로 띄운 주문 화면은 보조기구를 짚은 손님에게 첫 화면을 누르지 않아도 "말로 주문하시겠어요?"를 소리로 묻습니다([첫 화면의 1-1 차례](src/features/order/README.md)). Chrome과 Edge는 페이지를 연 뒤 아무도 누른 적이 없으면 소리 재생과 브라우저 음성을 막으므로, 키오스크의 브라우저는 다음 옵션과 함께 띄웁니다.
+
+```powershell
+& "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --autoplay-policy=no-user-gesture-required http://127.0.0.1:5173
+```
+
+같은 프로필의 브라우저가 이미 떠 있으면 옵션이 적용되지 않으므로 모두 닫고 띄웁니다. 마이크 권한은 이 주소에 미리 허용해 둡니다. 옵션 없이 띄우면 질문 카드는 보이고 마이크도 열리지만 질문이 들리지 않으며, 누구든 화면을 한 번 누른 뒤에는 들립니다. 2026-12-17 개발 PC의 Edge 159(headless)에서 옵션이 없을 때와 있을 때를 비교해 확인했습니다.
+
 ### 확인 절차
 
 1. `pnpm dev`로 주문 화면을 실행하고 브라우저 확대율을 100%로 맞춥니다.

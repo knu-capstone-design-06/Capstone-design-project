@@ -9,3 +9,9 @@
 .kiosk .start-screen .start-store { font-size: var(--fs-number); font-weight: 700; line-height: var(--lh); color: var(--ui-store); }
 .kiosk .start-screen .start-prompt { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--in); font-size: var(--fs-l); line-height: var(--lh); text-wrap: balance; }
 .kiosk .start-screen .start-prompt .pic { width: var(--pic-l); height: var(--pic-l); fill: currentColor; flex: none; }
+/* 첫 화면의 1-1 차례의 알림(supportConfirm.css의 aid-notice)은 첫 화면 아래에 있는 카드 자리와 같은 곳에 섭니다: 화면이 잰 아래 묶음의
+   위 끝(--order-actions-space)에서 카드 자리의 안쪽 여백(var(--in) var(--side))만큼 들어간 곳입니다. 첫 화면이 내려가면 그 자리에서 이어지고,
+   나타날 때는 질문 카드처럼 서서히 나타납니다. */
+.kiosk .start-screen .aid-notice { position: absolute; left: var(--side); right: var(--side); top: calc(100% - var(--order-actions-space) + var(--in));
+  animation-name: support-confirm-enter; animation-timing-function: ease-out; }
+@media (prefers-reduced-motion: reduce) { .kiosk .start-screen .aid-notice { animation: none; } }
