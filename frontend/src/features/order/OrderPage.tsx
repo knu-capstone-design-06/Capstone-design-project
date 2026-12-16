@@ -4,7 +4,7 @@ import type { CartItem, Product, SupportReactionRequest, Temperature } from '../
 import { categoryLabels, currentSettings, initialSettings, kioskTurnedOn, MAX_QUANTITY, readSettings, settingsStorageKey, temperatureLabel, withAutomatic, withoutAutomatic } from './model.ts';
 import type { AutomaticSettings, Settings } from './model.ts';
 import { OrderController } from './orderController.ts';
-import { hintCopy, orderCopy, restartCopy, restartWords, supportCopy, voiceOrderCopy } from './copy.ts';
+import { hintCopy, orderCopy, restartCopy, restartWords, startCopy, supportCopy, voiceOrderCopy } from './copy.ts';
 import type { HintKind } from './copy.ts';
 import { createSampleOrderApi } from './sampleOrderApi.ts';
 import { useTouchLog } from './useTouchLog.ts';
@@ -33,12 +33,12 @@ import { HelpSheet } from './components/HelpSheet.tsx';
 import type { CartDisplayLine, CartLineActions } from './components/CartLine.tsx';
 import { useNextTouch } from './hook/useNextTouch.ts';
 import { useArmedAfter } from './hook/useArmedAfter.ts';
-import { briefNoticeMs } from './utils/timing.ts';
+import { aidNoticeFadeMs, aidNoticeLiftMs, aidNoticeStayMs, briefNoticeMs } from './utils/timing.ts';
 import { useEnlargementPreview, useSupportDraft } from './hook/useSupportOffer.ts';
 import { OfferCard } from './components/OfferCard.tsx';
 import { SupportConfirmSheet } from './components/SupportConfirmSheet.tsx';
 import { useBackendSupport } from './hook/useBackendSupport.ts';
-import { askAppliedNotice, askDismissalDeclines, askedSupports, askReaction, askSettings, cardHoldsRestart, declinesVoiceOrder, restartForDecision, revertsFor, supportDecisionNames, voiceOrderAskable, voiceOrderCommand, withAccepted } from './backendSupport.ts';
+import { askAppliedNotice, askDismissalDeclines, askedSupports, askReaction, askSettings, cardHoldsRestart, declinesVoiceOrder, otherModeOn, restartForDecision, revertsFor, supportDecisionNames, voiceOrderAskable, voiceOrderCommand, withAccepted } from './backendSupport.ts';
 import type { AcceptedSupports } from './backendSupport.ts';
 import { useSupportDecision } from './hook/useSupportDecision.ts';
 import { SupportStatusLine } from './components/SupportStatusLine.tsx';
@@ -141,6 +141,9 @@ export function OrderPage() {
   const [startLifts, setStartLifts] = useState(0);
   const pageArmed = useArmedAfter(startLifts);
   function liftStart() { if (startShown) { setStartShown(false); setStartLifts(count => count + 1); } }
+  // 첫 화면의 1-1 차례에 띄운 "보조기구 인식됨" 알림의 단계입니다(아래 useBackendSupport 뒤의 설명): 첫 화면 위(start), 첫 화면을 내린 뒤
+  // 메뉴 화면 위(menu), 사라지는 중(fading). null이면 알림이 없습니다.
+  const [aidNotice, setAidNotice] = useState<'start' | 'menu' | 'fading' | null>(null);
   // [처음으로] 확인 창의 대답은 창이 뜬 뒤 두 번 클릭 간격 동안 누름을 받지 않고, 그동안 받지 않은 누름은 보호를 다시 시작합니다([처음으로]를 연달아 누른 손가락이 대답이 되지 않게, 하단 주문 바와 같은 방식).
   const [restartOpens, setRestartOpens] = useState(0);
   const restartArmed = useArmedAfter(restartOpens);
@@ -293,12 +296,17 @@ export function OrderPage() {
   // 서버가 받은 음성 요청이 처리 중인 동안에는 [주문하기]도 말로 하는 주문도 받지 않습니다. 그 요청이 장바구니를 바꿀 수 있어서입니다
   // (주문 확인에 와도 그 요청은 끝까지 따라가고, 결과를 반영한 장바구니로 묻습니다. 아래 주문 확인의 질문).
   const orderDisabled = writeDisabled || voice.phase === 'processing';
-  // 첫 화면이 떠 있는 동안에는 고객이 묻기를 볼 수 없으므로 띄우지 않습니다(touch.scene_signals.can_offer도 false).
+  // 첫 화면이 떠 있는 동안에는 고객이 카드를 볼 수 없으므로 띄우지 않습니다. 다만 1-1 말로 주문 묻기는 받아서 아래 첫 화면의 1-1 차례로
+  // 엽니다(알림을 띄우고 첫 화면을 내린 뒤 카드를 띄움).
   // 말로 주문 말고는 묻기를 막지 않는지: 소리로 물은 1-1 카드는 그 질문이 켠 말로 주문 때문에 닫지 않습니다(useBackendSupport의 voiceAskKept).
-  const askOpenBesidesVoice = !startShown && !writeDisabled && !supportOpen && !restartOpen && !cartSheetOpen
-    && state.message === '' && !enlargementPreview.offer;
+  const askOpenBelowStart = !writeDisabled && !supportOpen && !restartOpen && !cartSheetOpen && state.message === '' && !enlargementPreview.offer;
+  const askOpenBesidesVoice = !startShown && askOpenBelowStart;
   const askOpenBesidesOptions = askOpenBesidesVoice && !voice.enabled;
-  const canOfferSupport = askOpenBesidesOptions && !selected;
+  // 서버에 보내는 묻기 조건(touch.scene_signals.can_offer)이기도 합니다. 첫 화면이 떠 있는 동안에는 지금 1-1이 오면 그 차례를 끝까지 할 수
+  // 있는지입니다: 첫 화면이 내려간 뒤 카드를 띄울 수 있는 조건(위 조건, 옵션 창이 닫혀 있음, 말로 주문을 물을 수 있음, 다른 화면 모드가 꺼져 있음).
+  const canOfferSupport = startShown
+    ? askOpenBelowStart && !selected && voiceOrderAskable(screen, voice) && !otherModeOn('voice_order', settings, voice.enabled)
+    : askOpenBesidesOptions && !selected;
   // 옵션 창이 열려 있으면 크게 보기 묻기만 옵션 창 안에 띄웁니다(옵션 창의 버튼을 누르기 어려워할 때 4-1·2-1이 묻는 지원).
   // 서버에 보내는 can_offer(canOfferSupport)는 그대로 거짓이라 backend는 그동안 1-1·1-2를 열지 않습니다.
   const enlargeInOptions = askOpenBesidesOptions && selected !== null;
@@ -312,7 +320,8 @@ export function OrderPage() {
     sessionId, settings, transport: touchLog.transport, includeInteraction: touchPilotEnabled,
     contextKey: JSON.stringify([sessionId, screen, category, menuPaging, reviewPage, state.cart?.version, settings]),
     canSend: !sampleMode && screen !== 'complete' && !state.order && (state.status === 'ready' || state.status === 'saving'),
-    canOffer: canOfferSupport, enlargeOnly: enlargeInOptions, voiceOrder: voiceOrderAskable(screen, voice), voiceOn: voice.enabled,
+    canOffer: canOfferSupport, enlargeOnly: enlargeInOptions, startSequence: startShown || aidNotice !== null,
+    voiceOrder: voiceOrderAskable(screen, voice), voiceOn: voice.enabled,
     voiceCommandIds: voiceCommands.sessionId === sessionId ? voiceCommands.ids : [],
     voiceAskKept: askOpenBesidesVoice && !selected, onVoiceAsk: askVoiceOrder,
     onApply: key => {
@@ -343,9 +352,41 @@ export function OrderPage() {
       if (card.ask === 'voice_order' && voiceController.getSnapshot().enabled) voiceAccepted.current = { sessionId, decisionId: reaction.decision_id };
     },
     // 첫 화면이 떠 있는 동안 받은 결정(강조·안내·처음부터 주문 창)은 실행하지도 쓰지도 않습니다. backend가 같은 결정 ID를 다시 실으면
-    // 첫 화면이 내려간 뒤에 실행합니다.
+    // 첫 화면이 내려간 뒤에 실행합니다. 묻기는 1-1 말로 주문만 받습니다(아래 첫 화면의 1-1 차례).
     onDecision: startShown ? undefined : supportDecision.act, onTransportState: supportDecision.onTransportState,
   });
+  // 첫 화면의 1-1 차례: 첫 화면이 떠 있는 동안 backend가 1-1 말로 주문 묻기를 보내면(지팡이·목발·보행기 손님, 누름 없음) 그 카드를 받아
+  // 두고(useBackendSupport의 startSequence) 첫 화면 아래쪽에 "보조기구 인식됨" 알림을 띄웁니다. 알림이 뜨고 aidNoticeLiftMs 뒤에 누름과
+  // 같은 처리(liftStart, 두 번 클릭 간격의 보호 포함)로 첫 화면을 내리고, 알림은 메뉴 화면 위에 남았다가 aidNoticeStayMs에 사라지기
+  // 시작합니다(aidNoticeFadeMs). 알림이 사라지면 받아 둔 카드를 띄우고 지금처럼 질문을 소리로 읽은 뒤 듣습니다. 그사이 첫 화면을 누르면
+  // 지금처럼 내려가고 나머지는 그대로이며, backend가 그사이 묻기를 거두면 알림 뒤에 아무것도 띄우지 않습니다. 화면은 비전 값을 읽지
+  // 않습니다: 알림은 backend의 결정으로 띄웁니다. 세션이 바뀌면 차례를 끝냅니다(타이머도 거둠).
+  useEffect(() => { setAidNotice(null); }, [sessionId]);
+  useEffect(() => { if (startShown && backendSupport.startHeld) setAidNotice(step => step ?? 'start'); }, [startShown, backendSupport.startHeld]);
+  const aidNoticeOn = aidNotice !== null;
+  useEffect(() => {
+    if (!aidNoticeOn) return;
+    const timers = [setTimeout(() => setAidNotice('menu'), aidNoticeLiftMs), setTimeout(() => setAidNotice('fading'), aidNoticeStayMs),
+      setTimeout(() => setAidNotice(null), aidNoticeStayMs + aidNoticeFadeMs)];
+    return () => timers.forEach(clearTimeout);
+  }, [aidNoticeOn]);
+  useEffect(() => { if (aidNotice === 'menu') { if (startShown) selfLifted.current = sessionId; liftStart(); } }, [aidNotice]);
+  // 스스로 내린 첫 화면의 세션입니다. 그 뒤 아무도 누르지 않고 1-1 질문에 말하지도 않아 말로 주문이 말이 없어 꺼지면(voiceController의 autoOff:
+  // 손님이 떠났거나 쓰지 않는 것으로 보는 때) 첫 화면을 다시 올립니다. 지나가던 사람이나 잘못 읽힌 손님에게 열렸을 때 다음 손님이 메뉴
+  // 화면부터 만나지 않게 합니다. 아무도 쓰지 않은 세션이라 그대로 이어 쓰고, 1-1을 다시 묻는지는 backend가 정합니다(사람이 바뀐 뒤에만).
+  // 한 번이라도 누르거나 말하면 지금처럼 메뉴 화면에 남습니다.
+  const selfLifted = useRef<string | null>(null);
+  useEffect(() => {
+    const pressed = () => { selfLifted.current = null; };
+    window.addEventListener('pointerdown', pressed, true);
+    return () => window.removeEventListener('pointerdown', pressed, true);
+  }, []);
+  useEffect(() => {
+    if (voice.enabled || voice.autoOff === null || selfLifted.current === null) return;
+    const unanswered = selfLifted.current === sessionId && voiceAnswerOpen.current;
+    selfLifted.current = null;
+    if (unanswered) { setAutoOffClosed(true); setStartShown(startScreenEnabled); }
+  }, [voice.enabled, voice.autoOff, sessionId]);
   // 1-1 말로 주문 질문(지팡이·목발 손님)은 뜰 때 소리로 묻고 바로 말로 주문을 켭니다. 화면을 누를 수 없는 손님일 수 있어서입니다.
   // 질문을 읽은 뒤 처음 들은 말이 거절하는 말(declinesVoiceOrder)이면 카드를 [아니요]로 닫고 말로 주문을 끄며 그 말은 서버에
   // 보내지 않습니다. 그 밖의 말("네", 주문)은 카드를 '말로 주문하기'로 닫고 지금처럼 서버에 보냅니다. 카드의 버튼을 먼저 누르면 그 대답이 정합니다.
@@ -699,10 +740,11 @@ export function OrderPage() {
     return () => document.removeEventListener('click', used, true);
   }, [ringTarget]);
   useEffect(() => { setHint(null); }, [screen]);
+  // 개발용 주소 시험 장치(?support=·?preview=·?hint=)는 지금처럼 첫 화면이 내려간 뒤에 띄웁니다.
   useSupportDraft({
     receive: backendSupport.receive, previewEnlargement: enlargementPreview.open, hint: setHint,
     clear: () => { backendSupport.dismiss(); enlargementPreview.decline(); enlargementPreview.closeApplied(); setHint(null); },
-  }, { sessionId, screen, ready: canOfferSupport });
+  }, { sessionId, screen, ready: canOfferSupport && !startShown });
   // 큰 글씨에는 안내 영역이 없습니다(목록이 그 높이를 씁니다): 늘 서 있는 줄은 단계 표시 아래, 메뉴의 한 줄 안내는 상품 줄 위,
   // 버튼이 있는 오류 안내는 목록 자리 맨 위에 섭니다.
   const sheetOpen = selected !== null || cartSheetOpen;
@@ -724,6 +766,11 @@ export function OrderPage() {
   // 키오스크의 제안은 시트가 열려 있거나 오류·처리 중 안내가 있는 동안 기다리고, 그 밖의 다음 터치에 닫힙니다.
   const offerCard = enlargementPreview.offer && !sheetOpen && !supportOpen && !restartOpen && !feedback ? <OfferCard onAccept={enlargementPreview.accept} onDecline={enlargementPreview.decline} /> : null;
   useNextTouch(offerCard !== null, touchLog.root, enlargementPreview.decline, '.offer-card');
+  // 첫 화면의 1-1 차례의 알림: 질문 카드와 같은 모습으로 카드 자리에 섭니다(components/supportConfirm.css의 aid-notice). 첫 화면은 맨 위 층의
+  // 모달 dialog라서, 첫 화면이 떠 있는 동안에는 첫 화면 안의 같은 자리에 섭니다(startScreen.css). 누름을 받지도 막지도 않습니다.
+  const aidNoticeView = aidNotice ? <div className={`aid-notice${aidNotice === 'fading' ? ' fading' : ''}`} role="status"
+    style={{ animationDuration: `${aidNoticeFadeMs}ms`, transitionDuration: `${aidNoticeFadeMs}ms` }}>
+    <span className="support-confirm-symbol"><Icon name="check" /></span><p>{startCopy.aidNotice}</p></div> : null;
   const supportCard = backendSupport.ask ? <SupportConfirmSheet key={backendSupport.ask} ask={backendSupport.ask} onAccept={() => { const text = backendSupport.ask && askAppliedNotice(backendSupport.ask); backendSupport.accept(); if (sessionId && text) setSupportNotice({ sessionId, text }); }} onDecline={backendSupport.decline} onDismiss={dismissAsk} /> : null;
   const messagePlace = <MessagePlace feedback={sheetOpen ? null : feedback} offer={null} notice={notice} noticeUnits={supportDecision.noticeParts} kiosk={noticeIcon} standing={standingTop ? null : standing} />;
   const pageProducts = pageItems(menuProducts, menuPage, menuSize);
@@ -783,7 +830,7 @@ export function OrderPage() {
             <VoiceButton controller={voiceController} ready={(state.status === 'ready' || state.status === 'saving') && state.session !== null && state.order === null && !voice.settling} sampleMode={sampleMode} /></div>
           <ProductGrid products={pageProducts} page={menuPage} pages={menuPages} rows={Math.ceil(menuSize / menuColumns(settings))} disabled={writeDisabled} asRows={settings.simpleScreen}
             popup={popup}
-            onSelect={(product, button) => { if (backendSupport.ask && askDismissalDeclines(backendSupport.ask)) backendSupport.decline();
+            onSelect={(product, button) => { if (backendSupport.startHeld || (backendSupport.ask && askDismissalDeclines(backendSupport.ask))) backendSupport.decline();
               opener.current = button; setSelected(product); setTemperature(product.temperatures[0] ?? null); setQuantity(1); }}
             onPage={page => setMenuPaging({ key: menuKey, page })} />
         </section>
@@ -793,7 +840,7 @@ export function OrderPage() {
     </main>
     <section ref={actionsRef} className="order-actions" aria-label="주문 진행">
       {/* 옵션 창이 열려 있는 동안의 크게 보기 묻기는 이 자리 대신 옵션 창 안에 섭니다(창 밖은 그동안 누를 수 없음). */}
-      {screen !== 'complete' && <div className="support-confirm-slot">{(selected ? null : supportCard) ?? offerCard}</div>}
+      {screen !== 'complete' && <div className="support-confirm-slot">{(startShown ? null : aidNoticeView) ?? (selected ? null : supportCard) ?? offerCard}</div>}
       <ActionBar total={screen === 'complete' || lowMenu ? null : sum}
         cartButton={cartInBar ? { ref: cartOpener, amount: lowMenu ? sum : null, onClick: () => setCartSheetOpen(true) } : null}
         restart={screen === 'complete' ? null : { ref: restartTrigger, disabled: busy || state.status === 'uncertain', onClick: openRestart }}
@@ -823,6 +870,6 @@ export function OrderPage() {
       <div className="order-feedback-actions"><button data-log-target="order-restart-cancel" data-armed={restartArmed} onClick={() => { if (restartArmed) { answerRestart(); closeRestart(); } else setRestartOpens(count => count + 1); }}>{words.cancel}</button>
         <button data-log-target="order-restart-confirm" data-armed={restartArmed} disabled={busy || state.status === 'uncertain'} onClick={() => { if (restartArmed) { answerRestart(); restartVoice.current = false; restartCartCheck.current = false; setRestartOpen(false); setStartShown(startScreenEnabled); void startNewOrder(true); } else setRestartOpens(count => count + 1); }}>{words.confirm}</button></div>
     </dialog>
-    <StartScreen ref={startDialog} onStart={liftStart} />
+    <StartScreen ref={startDialog} onStart={liftStart} notice={startShown ? aidNoticeView : null} />
   </div><SupportStatusLine status={supportDecision.status} /></>;
 }

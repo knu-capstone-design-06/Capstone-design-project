@@ -44,11 +44,16 @@ Thresholds come from DecisionParams only; this file holds none.
                                                 dialog not open, the screen's ask gate not false
                                                 (WindowInput.can_offer); asked once per session
   1-1    voice_order             propose  1     scene tag aid_use with a class other than wheelchair     none
-                                                (crutch, cane, walker, or no class named), the session
-                                                has had a press, the options dialog not open, the ask
-                                                gate not false, on the menu screen; asked once per
-                                                session; 1-2 first when both (seated height with a
-                                                stick class); a session in which a wheelchair was read
+                                                (crutch, cane, walker, or no class named), the options
+                                                dialog not open, the ask gate not false, on the menu
+                                                screen; with no press in the session yet only when the
+                                                ask gate is true (not known: it waits for the press) and
+                                                the latest engine window itself reads the aid and a face;
+                                                asked once per session, and while nobody has used it once
+                                                per person (a change of user, DecisionRepository.
+                                                note_user_changed); 1-2 first when both (seated height
+                                                with a stick class: 1-1 then also waits for the
+                                                session's press); a session in which a wheelchair was read
                                                 (in any engine window of a bound, this window's
                                                 included; SessionState.wheelchair_seen) gets 1-2 only
   3-2    wait_hold_timer         wait     2     tag consulting_companion, or the scene tag phone_use     none
@@ -247,6 +252,12 @@ def aid_class(inp: WindowInput) -> str | None:
     return None
 
 
+def aid_at_screen(inp: WindowInput) -> bool:
+    """Whether the latest engine window of the bound itself reads aid_use true with a face seen (the aid_use item's
+    at_screen, PairedVision.scene_tag_states); False without that key. 1-1 without a press reads it."""
+    return any(t.get("name") == AID_USE and t.get("at_screen") is True for t in (inp.situation or {}).get("tags") or ())
+
+
 def wheelchair_seen(inp: WindowInput) -> bool:
     """Whether a window in the bound read aid_use true with the class wheelchair (the aid_use item's wheelchair_seen,
     PairedVision.scene_tag_states), whatever class aid_class gives; an item without that key counts its own class.
@@ -285,11 +296,12 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     # window that uses a voice input reads the cart that customer found, kept when the earliest voice request it uses
     # was accepted (voice_cart_items), also with a press in the window, so the customer's own spoken order is not read
     # as a cart left behind; not known (no such value, or an utterance the order screen handled itself): this window's
-    # cart.
+    # cart. In a session with no press yet (a customer asked at the start screen who only speaks) a voice input uses the
+    # event without this row: the dialog's two answers need a touch, and the engine may name a change for the same person.
     cart = inp.cart_items
     if inp.voice_inputs and inp.voice_cart_items is not None:
         cart = inp.voice_cart_items
-    if (inp.taps_segment or inp.voice_inputs) and cart and changes:
+    if (inp.taps_segment or (inp.voice_inputs and state.first_press)) and cart and changes:
         swap_scope = ("swap", changes[-1])                       # one ask per event: the id received last
         if free(SWAP, swap_scope):
             rows.append(Row(SWAP, "2-2", "propose", 0, False, None, False,
@@ -298,15 +310,23 @@ def candidate_rows(inp: WindowInput, state: SessionState, p: DecisionParams, tag
     dialog_closed = inp.options_open is not True                 # an ask does not lapse unseen behind the options dialog
     # nor behind what else keeps the screen from showing an ask (its own gate; not known: as without the block)
     offerable = dialog_closed and inp.can_offer is not False
-    if pressed and offerable:                                    # 1-2, then 1-1 (equal rank: the first listed opens)
+    if offerable:                                                # 1-2, then 1-1 (equal rank: the first listed opens)
         seated, wheelchair = scene_tag(inp, SEATED), aid_class(inp) == WHEELCHAIR   # a wheelchair: 1-2, never 1-1
-        if (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE) and not other_mode_on(MODES[1]):
+        if pressed and (seated is True or wheelchair) and free(LOWER, SESSION_SCOPE) and not other_mode_on(MODES[1]):
             rows.append(Row(LOWER, "1-2", "propose", 1, False, None, False,
                             cues={SEATED: seated, "aid_class": aid_class(inp)}, scope=SESSION_SCOPE))
+        # 1-1 needs no press: a customer with a crutch or a cane may not be able to touch the screen. Without one the
+        # screen must say it can show the ask (a screen that does not send its gate may have its start screen up, where
+        # the ask would lapse unseen), and the aid and a face must be in the latest engine window itself: the bound holds
+        # two, and one may still be of the person who just left. With seated height true it waits for the press, so 1-2
+        # opens first as when both hold.
         # voice ordering exists on the menu screen only; a wheelchair read in any window of this bound, whatever class
         # the freshest one names, or earlier in the session: 1-2 only
-        if (scene_tag(inp, AID_USE) is True and not wheelchair_seen(inp) and not state.wheelchair_seen
-                and inp.screen == "menu" and free(VOICE, SESSION_SCOPE) and not other_mode_on(MODES[0])):
+        unpressed = inp.can_offer is True and seated is not True and aid_at_screen(inp)
+        if ((pressed or unpressed) and scene_tag(inp, AID_USE) is True
+                and not wheelchair_seen(inp)
+                and not state.wheelchair_seen and inp.screen == "menu" and free(VOICE, SESSION_SCOPE)
+                and not other_mode_on(MODES[0])):
             rows.append(Row(VOICE, "1-1", "propose", 1, False, None, False, cues={AID_USE: True}, scope=SESSION_SCOPE))
     phone = phone_path(inp)
     if (tag == BUSY or phone) and WAIT not in excluded:          # 3-2: a session action, re-opened at every trigger
@@ -510,7 +530,10 @@ def decide(inp: WindowInput, state: SessionState, params: DecisionParams) -> Dec
     # The first press after a change uses it, row or not: 2-2 opens with a cart, an empty or unknown cart uses it up.
     # A held ask keeps every row but a 3-2 wait ranked ahead of it shut (_transition): the event waits for a press
     # after that ask has ended. A voice input counts as that press, in a measurable window only (where the 2-2 row can
-    # open; a voice input does not count as the session's first press).
+    # open; a voice input does not count as the session's first press, but with no press before it, it gives the time
+    # after which a change of user counts: meta voice_used, apply).
+    if inp.voice_inputs:
+        meta["voice_used"] = True
     if inp.taps_segment or (inp.voice_inputs and inp.measurable):
         asking = state.held is not None and state.held.action == "propose"
         if state.user_changed_pending and not asking:
@@ -627,15 +650,16 @@ def _end(state: SessionState, decision_id: str) -> None:
 
 def apply(state: SessionState, decision: Decision) -> tuple[SessionState, Decision]:
     """(new state, decision with its id): store the transition (JP 0-1 transition table), the session's first press
-    (meta pressed), a wheelchair read in a placed window, measurable or not (meta wheelchair_seen) and the use of a
-    pending new-customer event (meta user_changed_used); a withdrawal records its scope unless it is a 4-2 withdrawn
+    (meta pressed; in a session with no press before it, the first voice input gives first_press_t: meta voice_used), a
+    wheelchair read in a placed window, measurable or not (meta wheelchair_seen) and the use of a pending new-customer
+    event (meta user_changed_used); a withdrawal records its scope unless it is a 4-2 withdrawn
     for a changed target (meta target_changed)."""
     s = copy.deepcopy(state)
     m = decision.meta
     s.tag_last, s.tag_since, s.screen_last, s.screen_since = m["tag"], m["tag_since"], m["screen"], m["screen_since"]
+    if (m.get("pressed") or m.get("voice_used")) and not s.first_press and s.first_press_t is None:
+        s.first_press_t = m["t"]                                    # the end of the window with the first press or voice
     if m.get("pressed"):
-        if not s.first_press:
-            s.first_press_t = m["t"]                                # the end of the window with the first press
         s.first_press = True
     if m.get("wheelchair_seen"):
         s.wheelchair_seen = True

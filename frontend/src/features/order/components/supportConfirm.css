@@ -33,5 +33,13 @@
   .kiosk .support-confirm-slot:empty { display: none; }
   .kiosk .order-actions:has(.support-confirm-sheet, .offer-card) { max-height: calc(100dvh - var(--h-control)); }
 }
+/* 첫 화면의 1-1 차례의 "보조기구 인식됨" 알림: 질문 카드와 같은 높이·안쪽 여백·색·테두리·모서리·그림자·글자이고, 기호 원은 카드의 것
+   (.support-confirm-symbol)을 씁니다. 카드 자리에 서고(첫 화면 위에서는 startScreen.css가 같은 자리에 둠) 누름을 받지 않습니다.
+   나타나고 사라지는 시간은 화면이 줍니다(utils/timing.ts의 aidNoticeFadeMs). */
+.kiosk .aid-notice { min-height: calc(var(--h-kiosk) + 2 * var(--in)); padding: var(--in); display: flex; align-items: center; gap: var(--in);
+  border: var(--bw) solid var(--ui-accent); border-radius: var(--r-float); background: var(--ui-accent); color: var(--ui-on-accent);
+  box-shadow: var(--shadow-float); pointer-events: none; transition-property: opacity; transition-timing-function: ease-out; }
+.kiosk .aid-notice p { margin: 0; font-size: var(--fs-m); font-weight: 700; line-height: var(--lh); }
+.kiosk .aid-notice.fading { opacity: 0; }
 @keyframes support-confirm-enter { from { opacity: 0; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .kiosk .support-confirm-sheet { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .kiosk .support-confirm-sheet { animation: none; } .kiosk .aid-notice { animation: none; transition: none; } }

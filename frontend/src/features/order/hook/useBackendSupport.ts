@@ -5,13 +5,18 @@ import type { Settings } from '../model.ts';
 import { FEATURE_TICK_MS } from '../touchFeatureTransport.ts';
 import type { createTouchFeatureTransport, TransmissionState } from '../touchFeatureTransport.ts';
 
-export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, enlargeOnly = false, voiceAskKept = false, settings, voiceOrder = false, voiceOn = false, voiceCommandIds = [], transport, includeInteraction, onApply, onVoiceAsk, onVoiceOrder, onReaction, onDecision, onTransportState }: {
+export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, enlargeOnly = false, startSequence = false, voiceAskKept = false, settings, voiceOrder = false, voiceOn = false, voiceCommandIds = [], transport, includeInteraction, onApply, onVoiceAsk, onVoiceOrder, onReaction, onDecision, onTransportState }: {
   sessionId: string | null; contextKey: string; canSend: boolean; canOffer: boolean; settings: Settings;
   /**
    * 크게 보기 묻기만 띄울 수 있는지입니다(옵션 창이 열려 있어 그 창 안에 띄울 때, backendSupport.ts의 isEnlargeAsk). 서버에 보내는
    * 묻기 조건(askGate, touch.scene_signals.can_offer)은 canOffer 그대로입니다.
    */
   enlargeOnly?: boolean;
+  /**
+   * 첫 화면의 1-1 차례인지입니다(OrderPage: 첫 화면이나 그 차례의 "보조기구 인식됨" 알림이 떠 있는 동안). 그동안은 새 카드로 1-1 말로
+   * 주문 묻기만 받고, 받은 카드는 두되 띄우지도 소리로 묻지도 않습니다(startHeld). 차례가 끝나면 그 카드를 띄우고 지금처럼 소리로 묻습니다.
+   */
+  startSequence?: boolean;
   /**
    * 말로 주문 말고는 화면이 묻기를 띄울 수 있는지입니다. 소리로 물은 1-1 말로 주문 카드를 그 질문이 켠 말로 주문 때문에 닫지 않고
    * 남기는 데만 씁니다(새 카드는 canOffer대로).
@@ -44,7 +49,7 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
   const suspended = useRef(false);
   // canOffer: 새 카드를 띄울 수 있음(카드가 없을 때만). askGate: 화면 자신의 묻기 조건 그대로(touch.scene_signals.can_offer로 보냄).
   // enlarge: 크게 보기 카드만 새로 띄울 수 있음(카드가 없을 때만), enlargeGate: 그 조건 그대로(내린 카드의 자리에 띄울 때).
-  const latest = useRef({ settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer, askGate: canOffer, enlarge: enlargeOnly, enlargeGate: enlargeOnly });
+  const latest = useRef({ settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer, askGate: canOffer, enlarge: enlargeOnly, enlargeGate: enlargeOnly, startSequence });
   const decision = useRef({ onDecision, onTransportState });
   const commandIds = useRef(voiceCommandIds);
   // 소리로 물은 1-1 말로 주문 카드와 그 세션(세션마다 한 번만 소리로 묻습니다).
@@ -58,8 +63,8 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     const card = offeredCard(response, { sessionId: current.sessionId, settings: current.settings, voiceOrder: current.voiceOrder,
       context: current.contextKey, gate: gate || enlarge }, name => answered.current.has(name) || dismissed.current.asks.has(name));
     // 결정 이름은 손님의 대답을 backend에 알릴 때 씁니다(onReaction, backendSupport.ts의 askReaction).
-    // 다른 화면 모드가 켜져 있으면 모드 묻기를 띄우지 않습니다(otherModeOn).
-    return card && (gate || isEnlargeAsk(card.ask)) && !otherModeOn(card.ask, current.settings, current.voiceOn)
+    // 다른 화면 모드가 켜져 있으면 모드 묻기를 띄우지 않습니다(otherModeOn). 첫 화면의 1-1 차례에는 1-1 말로 주문 묻기만 받습니다.
+    return card && (!current.startSequence || card.ask === 'voice_order') && (gate || isEnlargeAsk(card.ask)) && !otherModeOn(card.ask, current.settings, current.voiceOn)
       ? { ...card, name: readSupportDecision(response, current.sessionId)?.name ?? null } : null;
   }, []);
   const act = useCallback((response: unknown) => {
@@ -86,6 +91,8 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
   const spokenKept = offer !== null && offer === spoken.current.card && voiceAskKept && offer.context === contextKey;
   const current = modeBlocked ? null : spokenKept || (offer !== null && (canOffer || (enlargeOnly && isEnlargeAsk(offer.ask))) && offer.context === contextKey
     && !askSettled(offer.ask, settings, voiceOrder)) ? offer : null;
+  // 첫 화면의 1-1 차례에 받은 카드는 두기만 합니다(띄우지 않고 소리로 묻지 않음).
+  const shown = startSequence ? null : current;
   const syncContext = useCallback(() => {
     const { sessionId, contextKey, canSend, canOffer, askGate, enlarge, enlargeGate } = latest.current;
     const visible = !suspended.current && document.visibilityState === 'visible';
@@ -101,11 +108,14 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
       dismissed.current = { context: contextKey, asks: new Set() };
     }
     latest.current = { settings, voiceOrder, voiceOn, sessionId, contextKey, canSend, canOffer: canOffer && current === null, askGate: canOffer,
-      enlarge: enlargeOnly && current === null, enlargeGate: enlargeOnly };
+      enlarge: enlargeOnly && current === null, enlargeGate: enlargeOnly, startSequence };
     decision.current = { onDecision, onTransportState };
     commandIds.current = voiceCommandIds;
     syncContext();
     if (offer && !current) setOffer(null);
+    // 첫 화면이 떠 있고 받아 둔 카드가 없으면 아직 아무에게도 묻지 않은 것입니다. 대답이 없어 첫 화면이 다시 올라온 세션에서 다음 사람에게
+    // 온 1-1도 소리로 묻게 합니다.
+    if (startSequence && !current) spoken.current = { card: null, session: null };
   });
 
   // 입력 구간의 주기는 화면·분류·장바구니 변경과 별개로 유지합니다.
@@ -127,8 +137,8 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
 
   // 1-1 말로 주문 질문이 처음 뜨면(세션마다 한 번) 소리로 묻고 말로 주문을 켭니다. 화면을 누르기 어려울 수 있는 손님이라서입니다.
   useEffect(() => {
-    if (current?.ask !== 'voice_order' || spoken.current.card === current || spoken.current.session === sessionId) return;
-    spoken.current = { card: current, session: sessionId };
+    if (shown?.ask !== 'voice_order' || spoken.current.card === shown || spoken.current.session === sessionId) return;
+    spoken.current = { card: shown, session: sessionId };
     onVoiceAsk?.();
   });
 
@@ -153,5 +163,7 @@ export function useBackendSupport({ sessionId, contextKey, canSend, canOffer, en
     setOffer(null);
   }
   // card: 떠 있는 카드와 그 결정 ID(2-2 창을 기다리게 하는지 보는 데 씀: backendSupport.ts의 cardHoldsRestart)
-  return { ask: current?.ask ?? null, card: current, accept: () => answer(true), decline: () => answer(false), dismiss, receive };
+  // startHeld: 첫 화면의 1-1 차례에 받아 두고 아직 띄우지 않은 1-1 카드가 있는지(OrderPage가 알림을 띄우는 데 씀)
+  return { ask: shown?.ask ?? null, card: shown, startHeld: startSequence && current !== null,
+    accept: () => answer(true), decline: () => answer(false), dismiss, receive };
 }
