@@ -267,7 +267,8 @@ class SessionState:
     alt_now: float | None = None
     epoch: int = 0                 # goes up each time the frontend clock moved: windows of another epoch are another timeline
     first_press: bool = False      # the session has had a press (a judged window with taps)
-    # The end of the touch window that held the session's first press: epoch seconds on the order screen's clock (its
+    # The end of the touch window that held the session's first press, or its first voice input when no press came before
+    # (a customer asked at the start screen may order by voice and never press; first_press stays False): epoch seconds on the order screen's clock (its
     # /features window_end, the base of last_t, tag_since and screen_since; moved with them when that clock moves).
     first_press_t: float | None = None
     # 2-2: the new-customer events by the engine's event id (CHANGE_EVENT, DecisionRepository.note_user_changed): every
@@ -365,7 +366,16 @@ class SessionState:
 # 3-1 shut in its tag scope, a decision shown from this very window kept against rows not ranked ahead (_transition)
 # and choose() act only while the switch acts; every record made then carries WindowRecord.jev_choice_apply true, and
 # with the switch off the table is v3's as above.
-RULES_VERSION = "rule_table_v3"
+# v4 (2026-12-09), against v3:
+# - 1-1 voice_order opens without a press in the session (a customer with a crutch or a cane may not be able to touch
+#   the screen), then only while the order screen's ask gate can_offer is true, its start screen included, and the
+#   latest engine window itself reads the aid and a face; its other conditions are unchanged; with scene tag seated_height true in the window it still waits for the session's first
+#   press, so 1-2 opens first as when both hold. In v3 1-1 needed a press in the session, as 1-2 still does.
+# - 2-2: in a session with no press yet, the first voice input gives the time after which a change of user counts
+#   (first_press_t), so the customer after one who only spoke gets the 2-2 question too, at their press.
+# - 1-1 is asked once per person while nobody has used the session: a change of user then clears the lapsed 1-1 and the
+#   wheelchair read of the earlier person (DecisionRepository.note_user_changed).
+RULES_VERSION = "rule_table_v4"
 # v2: the 2-1 rows' fit questions (large_text, highlight_large_view_help) with their state keys touch.zoom_attempt and
 # vision.face_approach, and support_choice's candidates limited to the supports its question offers.
 # v3 (2026-12-01): large_text's fit criteria name both of its cues, the zoom attempt and the face close to the screen
@@ -449,7 +459,9 @@ class PairedVision:
         name that some window in the bound carries. The aid_use item also carries aid_class: the class in the evidence
         of the window that gave it its true status (AID_CLASS_EVENT, AID_CLASS_OBS), None without one; and, apart from
         it, wheelchair_seen: whether any window in the bound that says true names the class wheelchair, so an earlier
-        wheelchair is not lost behind a later stick class (1-1).
+        wheelchair is not lost behind a later stick class (1-1); and at_screen: whether the latest window in the bound
+        itself says true and saw a face (1-1 without a press: the one with the aid and the one facing the screen are then
+        read in the same window, not the person who left in one and the next customer in the other).
 
         A tag may hold in one 1 s segment only, and one touch window reads two segments: a true in the earlier one must
         not be lost behind the later one. No number: the bound is the pairing's own. (user_changed holds in about three
@@ -475,6 +487,7 @@ class PairedVision:
             if name == AID_USE:
                 state["aid_class"] = None if freshest is None else named_class(freshest[1])
                 state["wheelchair_seen"] = any(named_class(tag) == WHEELCHAIR for _, tag in trues)
+                state["at_screen"] = latest is True and self.latest.face_seen
             states.append(state)
         return states
 

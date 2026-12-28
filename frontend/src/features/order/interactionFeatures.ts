@@ -36,7 +36,8 @@ const startPoint = (press: LogEvent) => {
  *   간격(doubleClickMs) 안이며 같은 자리 거리(touchPilotPolicy.repeatPx) 안이면 둘째 누름의 구간에서 하나로 셉니다. 메뉴 이름과 가격은
  *   상품 버튼 안에 있으므로 제목·안내·빈 곳의 글자만 셉니다. 세 번 누르면 연달은 두 쌍이라 둘입니다. 구간 안에 target 필드나 시작 좌표가 없는
  *   누름이 있거나 같은 자리 거리가 정해지지 않았으면 null입니다. 두 손가락 벌리기는 브라우저 확대에 맡겨 기록되지 않으므로 세지 않습니다.
- * can_offer(1-1·1-2): 화면이 이 구간을 만든 때 묻기를 띄울 수 있었는지(OrderPage의 canOfferSupport)이며 전송기가 넘깁니다. 모르면 null입니다.
+ * can_offer(1-1·1-2): 화면이 이 구간을 만든 때 묻기를 띄울 수 있었는지(OrderPage의 canOfferSupport, 첫 화면이 떠 있으면 1-1 차례를 끝까지
+ *   할 수 있었는지)이며 전송기가 넘깁니다. 모르면 null입니다.
  */
 export function measureSceneSignals(events: LogEvent[], from: number, historyTrimmed: boolean, canOffer: boolean | null = null): SceneSignals {
   const presses = events.filter(e => e.kind === 'pointer_start');

@@ -11,3 +11,14 @@ export const doubleClickMs = 500;
  * 시작값으로 씁니다(모바일 플랫폼 상수). 그 전에 다음 터치가 오면 그때 닫힙니다.
  */
 export const briefNoticeMs = 2750;
+
+/**
+ * 첫 화면에서 받은 1-1 말로 주문 묻기의 차례(OrderPage)에서 "보조기구 인식됨" 알림이 뜬 때부터 잰 시간: 데모 영상 장면 1-1의 값입니다
+ * (영상 1.6초에 알림이 뜨고 2.0초에 메뉴 화면으로 넘어가며, 2.8 ~ 2.96초에 알림이 사라짐).
+ * - aidNoticeLiftMs: 첫 화면을 스스로 내리는 때(400 ms)
+ * - aidNoticeStayMs: 알림이 사라지기 시작하는 때(1,200 ms)
+ * - aidNoticeFadeMs: 알림이 사라지는 데 걸리는 시간(160 ms). 알림이 나타날 때도 같은 시간 동안 나타납니다.
+ */
+export const aidNoticeLiftMs = 400;
+export const aidNoticeStayMs = 1200;
+export const aidNoticeFadeMs = 160;

@@ -62,8 +62,11 @@ export const voiceOrderCopy = {
   done: (orderNumber: string) => `주문이 끝났어요. 주문번호 ${orderNumberText(orderNumber)}`,
 };
 
-/** 첫 화면의 시작 안내입니다(화면 전체가 누름 자리). */
-export const startCopy = { prompt: '시작하려면 화면을 눌러 주세요' };
+/**
+ * 첫 화면의 시작 안내(화면 전체가 누름 자리)와, 첫 화면이 떠 있는 동안 backend가 1-1 말로 주문 묻기를 보냈을 때 아래쪽에 잠깐 띄우는
+ * 알림입니다(OrderPage의 첫 화면 1-1 차례).
+ */
+export const startCopy = { prompt: '시작하려면 화면을 눌러 주세요', aidNotice: '보조기구 인식됨' };
 
 /**
  * 처음으로 확인 창의 제목·안내·두 대답입니다. 2-2 새 손님(continue_or_new_order 결정)이 담은 메뉴가 있는 화면에서 연 창은 결정 290의

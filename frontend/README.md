@@ -26,7 +26,7 @@ PR #70에서 상품 그림·쪽 넘김·장바구니/옵션/화면 도움 창을
 
 ## API 연결
 
-`src/shared/api/`는 상태 확인·연결 확인·세션 생성·특징 전송과 주문 API의 타입·호출 함수를 제공합니다. 계약은 [프론트와 백엔드 간 OpenAPI](../contract/frontend-backend.openapi.yaml)에 있습니다. 기본 요청은 backend로 전송합니다. `VITE_AI_ENGINE_URL`을 주면 주문 화면이 같은 키오스크 PC의 비전 실행기 `/touch-windows`에도 터치 통계를 보냅니다. 화면은 접수·오류 상태만 확인하고, 비전 창은 엔진이 backend로 직접 보냅니다. [AI 엔진 연결](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)을 참고합니다.
+`src/shared/api/`는 상태 확인·연결 확인·세션 생성·특징 전송과 주문 API의 타입·호출 함수를 제공합니다. 계약은 [프론트와 백엔드 간 OpenAPI](../contract/frontend-backend.openapi.yaml)에 있습니다. 기본 요청은 backend로 전송합니다. `VITE_AI_ENGINE_URL`을 주면 주문 화면이 같은 키오스크 PC의 비전 실행기 `/touch-windows`에도 터치 통계를 보냅니다. 화면은 엔진의 답을 쓰지 않고, 비전 창은 엔진이 backend로 직접 보냅니다. [AI 엔진 연결](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)을 참고합니다.
 
 ## 주문 API 명세 반영 상태
 
@@ -112,7 +112,7 @@ pnpm dev
 
 ## 키오스크 화면 개발 및 검증 기준
 
-전시 대상은 G10의 32인치 세로 디스플레이입니다. 아래 설정은 2026-10-06 프론트엔드 담당 사용자가 제공한 실제 장비의 Windows 디스플레이 설정 화면을 기준으로 합니다. 제품소개서의 32인치 표기만으로 해상도를 추정한 값이 아닙니다.
+화면 기준은 G10(기준 사양)의 32인치 세로 디스플레이입니다. 아래 설정은 2026-10-06 프론트엔드 담당 사용자가 제공한 실제 장비의 Windows 디스플레이 설정 화면을 기준으로 합니다. 제품소개서의 32인치 표기만으로 해상도를 추정한 값이 아닙니다.
 
 | 항목 | 개발·전시 기준 |
 |---|---|
@@ -124,6 +124,16 @@ pnpm dev
 | 개발 PC 미리보기 | Chrome·Edge의 F12 기기 모드에서 Responsive 1080 × 1920 |
 
 프론트 UI를 구현하거나 수정할 때는 이 세로 화면을 기본 검증 크기로 사용합니다. 개발 PC의 가로 모니터에서 F11만 누른 화면은 가로 해상도를 그대로 사용하므로 전시 배치의 기준이 아닙니다. 기기 미리보기의 `Fit to window`는 세로 화면을 개발 PC에 맞춰 축소해 보여주는 표시 옵션입니다.
+
+### 키오스크 브라우저 시작 옵션
+
+시연 스위치를 켠 backend(`DECISION_SEND_SUPPORT=true`)와 `VITE_TOUCH_INTERACTION_DRAFT=true`로 띄운 주문 화면은 보조기구를 짚은 손님에게 첫 화면을 누르지 않아도 "말로 주문하시겠어요?"를 소리로 묻습니다([첫 화면의 1-1 차례](src/features/order/README.md)). Chrome과 Edge는 페이지를 연 뒤 아무도 누른 적이 없으면 소리 재생과 브라우저 음성을 막으므로, 키오스크의 브라우저는 다음 옵션과 함께 띄웁니다.
+
+```powershell
+& "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --autoplay-policy=no-user-gesture-required http://127.0.0.1:5173
+```
+
+같은 프로필의 브라우저가 이미 떠 있으면 옵션이 적용되지 않으므로 모두 닫고 띄웁니다. 마이크 권한은 이 주소에 미리 허용해 둡니다. 옵션 없이 띄우면 질문 카드는 보이고 마이크도 열리지만 질문이 들리지 않으며, 누구든 화면을 한 번 누른 뒤에는 들립니다. 2026-12-17 개발 PC의 Edge 159(headless)에서 옵션이 없을 때와 있을 때를 비교해 확인했습니다.
 
 ### 확인 절차
 
@@ -155,7 +165,7 @@ docker compose up --build -d
 curl --fail http://127.0.0.1:8080/backend/health
 ```
 
-화면은 `http://127.0.0.1:8080`에서 열립니다. 상태 확인은 backend 기동 여부를 표시합니다. 실제 음성 해석에는 `OPENAI_API_KEY`를 설정합니다. 루트 `.env`의 `VOICE_EXECUTE_TOOLS=true`는 음성 Cart 변경을, `VOICE_SPEECH_ENABLED=true`는 서버 음성 안내를 켭니다. 자동 지원은 `DECISION_SEND_SUPPORT=true`로 켜고, 3-1에서 Jev를 적용하려면 `JEV_CHOICE_APPLY=true`, `JEV_API_KEY`와 `JEV_STAGES=state_scores`를 함께 설정합니다. [backend 설정표](../backend/README.md#시연-스위치-decision_send_support)를 참고합니다.
+화면은 `http://127.0.0.1:8080`에서 열립니다. 상태 확인은 backend 기동 여부를 표시합니다. 실제 음성 해석에는 `OPENAI_API_KEY`를 설정합니다. 루트 `.env`의 `VOICE_EXECUTE_TOOLS=true`는 음성 Cart 변경을, `VOICE_SPEECH_ENABLED=true`는 서버 음성 안내를 켭니다. 자동 지원은 `DECISION_SEND_SUPPORT=true`로 켜고, 3-1에서 Jev를 적용하려면 `JEV_CHOICE_APPLY=true`, `JEV_API_KEY`와 `JEV_STAGES=state_scores`를 함께 설정합니다. 4-1, 4-2와 확대 시도로 여는 2-1은 주문 화면을 `VITE_TOUCH_INTERACTION_DRAFT=true`로 빌드하거나 그 값으로 개발 서버를 띄워야 화면에 나타납니다. 지금 Compose 설정으로는 이 값을 넣을 수 없으므로(`frontend/Dockerfile`에 빌드 인자 없음) 개발 서버를 띄우거나 직접 빌드할 때 설정합니다. [backend 설정표](../backend/README.md#시연-스위치-decision_send_support)를 참고합니다.
 
 기본 Compose 프론트 이미지는 `VITE_AI_ENGINE_URL` 없이 빌드됩니다. 같은 PC의 비전 실행기로 터치 창을 보내려면 비전 실행기가 출력한 기본 주소(`http://127.0.0.1:<포트>`)를 `VITE_AI_ENGINE_URL`로 개발 서버 시작 또는 프론트 빌드 시 설정합니다. [비전 실행기 연결 절차](src/features/order/README.md#ai-엔진-연결과-시연-스위치-응답-2026-11-25)에 출처 허용 조건이 있습니다.
 

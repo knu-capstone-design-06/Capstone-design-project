@@ -9,7 +9,7 @@
 - Windows 개발 PC, Node.js 24.21.0, pnpm 11.25.0, Edge headless, 1080×1920, 기기 배율 1.
 - API 모드와 별도 개발 샘플 서버에서 기존 브라우저 검사를 실행했습니다. 인식·음성 합성과 HTTP 응답은 모의 객체 또는 고정 응답입니다.
 - 아래 PNG는 배포 빌드의 Vite preview에서 같은 고정 응답을 사용해 캡처했습니다. 개발 전용 로그 버튼이 없는 화면이며 이미지 후처리는 하지 않았습니다.
-- 실제 마이크·스피커·외부 AI·DB·G10 또는 Windows 배율·브라우저 F11 조건을 이번에 다시 검증하지 않았습니다. [기존 화면의 실제 음성·DB 검증](../../DB-Voice-Order-Integration-Verification-2026-11-16.md)과 구분합니다.
+- 실제 마이크·스피커·외부 AI·DB·시험 기기 또는 Windows 배율·브라우저 F11 조건을 이번에 다시 검증하지 않았습니다. [기존 화면의 실제 음성·DB 검증](../../DB-Voice-Order-Integration-Verification-2026-11-16.md)과 구분합니다.
 
 ## 검사 결과
 

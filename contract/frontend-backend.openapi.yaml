@@ -988,6 +988,7 @@ components:
           description: |
             주문 화면이 이 구간을 만든 때 묻기(안내 바의 제안 카드)를 띄울 수 있었는지입니다. 화면 자신의 조건(옵션·화면 도움·장바구니·처음으로 창과 크게 보기 미리보기
             카드가 닫혀 있고, 말로 주문이 꺼져 있고, 안내 메시지가 없고, 주문을 바꿀 수 있음)을 그대로 씁니다. 알 수 없으면 null입니다.
+            첫 화면이 떠 있는 동안에는 주문 화면이 첫 화면을 스스로 내리고 1-1 말로 주문 묻기를 띄울 수 있으면 true, 아니면 false입니다. 그래서 backend는 세션에 누름이 없어도 true인 구간에서 1-1을 열 수 있습니다.
             backend는 false인 구간에서 1-1 말로 주문과 1-2 화면 내리기 묻기를 열지 않습니다. 다른 행은 읽지 않습니다.
       example: { schema_version: touch-scene-signals-pilot-v1, near_miss_fix_count: 1, zoom_attempt_count: 0, can_offer: true }
 

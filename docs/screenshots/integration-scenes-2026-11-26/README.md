@@ -14,7 +14,7 @@
 | [01_voice_order_ask_stub.png](01_voice_order_ask_stub.png) | 1-1 보조기구 | `voice_order` 응답. 기존 묻기 바에 마이크 그림과 "말로 주문하시겠어요?" [말로 주문하기] [이대로 두기]를 표시함 |
 | [02_lower_screen_ask_stub.png](02_lower_screen_ask_stub.png) | 1-2 앉은 높이 | `lower_screen` 응답. 아래 화살표 그림과 "화면을 내려 드릴까요?" [내리기] [이대로 두기]를 표시함 |
 | [03_lower_screen_after_yes_stub.png](03_lower_screen_after_yes_stub.png) | 1-2 앉은 높이 | [내리기]를 누른 뒤. 키오스크가 켠 낮은 화면이며, 위쪽의 [화면 위로 올리기]로 되돌림 |
-| [04_help_ring_stub.png](04_help_ring_stub.png) | 2-1 저시력 | `highlight_large_view_help` 응답. 묻지 않고 [화면 도움](`support-toggle`)에 테두리 강조를 둠 |
+| [04_help_ring_stub.png](04_help_ring_stub.png) | 2-1 저시력 | `highlight_large_view_help` 응답. 묻지 않고 [화면 도움] 버튼(`support-toggle`)에 테두리 강조를 둠 |
 | [05_restart_dialog_by_answer_stub.png](05_restart_dialog_by_answer_stub.png) | 2-2 새 손님 | `continue_or_new_order` 응답으로 기존 "처음부터 주문할까요?" 창을 엶. 누름으로 열린 옵션 창은 먼저 닫고, 장바구니(아메리카노 1잔)는 그대로 둠 |
 | [06_enlarge_ask_stub.png](06_enlarge_ask_stub.png) | 2-1 저시력, 4-1 손 떨림 | 크게 보기 묻기 "글자와 버튼을 크게 해 드릴까요?" [크게 하기] [이대로 두기]. `large_text` 응답(2-1)으로 촬영했고, `large_button` 응답(4-1)도 같은 묻기를 표시함 |
 | [07_enlarge_after_yes_stub.png](07_enlarge_after_yes_stub.png) | 2-1 저시력, 4-1 손 떨림 | [크게 하기]를 누른 뒤. 글자와 버튼이 함께 커진 크게 보기 화면 |
